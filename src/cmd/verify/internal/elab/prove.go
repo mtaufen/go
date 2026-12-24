@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"cmd/verify/internal/coreir"
@@ -123,9 +124,17 @@ func DiagnosticFromError(err error) Diagnostic {
 }
 
 // CheckCertificates strictly decodes and kernel-verifies all certificates at
-// certPaths against a fresh clone of env for each certificate, enforcing Trap #8
-// (rejecting any 1-trace AssumeContract used inside Rung123KSafety or
-// Rung3HyperRefines obligations).
+// certPaths against a fresh clone of env for each certificate, enforcing:
+//   - Trap #8: rejects any 1-trace AssumeContract used inside Rung123KSafety
+//     or Rung3HyperRefines obligations (including aliases via DeclDef,
+//     DeclAxiom, and DeclInductive).
+//   - Obligation completeness: every SpecObligation must have a matching
+//     verified kernel.Theorem by name.
+//   - Proposition equivalence: each matched theorem's Prop must be
+//     alpha-equivalent (kernel.TermsAlphaEq) to the obligation's Prop.
+//   - Axiom soundness: every verified theorem's FoundationAxioms must belong to
+//     tcb.StandardFoundations, and any UserAxioms not explicitly declared in the
+//     obligation's assumptions (or spec assumptions for helper lemmas) fail.
 func CheckCertificates(env *kernel.Env, specs []SpecObligation, certPaths []string) ([]kernel.Theorem, error) {
 	if env == nil {
 		return nil, fmt.Errorf("elab: nil kernel environment")
@@ -133,7 +142,13 @@ func CheckCertificates(env *kernel.Env, specs []SpecObligation, certPaths []stri
 
 	// Enforce Trap #8 on elaborated spec assumptions before checking certs.
 	relationalSpecs := make(map[string]RungClass)
+	allDeclaredUserAxioms := make(map[string]bool)
 	for _, s := range specs {
+		for _, a := range s.Assumptions {
+			if a.Kind == tcb.KindAssume || a.Kind == tcb.KindAssumeContract || a.Kind == tcb.KindAssumeRelContract || a.Kind == tcb.KindOpSemExt {
+				allDeclaredUserAxioms[a.Symbol] = true
+			}
+		}
 		if s.Class == Rung123KSafety || s.Class == Rung3HyperRefines {
 			relationalSpecs[s.Name] = s.Class
 			for _, a := range s.Assumptions {
@@ -155,8 +170,13 @@ func CheckCertificates(env *kernel.Env, specs []SpecObligation, certPaths []stri
 		rel.Assume1ContractRec: true,
 		rel.Apply1Contract:     true,
 	}
+	standardFoundations := make(map[string]bool, len(tcb.StandardFoundations))
+	for _, f := range tcb.StandardFoundations {
+		standardFoundations[f] = true
+	}
 
 	var allTheorems []kernel.Theorem
+	theoremsByName := make(map[string]kernel.Theorem)
 	for _, path := range certPaths {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -178,9 +198,62 @@ func CheckCertificates(env *kernel.Env, specs []SpecObligation, certPaths []stri
 		if err != nil {
 			return nil, fmt.Errorf("elab: verify certificate %s: %w", path, err)
 		}
-		allTheorems = append(allTheorems, thms...)
+		for _, th := range thms {
+			if err := checkTheoremAxioms(th, standardFoundations, allDeclaredUserAxioms); err != nil {
+				return nil, err
+			}
+			if prev, dup := theoremsByName[th.Name()]; dup {
+				if !kernel.TermsAlphaEq(prev.Prop(), th.Prop()) {
+					return nil, fmt.Errorf("elab: conflicting duplicate theorem %q across certificates", th.Name())
+				}
+			} else {
+				theoremsByName[th.Name()] = th
+			}
+			allTheorems = append(allTheorems, th)
+		}
 	}
+
+	// Enforce obligation completeness, exact proposition matching, and per-spec
+	// user-axiom accounting.
+	for _, spec := range specs {
+		th, ok := theoremsByName[spec.Name]
+		if !ok {
+			return nil, fmt.Errorf("elab: missing verified theorem for obligation %q (%s)", spec.Name, spec.Class)
+		}
+		if spec.Prop != nil && !kernel.TermsAlphaEq(th.Prop(), spec.Prop) {
+			return nil, fmt.Errorf("elab: theorem %q proposition mismatch:\n  got:  %s\n  want: %s", spec.Name, th.Prop(), spec.Prop)
+		}
+		specAllowed := make(map[string]bool)
+		for _, a := range spec.Assumptions {
+			if a.Kind == tcb.KindAssume || a.Kind == tcb.KindAssumeContract || a.Kind == tcb.KindAssumeRelContract || a.Kind == tcb.KindOpSemExt {
+				specAllowed[a.Symbol] = true
+			}
+		}
+		if err := checkTheoremAxioms(th, standardFoundations, specAllowed); err != nil {
+			return nil, err
+		}
+	}
+
 	return allTheorems, nil
+}
+
+func checkTheoremAxioms(th kernel.Theorem, standardFoundations map[string]bool, allowedUserAxioms map[string]bool) error {
+	for _, fa := range th.FoundationAxioms() {
+		if !standardFoundations[fa] {
+			return fmt.Errorf("elab: theorem %q uses non-standard foundation axiom %q", th.Name(), fa)
+		}
+	}
+	var unaccounted []string
+	for _, ua := range th.UserAxioms() {
+		if !allowedUserAxioms[ua] {
+			unaccounted = append(unaccounted, ua)
+		}
+	}
+	if len(unaccounted) > 0 {
+		slices.Sort(unaccounted)
+		return fmt.Errorf("elab: theorem %q uses unaccounted user axiom(s): %v", th.Name(), unaccounted)
+	}
+	return nil
 }
 
 func isProofDraftJSON(data []byte) bool {
@@ -200,11 +273,77 @@ func checkCertTrap8(cert kernel.Certificate, relationalSpecs map[string]RungClas
 	if len(relationalSpecs) == 0 {
 		return nil
 	}
-	// Index DeclDef bodies so aliases hiding Rel.Assume1Contract are also caught.
-	defs := make(map[string]kernel.Term, len(cert.Decls))
+
+	// Build a transitive taint map across DeclDef (Type + Val), DeclAxiom (Type),
+	// and DeclInductive (Type + all Ctor Types) so aliases hiding 1-trace
+	// contract primitives anywhere in a declaration are caught.
+	tainted := make(map[string]string)
+	for n := range forbidden {
+		tainted[n] = n
+	}
+
+	// Collect all terms belonging to each declaration name.
+	declTerms := make(map[string][]kernel.Term, len(cert.Decls))
 	for _, d := range cert.Decls {
-		if d.Kind == kernel.DeclDef && d.Val != nil {
-			defs[d.Name] = d.Val
+		switch d.Kind {
+		case kernel.DeclAxiom:
+			if d.Type != nil {
+				declTerms[d.Name] = append(declTerms[d.Name], d.Type)
+			}
+		case kernel.DeclDef:
+			if d.Type != nil {
+				declTerms[d.Name] = append(declTerms[d.Name], d.Type)
+			}
+			if d.Val != nil {
+				declTerms[d.Name] = append(declTerms[d.Name], d.Val)
+			}
+		case kernel.DeclInductive:
+			if d.Inductive != nil {
+				name := d.Name
+				if name == "" {
+					name = d.Inductive.Name
+				}
+				if d.Inductive.Type != nil {
+					declTerms[name] = append(declTerms[name], d.Inductive.Type)
+				}
+				for _, ct := range d.Inductive.Ctors {
+					if ct.Type != nil {
+						declTerms[name] = append(declTerms[name], ct.Type)
+						// Also propagate taint to constructor names themselves.
+						declTerms[ct.Name] = append(declTerms[ct.Name], ct.Type)
+					}
+					if d.Inductive.Type != nil {
+						declTerms[ct.Name] = append(declTerms[ct.Name], d.Inductive.Type)
+					}
+				}
+				if name != "" {
+					recName := name + ".rec"
+					if d.Inductive.Type != nil {
+						declTerms[recName] = append(declTerms[recName], d.Inductive.Type)
+					}
+					for _, ct := range d.Inductive.Ctors {
+						if ct.Type != nil {
+							declTerms[recName] = append(declTerms[recName], ct.Type)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for changed := true; changed; {
+		changed = false
+		for name, terms := range declTerms {
+			if _, already := tainted[name]; already {
+				continue
+			}
+			for _, tm := range terms {
+				if hit, ok := termUsesTainted(tm, tainted); ok {
+					tainted[name] = hit
+					changed = true
+					break
+				}
+			}
 		}
 	}
 
@@ -213,8 +352,7 @@ func checkCertTrap8(cert kernel.Certificate, relationalSpecs map[string]RungClas
 		if !isRel {
 			continue
 		}
-		seenDefs := make(map[string]bool)
-		if hit, ok := termUsesForbidden(th.Prop, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(th.Prop, tainted); ok {
 			return &RefinementParadoxError{
 				Obligation: th.Name,
 				Class:      cls,
@@ -222,7 +360,7 @@ func checkCertTrap8(cert kernel.Certificate, relationalSpecs map[string]RungClas
 				Reason:     "theorem statement references 1-trace contract primitive; use AssumeRelContract, verified code, or RefModel",
 			}
 		}
-		if hit, ok := termUsesForbidden(th.Proof, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(th.Proof, tainted); ok {
 			return &RefinementParadoxError{
 				Obligation: th.Name,
 				Class:      cls,
@@ -234,42 +372,38 @@ func checkCertTrap8(cert kernel.Certificate, relationalSpecs map[string]RungClas
 	return nil
 }
 
-func termUsesForbidden(t kernel.Term, forbidden map[string]bool, defs map[string]kernel.Term, seenDefs map[string]bool) (string, bool) {
+func termUsesTainted(t kernel.Term, tainted map[string]string) (string, bool) {
 	if t == nil {
 		return "", false
 	}
 	switch t := t.(type) {
 	case kernel.ConstTerm:
-		if forbidden[t.Name] {
+		if _, ok := tainted[t.Name]; ok {
 			return t.Name, true
 		}
-		if val, ok := defs[t.Name]; ok && !seenDefs[t.Name] {
-			seenDefs[t.Name] = true
-			return termUsesForbidden(val, forbidden, defs, seenDefs)
-		}
 	case kernel.AppTerm:
-		if hit, ok := termUsesForbidden(t.Fn, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(t.Fn, tainted); ok {
 			return hit, true
 		}
-		return termUsesForbidden(t.Arg, forbidden, defs, seenDefs)
+		return termUsesTainted(t.Arg, tainted)
 	case kernel.LamTerm:
-		if hit, ok := termUsesForbidden(t.Type, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(t.Type, tainted); ok {
 			return hit, true
 		}
-		return termUsesForbidden(t.Body, forbidden, defs, seenDefs)
+		return termUsesTainted(t.Body, tainted)
 	case kernel.PiTerm:
-		if hit, ok := termUsesForbidden(t.Type, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(t.Type, tainted); ok {
 			return hit, true
 		}
-		return termUsesForbidden(t.Body, forbidden, defs, seenDefs)
+		return termUsesTainted(t.Body, tainted)
 	case kernel.LetTerm:
-		if hit, ok := termUsesForbidden(t.Type, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(t.Type, tainted); ok {
 			return hit, true
 		}
-		if hit, ok := termUsesForbidden(t.Val, forbidden, defs, seenDefs); ok {
+		if hit, ok := termUsesTainted(t.Val, tainted); ok {
 			return hit, true
 		}
-		return termUsesForbidden(t.Body, forbidden, defs, seenDefs)
+		return termUsesTainted(t.Body, tainted)
 	}
 	return "", false
 }

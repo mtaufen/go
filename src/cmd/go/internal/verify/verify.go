@@ -325,13 +325,12 @@ func checkPackageVerifiable(p *load.Package) error {
 	return nil
 }
 
-// stripProofFiles removes *_proof.go files from a loaded package so that
-// Decision 2A is strictly enforced: without -gen-certs, *_proof.go files are
-// neither compiled nor executed during verification.
+// stripProofFiles removes *_proof.go files from a loaded package and its
+// transitive imports (including CompiledGoFiles) so that Decision 2A is
+// strictly enforced: without -gen-certs, *_proof.go files are neither compiled
+// nor executed during verification.
 func stripProofFiles(p *load.Package) {
-	if p == nil {
-		return
-	}
+	seen := make(map[*load.Package]bool)
 	keep := func(files []string) []string {
 		if len(files) == 0 {
 			return files
@@ -344,9 +343,21 @@ func stripProofFiles(p *load.Package) {
 		}
 		return out
 	}
-	p.GoFiles = keep(p.GoFiles)
-	p.TestGoFiles = keep(p.TestGoFiles)
-	p.XTestGoFiles = keep(p.XTestGoFiles)
+	var walk func(cur *load.Package)
+	walk = func(cur *load.Package) {
+		if cur == nil || seen[cur] {
+			return
+		}
+		seen[cur] = true
+		cur.GoFiles = keep(cur.GoFiles)
+		cur.CompiledGoFiles = keep(cur.CompiledGoFiles)
+		cur.TestGoFiles = keep(cur.TestGoFiles)
+		cur.XTestGoFiles = keep(cur.XTestGoFiles)
+		for _, dep := range cur.Internal.Imports {
+			walk(dep)
+		}
+	}
+	walk(p)
 }
 
 func discoverCertFiles(dir string) []string {
@@ -522,11 +533,11 @@ func runGenCerts(ctx context.Context, p *load.Package) ([]string, error) {
 		if err := os.WriteFile(driverPath, []byte(src.String()), 0o600); err != nil {
 			return nil, fmt.Errorf("write gen-certs driver %s: %w", driverPath, err)
 		}
-		defer os.Remove(driverPath)
-
 		cmd := exec.CommandContext(ctx, goBin, "test", "-tags=verify", "-run=^TestVerifyGenCerts$", "-count=1", ".")
 		cmd.Dir = p.Dir
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		_ = os.Remove(driverPath)
+		if err != nil {
 			return nil, fmt.Errorf("run gen-certs driver: %w\n%s", err, out)
 		}
 		outPaths = append(outPaths, outPath)

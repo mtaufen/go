@@ -205,11 +205,11 @@ func main() {
 	}
 
 	var theoremNames []string
+	var theoremUserAxioms []string
 	var certHashes []string
 	if cfg.Mode == "prove" || cfg.Mode == "all" {
-		// Always run Trap #8 checks on elaborated specs; instantiate the full
-		// logic kernel environment and verify certificates when cert files exist.
-		var envErr error
+		// Always run Trap #8, obligation completeness, prop matching, and axiom
+		// checks in prove/all mode.
 		env, envErr := elab.DefaultLogicEnv()
 		if envErr != nil {
 			emitFailure(cfg, envErr)
@@ -218,8 +218,15 @@ func main() {
 		if err != nil {
 			emitFailure(cfg, err)
 		}
+		seenUA := make(map[string]bool)
 		for _, th := range thms {
 			theoremNames = append(theoremNames, th.Name())
+			for _, ua := range th.UserAxioms() {
+				if !seenUA[ua] {
+					seenUA[ua] = true
+					theoremUserAxioms = append(theoremUserAxioms, ua)
+				}
+			}
 		}
 		for _, cp := range cfg.CertPaths {
 			h, err := fileSHA256(cp)
@@ -258,6 +265,20 @@ func main() {
 			}
 		}
 	}
+	if len(theoremUserAxioms) > 0 {
+		var extra []tcb.Entry
+		for _, ua := range theoremUserAxioms {
+			extra = append(extra, tcb.Entry{
+				Kind:   tcb.KindAssume,
+				Symbol: ua,
+				Detail: "certificate user axiom",
+			})
+		}
+		specMetas = append(specMetas, tcb.SpecMeta{
+			Name:        cfg.PkgPath,
+			Assumptions: extra,
+		})
+	}
 
 	manifest := tcb.BuildManifest(cfg.PkgPath, ptrSize, specMetas, depVSums)
 	vsum := &tcb.VSum{
@@ -265,12 +286,6 @@ func main() {
 		Contracts:  contracts,
 		CertHashes: certHashes,
 		Manifest:   manifest,
-	}
-
-	if cfg.OutVSum != "" {
-		if err := tcb.WriteVSum(cfg.OutVSum, vsum); err != nil {
-			emitFailure(cfg, err)
-		}
 	}
 
 	var report string
@@ -283,6 +298,12 @@ func main() {
 
 	if cfg.AssumeLock != "" {
 		if err := tcb.CheckLock(manifest, cfg.AssumeLock); err != nil {
+			emitFailure(cfg, err)
+		}
+	}
+
+	if cfg.OutVSum != "" {
+		if err := tcb.WriteVSum(cfg.OutVSum, vsum); err != nil {
 			emitFailure(cfg, err)
 		}
 	}

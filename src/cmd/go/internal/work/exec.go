@@ -2199,6 +2199,15 @@ func (b *Builder) verifyir(ctx context.Context, a *Action) error {
 	if len(p.CompiledGoFiles) > 0 {
 		gofiles = p.CompiledGoFiles
 	}
+	if a.verifyOpts == nil || !a.verifyOpts.GenCerts {
+		filtered := make([]string, 0, len(gofiles))
+		for _, f := range gofiles {
+			if !strings.HasSuffix(f, "_proof.go") {
+				filtered = append(filtered, f)
+			}
+		}
+		gofiles = filtered
+	}
 	if len(gofiles) == 0 {
 		return &load.NoGoError{Package: p}
 	}

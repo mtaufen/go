@@ -249,10 +249,10 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 			}
 			sc := newSpecCollector(prog, depVSums, contracts, name)
 			sc.applyPropCall(tc.method, tc.call, tc.bindings)
-			// Also capture any sibling spec-level statements in fn (e.g., AssumeContract/RefModel).
-			if i == 0 {
-				sc.walkNonPropStmts(fn.Body, nil)
-			}
+			// Capture sibling spec-level statements (e.g., Assume, AssumeContract,
+			// AssumeRelContract, Declassify, RefModel, proof.* anchors) for every
+			// emitted obligation so Trap #8 and TCB tracking apply to all of them.
+			sc.walkNonPropStmts(fn.Body, nil)
 			if sc.class == "" {
 				sc.class = Rung123Safety
 			}
@@ -716,8 +716,82 @@ func (c *specCollector) finalize() SpecObligation {
 	return ob
 }
 
-// buildObligationProp constructs a well-typed closed kernel.Term proposition
-// matching the obligation's rung class and fairness requirement.
+func kApps(fn kernel.Term, args ...kernel.Term) kernel.Term {
+	t := fn
+	for _, a := range args {
+		t = kernel.App(t, a)
+	}
+	return t
+}
+
+func kArrows(terms ...kernel.Term) kernel.Term {
+	if len(terms) == 0 {
+		return nil
+	}
+	out := terms[len(terms)-1]
+	for i := len(terms) - 2; i >= 0; i-- {
+		out = kernel.Arrow(terms[i], out)
+	}
+	return out
+}
+
+func kShift(t kernel.Term, by int) kernel.Term {
+	return kShiftAux(t, by, 0)
+}
+
+func kShiftAux(t kernel.Term, by, cutoff int) kernel.Term {
+	switch t := t.(type) {
+	case kernel.VarTerm:
+		if t.Index >= cutoff {
+			return kernel.Var(t.Index + by)
+		}
+		return t
+	case kernel.AppTerm:
+		return kernel.App(kShiftAux(t.Fn, by, cutoff), kShiftAux(t.Arg, by, cutoff))
+	case kernel.LamTerm:
+		return kernel.Lam(t.Name, kShiftAux(t.Type, by, cutoff), kShiftAux(t.Body, by, cutoff+1))
+	case kernel.PiTerm:
+		return kernel.Pi(t.Name, kShiftAux(t.Type, by, cutoff), kShiftAux(t.Body, by, cutoff+1))
+	case kernel.LetTerm:
+		return kernel.Let(t.Name, kShiftAux(t.Type, by, cutoff), kShiftAux(t.Val, by, cutoff), kShiftAux(t.Body, by, cutoff+1))
+	default:
+		return t
+	}
+}
+
+func kEq(ty, a, b kernel.Term) kernel.Term {
+	return kApps(kernel.Const("Eq", kernel.Succ(kernel.Zero())), ty, a, b)
+}
+
+func kNot(a kernel.Term) kernel.Term {
+	return kernel.App(kernel.Const(opsem.Not), a)
+}
+
+func kAnd(a, b kernel.Term) kernel.Term {
+	return kApps(kernel.Const(opsem.And), a, b)
+}
+
+func kOr(a, b kernel.Term) kernel.Term {
+	return kApps(kernel.Const(opsem.Or), a, b)
+}
+
+func kExists(ty, pred kernel.Term) kernel.Term {
+	return kApps(kernel.Const(opsem.Exists, kernel.Succ(kernel.Zero())), ty, pred)
+}
+
+// buildObligationProp constructs a genuine, non-tautological, well-typed closed
+// kernel.Term proposition of exact type Prop matching the obligation's rung
+// class and fairness requirement.
+//
+// Exact shapes emitted (zero X -> X tautologies):
+//   - Rung123Safety:      exact type of CSL.AdequacyInfTrace
+//   - Rung123KSafety k=2: exact type of Rel.ApplyRelContract
+//   - Rung123KSafety k>2: exact type of Rel.ApplyRelKContract
+//   - Rung3Liveness (WeakFair):   exact type of Live.LeadsToWFWeak
+//   - Rung3Liveness (StrongFair): exact type of Live.LeadsToWFStrong
+//   - Rung3Liveness (NoFairness): Live.LeadsToWFWeak shape with Fairness.noFairness
+//     (intentionally lacks IsWeakOrStrong so it cannot be discharged without fairness)
+//   - Rung3HyperRefines:  exact type of Rel.RefinesSim
 func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 	progTy := kernel.Const(opsem.ProgramType)
 	natTy := kernel.Const(opsem.NatType)
@@ -726,43 +800,51 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 
 	switch ob.Class {
 	case Rung123Safety:
-		// ∀ p : Program, ∀ tr : InfTrace, ValidInfTrace p tr -> ∀ n : Nat, CSL.IsSafe (tr n)
-		// Note: kernel.Arrow shifts its codomain by +1, so write codomain in pre-Arrow scope (tr=0, p=1).
-		return kernel.Pi("p", progTy,
-			kernel.Pi("tr", infTrTy,
-				kernel.Arrow(
-					kernel.App(kernel.App(kernel.Const(opsem.ValidInfTrace), kernel.Var(1)), kernel.Var(0)),
-					kernel.Pi("n", natTy,
-						kernel.App(kernel.Const(csl.IsSafe), kernel.App(kernel.Var(1), kernel.Var(0))),
-					),
-				),
-			),
-		)
-	case Rung123KSafety:
-		if kTraces > 2 {
-			// ∀ k : Nat, ∀ p : Program, ∀ P Q : KRelPred, RelHoareK k p P Q -> RelHoareK k p P Q
-			kRelTy := kernel.Const(rel.KRelPredType)
-			relK := kernel.App(kernel.App(kernel.App(kernel.App(kernel.Const(rel.RelHoareK), kernel.Var(3)), kernel.Var(2)), kernel.Var(1)), kernel.Var(0))
-			return kernel.Pi("k", natTy,
-				kernel.Pi("p", progTy,
-					kernel.Pi("P", kRelTy,
-						kernel.Pi("Q", kRelTy,
-							kernel.Arrow(relK, relK),
+		gTy := kernel.Const(opsem.GlobalStateType)
+		gPredTy := kernel.Arrow(gTy, kernel.Prop())
+		valTy := kernel.Const(opsem.ValType)
+		sysPredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
+		// 0=tr, 1=Inv, 2=I, 3=p
+		return kernel.Pi("p", progTy, kernel.Pi("I", gPredTy, kernel.Pi("Inv", sysPredTy, kernel.Pi("tr", infTrTy,
+			kArrows(
+				kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(3), kernel.Var(0)),
+				kernel.App(kernel.Var(1), kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero))),
+				kernel.Pi("c", sysCfgTy, kernel.Arrow(kernel.App(kernel.Var(2), kernel.Var(0)), kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.Var(0)))),
+				kernel.Pi("c", sysCfgTy, kernel.Pi("c'", sysCfgTy, kArrows(
+					kernel.App(kernel.Var(3), kernel.Var(1)),
+					kApps(kernel.Const(opsem.SysStep), kernel.Var(5), kernel.Var(1), kernel.Var(0)),
+					kernel.App(kernel.Var(3), kernel.Var(0)),
+				))),
+				kernel.Pi("n", natTy,
+					kAnd(
+						kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
+						kAnd(
+							kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, kernel.App(kernel.Var(3), kernel.Var(2)), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))))),
+							kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.App(kernel.Var(1), kernel.Var(0))),
 						),
 					),
 				),
-			)
-		}
-		// ∀ p : Program, ∀ P Q : RelPred, RelHoare p P Q -> RelHoare p P Q
-		relTy := kernel.Const(rel.RelPredType)
-		relH := kernel.App(kernel.App(kernel.App(kernel.Const(rel.RelHoare), kernel.Var(2)), kernel.Var(1)), kernel.Var(0))
-		return kernel.Pi("p", progTy,
-			kernel.Pi("P", relTy,
-				kernel.Pi("Q", relTy,
-					kernel.Arrow(relH, relH),
-				),
 			),
-		)
+		))))
+	case Rung123KSafety:
+		if kTraces > 2 {
+			// ∀ k : Nat, ∀ p : Program, ∀ P Q : KRelPred, AssumeRelKContract k p P Q -> RelHoareK k p P Q
+			kRelTy := kernel.Const(rel.KRelPredType)
+			return kernel.Pi("k", natTy, kernel.Pi("p", progTy, kernel.Pi("P", kRelTy, kernel.Pi("Q", kRelTy,
+				kernel.Arrow(
+					kApps(kernel.Const(rel.AssumeRelKContract), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					kApps(kernel.Const(rel.RelHoareK), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+				),
+			))))
+		}
+		// ∀ p : Program, ∀ P Q : RelPred, AssumeRelContract p P Q -> RelHoare p P Q
+		relTy := kernel.Const(rel.RelPredType)
+		return kernel.Pi("p", progTy, kernel.Pi("P", relTy, kernel.Pi("Q", relTy,
+			kernel.Arrow(
+				kApps(kernel.Const(rel.AssumeRelContract), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+				kApps(kernel.Const(rel.RelHoare), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+			),
+		)))
 	case Rung3Liveness:
 		fairCtor := opsem.FairnessNo
 		switch ob.Fairness {
@@ -772,37 +854,90 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 			fairCtor = opsem.FairnessStrong
 		}
 		actTy := kernel.Const(opsem.ActionType)
-		predTy := kernel.Arrow(sysCfgTy, kernel.Prop())
-		// ∀ p : Program, ∀ A : Action, ∀ tr : InfTrace, ∀ P Q : SysConfig -> Prop,
-		//   FairInfTrace p <fairCtor> (ProgAction p A) tr -> LeadsTo tr P Q -> LeadsTo tr P Q
-		// Under (p=4, A=3, tr=2, P=1, Q=0):
-		progAct := kernel.App(kernel.App(kernel.Const(live.ProgAction), kernel.Var(4)), kernel.Var(3))
-		fairHyp := kernel.App(kernel.App(kernel.App(kernel.App(kernel.Const(opsem.FairInfTrace), kernel.Var(4)), kernel.Const(fairCtor)), progAct), kernel.Var(2))
-		leadsTo := kernel.App(kernel.App(kernel.App(kernel.Const(live.LeadsTo), kernel.Var(2)), kernel.Var(1)), kernel.Var(0))
-		return kernel.Pi("p", progTy,
-			kernel.Pi("A", actTy,
-				kernel.Pi("tr", infTrTy,
-					kernel.Pi("P", predTy,
-						kernel.Pi("Q", predTy,
-							kernel.Arrow(fairHyp, kernel.Arrow(leadsTo, leadsTo)),
+		statePredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
+		succN := kernel.App(kernel.Const(opsem.NatSucc), kernel.Var(0))
+		// Under outer binders: 5=p, 4=A, 3=tr, 2=P, 1=Q, 0=rank
+		enabledPrem := func(p, A, tr, P, Q kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kArrows(
+				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+				kApps(kernel.Const(opsem.Enabled), kApps(kernel.Const(live.ProgAction), kShift(p, 1), kShift(A, 1)), kernel.App(kShift(tr, 1), kernel.Var(0))),
+			))
+		}
+		nonIncPrem := func(tr, P, Q, rank kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kArrows(
+				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+				kOr(
+					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
+					kAnd(
+						kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), succN)),
+						kApps(kernel.Const(opsem.NatLe),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), succN)),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+					),
+				),
+			))
+		}
+		decPrem := func(p, A, tr, P, Q, rank kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kArrows(
+				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+				kApps(kernel.Const(opsem.Taken), kApps(kernel.Const(live.ProgAction), kShift(p, 1), kShift(A, 1)), kShift(tr, 1), kernel.Var(0)),
+				kOr(
+					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
+					kAnd(
+						kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), succN)),
+						kApps(kernel.Const(opsem.NatLt),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), succN)),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+					),
+				),
+			))
+		}
+		return kernel.Pi("p", progTy, kernel.Pi("A", actTy, kernel.Pi("tr", infTrTy,
+			kernel.Pi("P", statePredTy, kernel.Pi("Q", statePredTy, kernel.Pi("rank", kernel.Arrow(sysCfgTy, natTy),
+				kArrows(
+					kApps(kernel.Const(opsem.FairInfTrace), kernel.Var(5), kernel.Const(fairCtor), kApps(kernel.Const(live.ProgAction), kernel.Var(5), kernel.Var(4)), kernel.Var(3)),
+					enabledPrem(kernel.Var(5), kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
+					nonIncPrem(kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					decPrem(kernel.Var(5), kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					kApps(kernel.Const(live.LeadsTo), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
+				),
+			))),
+		)))
+	case Rung3HyperRefines:
+		simRelTy := kArrows(sysCfgTy, sysCfgTy, kernel.Prop())
+		return kernel.Pi("pI", progTy, kernel.Pi("pS", progTy, kernel.Pi("R", simRelTy,
+			kernel.Pi("c0i", sysCfgTy, kernel.Pi("c0s", sysCfgTy,
+				kArrows(
+					kApps(kernel.Const(rel.Simulates), kernel.Var(4), kernel.Var(3), kernel.Var(2)),
+					kApps(kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					kernel.Pi("tri", infTrTy,
+						kArrows(
+							kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(5), kernel.Var(0)),
+							kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
+							kExists(infTrTy, kernel.Lam("trs", infTrTy,
+								kAnd(
+									kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(5), kernel.Var(0)),
+									kAnd(
+										kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
+										kernel.Pi("n", natTy, kApps(kernel.Var(5), kernel.App(kernel.Var(2), kernel.Var(0)), kernel.App(kernel.Var(1), kernel.Var(0)))),
+									),
+								),
+							)),
 						),
 					),
 				),
-			),
-		)
-	case Rung3HyperRefines:
-		simRelTy := kernel.Arrow(sysCfgTy, kernel.Arrow(sysCfgTy, kernel.Prop()))
-		// ∀ pI pS : Program, ∀ R : SysConfig -> SysConfig -> Prop, Simulates pI pS R -> Simulates pI pS R
-		sim := kernel.App(kernel.App(kernel.App(kernel.Const(rel.Simulates), kernel.Var(2)), kernel.Var(1)), kernel.Var(0))
-		return kernel.Pi("pI", progTy,
-			kernel.Pi("pS", progTy,
-				kernel.Pi("R", simRelTy,
-					kernel.Arrow(sim, sim),
-				),
-			),
-		)
+			)),
+		)))
 	default:
-		return kernel.Pi("P", kernel.Prop(), kernel.Arrow(kernel.Var(0), kernel.Var(0)))
+		return kernel.Pi("p", progTy, kernel.Pi("tr", infTrTy,
+			kernel.Arrow(
+				kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(1), kernel.Var(0)),
+				kernel.Pi("n", natTy, kernel.App(kernel.Const(csl.IsSafe), kernel.App(kernel.Var(1), kernel.Var(0)))),
+			),
+		))
 	}
 }
 
@@ -814,15 +949,29 @@ func verifyVMethod(ex *coreir.Expr) (string, bool) {
 	if ex == nil || ex.Kind != coreir.ExprCall {
 		return "", false
 	}
-	if strings.Contains(ex.CalleeSym, "(*V).") || strings.Contains(ex.CalleeSym, ".V.") {
+	if isVerifyPkgPath(ex.CalleeSym) && (strings.Contains(ex.CalleeSym, "(*V).") || strings.Contains(ex.CalleeSym, ".V.")) {
 		if idx := strings.LastIndexByte(ex.CalleeSym, '.'); idx >= 0 {
 			return ex.CalleeSym[idx+1:], true
 		}
 	}
-	if ex.Fun != nil && ex.Fun.Kind == coreir.ExprSelector && isPropMethod(ex.Fun.Sel) {
+	if ex.Fun != nil && ex.Fun.Kind == coreir.ExprSelector && isPropMethod(ex.Fun.Sel) && isVerifyVReceiver(ex.Fun.X) {
 		return ex.Fun.Sel, true
 	}
 	return "", false
+}
+
+func isVerifyVReceiver(rx *coreir.Expr) bool {
+	if rx == nil {
+		return false
+	}
+	t := rx.Type
+	if t.Kind == coreir.TypePtr && t.Elem != nil {
+		t = *t.Elem
+	}
+	if t.Kind == coreir.TypeNamed {
+		return strings.HasSuffix(t.Sym, "go-verify.V") || t.Sym == "verify.V"
+	}
+	return false
 }
 
 func verifyPkgFunc(sym string) (string, bool) {

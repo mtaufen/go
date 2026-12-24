@@ -382,3 +382,44 @@ func TestVerifyCacheHitCopiesOutVSum(t *testing.T) {
 		t.Fatalf("cached out2 mismatch:\n got: %s\nwant: %s", gotBytes, wantBytes)
 	}
 }
+
+func TestStripProofFilesCompiledAndDeps(t *testing.T) {
+	dep := &load.Package{
+		PackagePublic: load.PackagePublic{
+			ImportPath:      "example.com/dep",
+			GoFiles:         []string{"dep.go", "dep_proof.go"},
+			CompiledGoFiles: []string{"/cache/dep.go", "/cache/dep_proof.go"},
+			TestGoFiles:     []string{"dep_test.go", "dep_proof.go"},
+		},
+	}
+	root := &load.Package{
+		PackagePublic: load.PackagePublic{
+			ImportPath:      "example.com/root",
+			GoFiles:         []string{"root.go", "root_proof.go"},
+			CompiledGoFiles: []string{"/cache/root.go", "/cache/root_proof.go"},
+			XTestGoFiles:    []string{"root_xtest.go", "root_xtest_proof.go"},
+		},
+	}
+	root.Internal.Imports = []*load.Package{dep}
+
+	stripProofFiles(root)
+
+	if !slices.Equal(root.GoFiles, []string{"root.go"}) {
+		t.Errorf("root.GoFiles = %v, want [root.go]", root.GoFiles)
+	}
+	if !slices.Equal(root.CompiledGoFiles, []string{"/cache/root.go"}) {
+		t.Errorf("root.CompiledGoFiles = %v, want [/cache/root.go]", root.CompiledGoFiles)
+	}
+	if !slices.Equal(root.XTestGoFiles, []string{"root_xtest.go"}) {
+		t.Errorf("root.XTestGoFiles = %v, want [root_xtest.go]", root.XTestGoFiles)
+	}
+	if !slices.Equal(dep.GoFiles, []string{"dep.go"}) {
+		t.Errorf("dep.GoFiles = %v, want [dep.go]", dep.GoFiles)
+	}
+	if !slices.Equal(dep.CompiledGoFiles, []string{"/cache/dep.go"}) {
+		t.Errorf("dep.CompiledGoFiles = %v, want [/cache/dep.go]", dep.CompiledGoFiles)
+	}
+	if !slices.Equal(dep.TestGoFiles, []string{"dep_test.go"}) {
+		t.Errorf("dep.TestGoFiles = %v, want [dep_test.go]", dep.TestGoFiles)
+	}
+}

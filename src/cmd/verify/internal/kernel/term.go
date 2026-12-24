@@ -792,6 +792,13 @@ func substTermLevels(t Term, params []string, args []Level) Term {
 	}
 }
 
+// TermsAlphaEq reports whether a and b are syntactically alpha-equivalent
+// (ignoring binder names and level equivalence). It is read-only and never
+// mutates any environment.
+func TermsAlphaEq(a, b Term) bool {
+	return alphaEq(a, b)
+}
+
 // alphaEq reports whether a and b are syntactically equal modulo binder names and level equivalence.
 func alphaEq(a, b Term) bool {
 	if a == nil || b == nil {

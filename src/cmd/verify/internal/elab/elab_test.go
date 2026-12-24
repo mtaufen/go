@@ -15,6 +15,8 @@ import (
 
 	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/kernel"
+	"cmd/verify/internal/logic/csl"
+	"cmd/verify/internal/logic/live"
 	"cmd/verify/internal/logic/opsem"
 	"cmd/verify/internal/logic/rel"
 	"cmd/verify/internal/tcb"
@@ -69,6 +71,24 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 					{Name: "v", Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "github.com/mtaufen/go-verify.V"}}},
 				},
 				Body: []coreir.Stmt{
+					// Unrelated db.Exists(ctx, key) must NOT be misclassified as a spec obligation.
+					{
+						Kind: coreir.StmtExpr,
+						Expr: &coreir.Expr{
+							Kind:      coreir.ExprCall,
+							CallKind:  coreir.CallDirect,
+							CalleeSym: "example.com/db.(*DB).Exists",
+							Fun: &coreir.Expr{
+								Kind: coreir.ExprSelector,
+								X: &coreir.Expr{
+									Kind: coreir.ExprIdent,
+									Name: "db",
+									Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "example.com/db.DB"}},
+								},
+								Sel: "Exists",
+							},
+						},
+					},
 					{
 						Kind: coreir.StmtExpr,
 						Expr: func() *coreir.Expr {
@@ -262,9 +282,11 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 		byName[s.Name] = s
 	}
 
-	if s, ok := byName["VerifySafety"]; !ok {
-		t.Fatalf("missing VerifySafety in %+v", specs)
+	// Verify db.Exists did NOT create an extra obligation under VerifySafety.
+	if _, ok := byName["VerifySafety"]; !ok {
+		t.Fatalf("missing VerifySafety (db.Exists may have been misclassified): %+v", specs)
 	} else {
+		s := byName["VerifySafety"]
 		if s.Class != Rung123Safety {
 			t.Errorf("VerifySafety.Class = %q, want %q", s.Class, Rung123Safety)
 		}
@@ -366,10 +388,32 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 			t.Errorf("SpecObligation %q (%s) Prop failed kernel type-check: %v\nProp: %s", s.Name, s.Class, err, s.Prop)
 		}
 	}
-	// Also verify k-trace (>2) Rung123KSafety Prop type-checks as Prop.
+	// Verify k-trace (>2) Rung123KSafety Prop matches Rel.ApplyRelKContract.
 	kProp := buildObligationProp(SpecObligation{Name: "k3", Class: Rung123KSafety}, 3)
-	if err := env.AddDef("_check_k3", kernel.Prop(), kProp, nil); err != nil {
-		t.Errorf("k3 Rung123KSafety Prop failed kernel type-check: %v\nProp: %s", err, kProp)
+	if _, err := env.Prove("_prove_k3", kProp, kernel.Const(rel.ApplyRelKContract)); err != nil {
+		t.Errorf("k3 Rung123KSafety Prop not provable by Rel.ApplyRelKContract: %v", err)
+	}
+	// Verify WeakFair / StrongFair liveness, safety, k=2, and refines Props match real logic theorems (not tautologies!).
+	if _, err := env.Prove("_prove_safety", byName["VerifySafety"].Prop, kernel.Const(csl.AdequacyInfTrace)); err != nil {
+		t.Errorf("VerifySafety Prop not provable by CSL.AdequacyInfTrace: %v", err)
+	}
+	if _, err := env.Prove("_prove_ni", byName["VerifyNI"].Prop, kernel.Const(rel.ApplyRelContract)); err != nil {
+		t.Errorf("VerifyNI Prop not provable by Rel.ApplyRelContract: %v", err)
+	}
+	if _, err := env.Prove("_prove_live_wf", byName["VerifyEventually"].Prop, kernel.Const(live.LeadsToWFWeak)); err != nil {
+		t.Errorf("VerifyEventually Prop not provable by Live.LeadsToWFWeak: %v", err)
+	}
+	liveSF := buildObligationProp(SpecObligation{Name: "liveSF", Class: Rung3Liveness, Fairness: "StrongFair"}, 0)
+	if _, err := env.Prove("_prove_live_sf", liveSF, kernel.Const(live.LeadsToWFStrong)); err != nil {
+		t.Errorf("StrongFair liveness Prop not provable by Live.LeadsToWFStrong: %v", err)
+	}
+	if _, err := env.Prove("_prove_refines", byName["VerifyRefines"].Prop, kernel.Const(rel.RefinesSim)); err != nil {
+		t.Errorf("VerifyRefines Prop not provable by Rel.RefinesSim: %v", err)
+	}
+	// Verify NoFairness liveness Prop cannot be discharged with LeadsToWFWeak.
+	liveNF := buildObligationProp(SpecObligation{Name: "liveNF", Class: Rung3Liveness, Fairness: "NoFairness"}, 0)
+	if _, err := env.Prove("_prove_live_nf", liveNF, kernel.Const(live.LeadsToWFWeak)); err == nil {
+		t.Errorf("NoFairness liveness Prop must NOT be provable by Live.LeadsToWFWeak")
 	}
 
 	// Opaque dependency 1-trace AssumeContract propagated via depVSums must be recorded.
@@ -419,14 +463,159 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 	}
 }
 
+func TestMultiObligationSiblingTrap8AndTCB(t *testing.T) {
+	prog := &coreir.Program{
+		PkgPath: "example.com/multi",
+		Funcs: map[string]*coreir.Func{
+			"example.com/multi.VerifyBoth": {
+				Sym:  "example.com/multi.VerifyBoth",
+				Name: "VerifyBoth",
+				Body: []coreir.Stmt{
+					{
+						Kind: coreir.StmtExpr,
+						Expr: func() *coreir.Expr {
+							c := pkgCall("AssumeContract", coreir.Expr{Kind: coreir.ExprIdent, Name: "ext.OneTrace", Sym: "ext.OneTrace"})
+							return &c
+						}(),
+					},
+					{
+						Kind: coreir.StmtExpr,
+						Expr: func() *coreir.Expr {
+							c := vCall("Safety", pkgCall("Sequential"), closureExpr("example.com/multi.s"))
+							return &c
+						}(),
+					},
+					{
+						Kind: coreir.StmtExpr,
+						Expr: func() *coreir.Expr {
+							c := vCall("NonInterference", pkgCall("Sequential"), closureExpr("example.com/multi.ni"))
+							return &c
+						}(),
+					},
+				},
+			},
+		},
+	}
+	specs, err := ElaborateSpecs(prog, nil)
+	if err != nil {
+		t.Fatalf("ElaborateSpecs: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 obligations, got %d: %+v", len(specs), specs)
+	}
+	for _, s := range specs {
+		found := false
+		for _, a := range s.Assumptions {
+			if a.Kind == tcb.KindAssumeContract && a.Symbol == "ext.OneTrace" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("obligation %q (%s) missing sibling AssumeContract ext.OneTrace: %+v", s.Name, s.Class, s.Assumptions)
+		}
+	}
+	env, err := DefaultLogicEnv()
+	if err != nil {
+		t.Fatalf("DefaultLogicEnv: %v", err)
+	}
+	_, err = CheckCertificates(env, specs, nil)
+	var rpErr *RefinementParadoxError
+	if !errors.As(err, &rpErr) {
+		t.Fatalf("expected *RefinementParadoxError on second obligation NonInterference, got %T: %v", err, err)
+	}
+}
+
+func TestDBExistsNotMisclassified(t *testing.T) {
+	prog := &coreir.Program{
+		PkgPath: "example.com/app",
+		Funcs: map[string]*coreir.Func{
+			"example.com/app.VerifyApp": {
+				Sym:  "example.com/app.VerifyApp",
+				Name: "VerifyApp",
+				Body: []coreir.Stmt{
+					{
+						Kind: coreir.StmtExpr,
+						Expr: &coreir.Expr{
+							Kind: coreir.ExprCall,
+							Fun: &coreir.Expr{
+								Kind: coreir.ExprSelector,
+								X: &coreir.Expr{
+									Kind: coreir.ExprIdent,
+									Name: "db",
+									Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "example.com/db.DB"}},
+								},
+								Sel: "Exists",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	specs, err := ElaborateSpecs(prog, nil)
+	if err != nil {
+		t.Fatalf("ElaborateSpecs: %v", err)
+	}
+	if len(specs) != 1 || specs[0].Class != Rung123Safety {
+		t.Fatalf("db.Exists must not promote VerifyApp to Rung3Liveness; got %+v", specs)
+	}
+}
+
+func writeCertFile(t *testing.T, cert kernel.Certificate) string {
+	t.Helper()
+	b, err := kernel.EncodeCert(cert)
+	if err != nil {
+		t.Fatalf("EncodeCert: %v", err)
+	}
+	p := filepath.Join(t.TempDir(), "cert.vcert")
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatalf("WriteFile cert: %v", err)
+	}
+	return p
+}
+
 func TestCheckCertificatesAndTrap8(t *testing.T) {
 	env, err := DefaultLogicEnv()
 	if err != nil {
 		t.Fatalf("DefaultLogicEnv: %v", err)
 	}
 
-	// Build a valid trivial kernel.Certificate.
-	cert := kernel.Certificate{
+	safetySpec := SpecObligation{Name: "VerifySafety", Class: Rung123Safety}
+	safetySpec.Prop = buildObligationProp(safetySpec, 0)
+	niSpec := SpecObligation{Name: "VerifyNI", Class: Rung123KSafety}
+	niSpec.Prop = buildObligationProp(niSpec, 2)
+
+	// Real kernel-valid certificate proving actual SpecObligation.Prop (not P -> P).
+	safetyCert := kernel.Certificate{
+		Version:    kernel.CertVersion,
+		KernelHash: kernel.KernelHash(),
+		Theorems: []kernel.TheoremCert{
+			{
+				Name:  "VerifySafety",
+				Prop:  safetySpec.Prop,
+				Proof: kernel.Const(csl.AdequacyInfTrace),
+			},
+		},
+	}
+	safetyPath := writeCertFile(t, safetyCert)
+
+	thms, err := CheckCertificates(env, []SpecObligation{safetySpec}, []string{safetyPath})
+	if err != nil {
+		t.Fatalf("CheckCertificates valid safety cert failed: %v", err)
+	}
+	if len(thms) != 1 || thms[0].Name() != "VerifySafety" {
+		t.Fatalf("unexpected theorems: %+v", thms)
+	}
+
+	// Negative: empty certPaths with non-empty specs must fail (completeness).
+	if _, err := CheckCertificates(env, []SpecObligation{safetySpec}, nil); err == nil {
+		t.Fatal("expected error for missing theorem / empty certPaths, got nil")
+	} else if !strings.Contains(err.Error(), "missing verified theorem") {
+		t.Fatalf("unexpected error for empty certPaths: %v", err)
+	}
+
+	// Negative: wrong proposition (∀ P, P -> P) submitted for VerifySafety must fail.
+	wrongPropCert := kernel.Certificate{
 		Version:    kernel.CertVersion,
 		KernelHash: kernel.KernelHash(),
 		Theorems: []kernel.TheoremCert{
@@ -437,24 +626,37 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 			},
 		},
 	}
-	certBytes, err := kernel.EncodeCert(cert)
-	if err != nil {
-		t.Fatalf("EncodeCert: %v", err)
-	}
-	certPath := filepath.Join(t.TempDir(), "ok.vcert")
-	if err := os.WriteFile(certPath, certBytes, 0o644); err != nil {
-		t.Fatalf("WriteFile cert: %v", err)
+	wrongPropPath := writeCertFile(t, wrongPropCert)
+	if _, err := CheckCertificates(env, []SpecObligation{safetySpec}, []string{wrongPropPath}); err == nil {
+		t.Fatal("expected error for wrong proposition, got nil")
+	} else if !strings.Contains(err.Error(), "proposition mismatch") {
+		t.Fatalf("unexpected error for wrong proposition: %v", err)
 	}
 
-	// Valid safety obligation passes.
-	thms, err := CheckCertificates(env, []SpecObligation{
-		{Name: "VerifySafety", Class: Rung123Safety},
-	}, []string{certPath})
-	if err != nil {
-		t.Fatalf("CheckCertificates valid cert failed: %v", err)
+	// Negative: certificate smuggling a DeclAxiom{Name: "unsound"} must fail.
+	unsoundCert := kernel.Certificate{
+		Version:    kernel.CertVersion,
+		KernelHash: kernel.KernelHash(),
+		Decls: []kernel.Decl{
+			{
+				Kind: kernel.DeclAxiom,
+				Name: "unsound",
+				Type: safetySpec.Prop,
+			},
+		},
+		Theorems: []kernel.TheoremCert{
+			{
+				Name:  "VerifySafety",
+				Prop:  safetySpec.Prop,
+				Proof: kernel.Const("unsound"),
+			},
+		},
 	}
-	if len(thms) != 1 || thms[0].Name() != "VerifySafety" {
-		t.Fatalf("unexpected theorems: %+v", thms)
+	unsoundPath := writeCertFile(t, unsoundCert)
+	if _, err := CheckCertificates(env, []SpecObligation{safetySpec}, []string{unsoundPath}); err == nil {
+		t.Fatal("expected error for smuggled DeclAxiom 'unsound', got nil")
+	} else if !strings.Contains(err.Error(), "unaccounted user axiom") || !strings.Contains(err.Error(), "unsound") {
+		t.Fatalf("unexpected error for smuggled DeclAxiom: %v", err)
 	}
 
 	// Draft JSON from proof.Builder (lacking kernel proof terms) must be rejected.
@@ -463,158 +665,218 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 	if err := os.WriteFile(draftPath, []byte(draftJSON), 0o644); err != nil {
 		t.Fatalf("WriteFile draft: %v", err)
 	}
-	if _, err := CheckCertificates(env, []SpecObligation{{Name: "VerifySafety", Class: Rung123Safety}}, []string{draftPath}); err == nil {
+	if _, err := CheckCertificates(env, []SpecObligation{safetySpec}, []string{draftPath}); err == nil {
 		t.Fatal("expected rejection for unverified proof.Builder draft JSON, got nil")
 	} else if !strings.Contains(err.Error(), "draft JSON") {
 		t.Fatalf("expected draft JSON error message, got: %v", err)
 	}
 
-	// Trap #8: 1-trace AssumeContract in Rung123KSafety must be rejected.
-	_, err = CheckCertificates(env, []SpecObligation{
-		{
-			Name:  "VerifyNI",
-			Class: Rung123KSafety,
-			Assumptions: []tcb.Entry{
-				{Kind: tcb.KindAssumeContract, Symbol: "ext.Op", Detail: "1-trace"},
+	// Valid NI certificate using Rel.ApplyRelContract and AssumeRelContract succeeds.
+	niCert := kernel.Certificate{
+		Version:    kernel.CertVersion,
+		KernelHash: kernel.KernelHash(),
+		Theorems: []kernel.TheoremCert{
+			{
+				Name:  "VerifyNI",
+				Prop:  niSpec.Prop,
+				Proof: kernel.Const(rel.ApplyRelContract),
 			},
 		},
-	}, []string{certPath})
-	if err == nil {
-		t.Fatal("expected Trap #8 rejection for AssumeContract in Rung123KSafety, got nil")
 	}
-
-	// Trap #8: 1-trace AssumeContract in Rung3HyperRefines must be rejected.
-	_, err = CheckCertificates(env, []SpecObligation{
-		{
-			Name:  "VerifyRefines",
-			Class: Rung3HyperRefines,
-			Assumptions: []tcb.Entry{
-				{Kind: tcb.KindAssumeContract, Symbol: "ext.Op", Detail: "1-trace"},
-			},
-		},
-	}, []string{certPath})
-	if err == nil {
-		t.Fatal("expected Trap #8 rejection for AssumeContract in Rung3HyperRefines, got nil")
-	}
-
-	// AssumeRelContract in Rung123KSafety is allowed.
-	_, err = CheckCertificates(env, []SpecObligation{
-		{
-			Name:  "VerifyNI",
-			Class: Rung123KSafety,
-			Assumptions: []tcb.Entry{
-				{Kind: tcb.KindAssumeRelContract, Symbol: "ext.Op", Detail: "2-trace"},
-			},
-		},
-	}, []string{certPath})
-	if err != nil {
+	niPath := writeCertFile(t, niCert)
+	niWithRel := niSpec
+	niWithRel.Assumptions = []tcb.Entry{{Kind: tcb.KindAssumeRelContract, Symbol: "ext.Op", Detail: "2-trace"}}
+	if _, err := CheckCertificates(env, []SpecObligation{niWithRel}, []string{niPath}); err != nil {
 		t.Fatalf("AssumeRelContract should be allowed in Rung123KSafety, got: %v", err)
 	}
 
-	// Trap #8: certificate referencing Rel.Assume1Contract inside a Rung123KSafety theorem must be rejected.
-	badCert := kernel.Certificate{
-		Version:    kernel.CertVersion,
-		KernelHash: kernel.KernelHash(),
-		Theorems: []kernel.TheoremCert{
-			{
-				Name: "VerifyNI",
-				Prop: kernel.Pi("p", kernel.Const(opsem.ProgramType),
-					kernel.Pi("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-						kernel.Pi("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-							kernel.Arrow(
-								kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
-								kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
-							),
-						),
-					),
-				),
-				Proof: kernel.Lam("p", kernel.Const(opsem.ProgramType),
-					kernel.Lam("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-						kernel.Lam("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-							kernel.Lam("h",
-								kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
-								kernel.Var(0),
-							),
-						),
-					),
-				),
-			},
-		},
-	}
-	badBytes, err := kernel.EncodeCert(badCert)
-	if err != nil {
-		t.Fatalf("EncodeCert bad: %v", err)
-	}
-	badPath := filepath.Join(t.TempDir(), "bad.vcert")
-	if err := os.WriteFile(badPath, badBytes, 0o644); err != nil {
-		t.Fatalf("WriteFile bad cert: %v", err)
-	}
-	// First confirm the bad cert is genuinely kernel-valid on its own so Trap #8 is what rejects it.
-	if _, vErr := kernel.VerifyCert(env, badCert); vErr != nil {
-		t.Fatalf("expected badCert to be kernel-valid (to prove Trap #8 rejects it): %v", vErr)
-	}
+	// Trap #8: 1-trace AssumeContract in Rung123KSafety / Rung3HyperRefines must be rejected.
 	_, err = CheckCertificates(env, []SpecObligation{
-		{Name: "VerifyNI", Class: Rung123KSafety},
-	}, []string{badPath})
+		{
+			Name:        "VerifyNI",
+			Class:       Rung123KSafety,
+			Prop:        niSpec.Prop,
+			Assumptions: []tcb.Entry{{Kind: tcb.KindAssumeContract, Symbol: "ext.Op", Detail: "1-trace"}},
+		},
+	}, []string{niPath})
 	var rpErr *RefinementParadoxError
 	if !errors.As(err, &rpErr) {
-		t.Fatalf("expected *RefinementParadoxError when cert theorem references Rel.Assume1Contract, got %T: %v", err, err)
-	}
-
-	// Trap #8: DeclDef alias hiding Rel.Assume1Contract must also be rejected.
-	aliasCert := kernel.Certificate{
-		Version:    kernel.CertVersion,
-		KernelHash: kernel.KernelHash(),
-		Decls: []kernel.Decl{
-			{
-				Kind: kernel.DeclDef,
-				Name: "Hidden1C",
-				Type: kernel.Arrow(kernel.Const(opsem.ProgramType),
-					kernel.Arrow(kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-						kernel.Arrow(kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()), kernel.Prop()))),
-				Val: kernel.Const(rel.Assume1Contract),
-			},
-		},
-		Theorems: []kernel.TheoremCert{
-			{
-				Name: "VerifyNI",
-				Prop: kernel.Pi("p", kernel.Const(opsem.ProgramType),
-					kernel.Pi("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-						kernel.Pi("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-							kernel.Arrow(
-								kernel.App(kernel.App(kernel.App(kernel.Const("Hidden1C"), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
-								kernel.App(kernel.App(kernel.App(kernel.Const("Hidden1C"), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
-							),
-						),
-					),
-				),
-				Proof: kernel.Lam("p", kernel.Const(opsem.ProgramType),
-					kernel.Lam("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-						kernel.Lam("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
-							kernel.Lam("h",
-								kernel.App(kernel.App(kernel.App(kernel.Const("Hidden1C"), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
-								kernel.Var(0),
-							),
-						),
-					),
-				),
-			},
-		},
-	}
-	aliasBytes, err := kernel.EncodeCert(aliasCert)
-	if err != nil {
-		t.Fatalf("EncodeCert alias: %v", err)
-	}
-	aliasPath := filepath.Join(t.TempDir(), "alias.vcert")
-	if err := os.WriteFile(aliasPath, aliasBytes, 0o644); err != nil {
-		t.Fatalf("WriteFile alias cert: %v", err)
+		t.Fatalf("expected *RefinementParadoxError for AssumeContract in Rung123KSafety, got %T: %v", err, err)
 	}
 	_, err = CheckCertificates(env, []SpecObligation{
-		{Name: "VerifyNI", Class: Rung123KSafety},
-	}, []string{aliasPath})
+		{
+			Name:        "VerifyRefines",
+			Class:       Rung3HyperRefines,
+			Assumptions: []tcb.Entry{{Kind: tcb.KindAssumeContract, Symbol: "ext.Op", Detail: "1-trace"}},
+		},
+	}, []string{niPath})
 	if !errors.As(err, &rpErr) {
-		t.Fatalf("expected *RefinementParadoxError for DeclDef alias hiding Rel.Assume1Contract, got %T: %v", err, err)
+		t.Fatalf("expected *RefinementParadoxError for AssumeContract in Rung3HyperRefines, got %T: %v", err, err)
 	}
+
+	// Trap #8: DeclDef alias (Val), DeclDef.Type, DeclAxiom.Type, and DeclInductive hiding Rel.Assume1Contract.
+	oneCPredTy := kernel.Arrow(kernel.Const(opsem.ProgramType),
+		kernel.Arrow(kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+			kernel.Arrow(kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()), kernel.Prop())))
+	mkRelIdCert := func(decls []kernel.Decl, head kernel.Term) kernel.Certificate {
+		body := kernel.App(kernel.App(kernel.App(head, kernel.Var(2)), kernel.Var(1)), kernel.Var(0))
+		return kernel.Certificate{
+			Version:    kernel.CertVersion,
+			KernelHash: kernel.KernelHash(),
+			Decls:      decls,
+			Theorems: []kernel.TheoremCert{
+				{
+					Name: "VerifyNI",
+					Prop: kernel.Pi("p", kernel.Const(opsem.ProgramType),
+						kernel.Pi("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+							kernel.Pi("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+								kernel.Arrow(body, body),
+							),
+						),
+					),
+					Proof: kernel.Lam("p", kernel.Const(opsem.ProgramType),
+						kernel.Lam("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+							kernel.Lam("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+								kernel.Lam("h", body, kernel.Var(0)),
+							),
+						),
+					),
+				},
+			},
+		}
+	}
+
+	t.Run("trap8 direct Assume1Contract", func(t *testing.T) {
+		p := writeCertFile(t, mkRelIdCert(nil, kernel.Const(rel.Assume1Contract)))
+		_, err := CheckCertificates(env, []SpecObligation{niSpec}, []string{p})
+		if !errors.As(err, &rpErr) {
+			t.Fatalf("expected *RefinementParadoxError, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("trap8 DeclDef Val alias", func(t *testing.T) {
+		p := writeCertFile(t, mkRelIdCert([]kernel.Decl{
+			{Kind: kernel.DeclDef, Name: "Hidden1C", Type: oneCPredTy, Val: kernel.Const(rel.Assume1Contract)},
+		}, kernel.Const("Hidden1C")))
+		_, err := CheckCertificates(env, []SpecObligation{niSpec}, []string{p})
+		if !errors.As(err, &rpErr) {
+			t.Fatalf("expected *RefinementParadoxError, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("trap8 DeclAxiom Type reference", func(t *testing.T) {
+		axProp := kernel.Pi("p", kernel.Const(opsem.ProgramType),
+			kernel.Pi("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+				kernel.Pi("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+					kernel.Arrow(
+						kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
+						kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
+					),
+				),
+			),
+		)
+		cert := kernel.Certificate{
+			Version:    kernel.CertVersion,
+			KernelHash: kernel.KernelHash(),
+			Decls:      []kernel.Decl{{Kind: kernel.DeclAxiom, Name: "Ax1C", Type: axProp}},
+			Theorems:   []kernel.TheoremCert{{Name: "VerifyNI", Prop: axProp, Proof: kernel.Const("Ax1C")}},
+		}
+		p := writeCertFile(t, cert)
+		_, err := CheckCertificates(env, []SpecObligation{niSpec}, []string{p})
+		if !errors.As(err, &rpErr) {
+			t.Fatalf("expected *RefinementParadoxError for DeclAxiom.Type, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("trap8 DeclDef Type reference", func(t *testing.T) {
+		tyRef := kernel.Pi("p", kernel.Const(opsem.ProgramType),
+			kernel.Pi("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+				kernel.Pi("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+					kernel.Arrow(
+						kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
+						kernel.Prop(),
+					),
+				),
+			),
+		)
+		cert := kernel.Certificate{
+			Version:    kernel.CertVersion,
+			KernelHash: kernel.KernelHash(),
+			Decls: []kernel.Decl{
+				{
+					Kind: kernel.DeclDef,
+					Name: "DefWithType1C",
+					Type: tyRef,
+					Val: kernel.Lam("p", kernel.Const(opsem.ProgramType),
+						kernel.Lam("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+							kernel.Lam("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+								kernel.Lam("h", kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
+									kernel.Const(opsem.TrueType),
+								),
+							),
+						),
+					),
+				},
+			},
+			Theorems: []kernel.TheoremCert{
+				{
+					Name:  "VerifyNI",
+					Prop:  kernel.Pi("h", kernel.Const("DefWithType1C"), kernel.Const("DefWithType1C")),
+					Proof: kernel.Const("DefWithType1C"),
+				},
+			},
+		}
+		p := writeCertFile(t, cert)
+		_, err := CheckCertificates(env, []SpecObligation{niSpec}, []string{p})
+		if !errors.As(err, &rpErr) {
+			t.Fatalf("expected *RefinementParadoxError for DeclDef.Type, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("trap8 DeclInductive ctor reference", func(t *testing.T) {
+		cert := kernel.Certificate{
+			Version:    kernel.CertVersion,
+			KernelHash: kernel.KernelHash(),
+			Decls: []kernel.Decl{
+				{
+					Kind: kernel.DeclInductive,
+					Name: "Wrap1C",
+					Inductive: &kernel.InductiveDecl{
+						Name:      "Wrap1C",
+						NumParams: 0,
+						Type:      kernel.Prop(),
+						Ctors: []kernel.CtorDecl{
+							{
+								Name: "Wrap1C.mk",
+								Type: kernel.Arrow(
+									kernel.Pi("p", kernel.Const(opsem.ProgramType),
+										kernel.Pi("P", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+											kernel.Pi("Q", kernel.Arrow(kernel.Const(opsem.SysConfigType), kernel.Prop()),
+												kernel.App(kernel.App(kernel.App(kernel.Const(rel.Assume1Contract), kernel.Var(2)), kernel.Var(1)), kernel.Var(0)),
+											),
+										),
+									),
+									kernel.Const("Wrap1C"),
+								),
+							},
+						},
+					},
+				},
+			},
+			Theorems: []kernel.TheoremCert{
+				{
+					Name:  "VerifyNI",
+					Prop:  kernel.Arrow(kernel.Const("Wrap1C"), kernel.Const("Wrap1C")),
+					Proof: kernel.Lam("w", kernel.Const("Wrap1C"), kernel.Var(0)),
+				},
+			},
+		}
+		p := writeCertFile(t, cert)
+		_, err := CheckCertificates(env, []SpecObligation{niSpec}, []string{p})
+		if !errors.As(err, &rpErr) {
+			t.Fatalf("expected *RefinementParadoxError for DeclInductive, got %T: %v", err, err)
+		}
+	})
 }
 
 func TestAnchorMismatchStructuredJSON(t *testing.T) {
