@@ -922,3 +922,298 @@ func TestSoundnessEdgeCases(t *testing.T) {
 		t.Fatalf("mutating Theorem.UserAxioms() return slice mutated Theorem state: %v", th.UserAxioms())
 	}
 }
+
+func TestRejectSortPolyLargeElimExploit(t *testing.T) {
+	env := NewEnv()
+	addFalseTrue(t, env)
+	addNat(t, env)
+	u, v := Param("u"), Param("v")
+
+	// 1. BadBool.{u} : Sort u with two constructors tt, ff.
+	mustAddInductive(t, env, InductiveDecl{
+		Name:        "BadBool",
+		LevelParams: []string{"u"},
+		NumParams:   0,
+		Type:        Sort(u),
+		Ctors: []CtorDecl{
+			{Name: "BadBool.tt", Type: Const("BadBool", u)},
+			{Name: "BadBool.ff", Type: Const("BadBool", u)},
+		},
+	})
+	// Passing an extra motive universe param (large elimination) must be rejected.
+	if err := env.AddDef("badbool_large_ref", Sort(Succ(Zero())), Const("BadBool.rec", Zero(), Succ(Zero())), nil); err == nil {
+		t.Fatalf("BadBool.rec unexpectedly accepted a motive universe parameter (allows proving False)")
+	}
+	// Full False exploit attempt:
+	//   P x := BadBool.rec.{0,1} (fun _ => Prop) True False x
+	//   eq  := Eq.refl.{0} BadBool.{0} tt : Eq BadBool.{0} tt ff (by proof irrelevance)
+	//   pf  := Eq.rec Prop (P tt) (fun Q _ => Q) True.intro (P ff) (congrArg P eq) : False
+	bb0 := Const("BadBool", Zero())
+	pExploit := Lam("x", bb0,
+		App(App(App(App(Const("BadBool.rec", Zero(), Succ(Zero())),
+			Lam("_", bb0, Prop())),
+			Const("True")),
+			Const("False")),
+			Var(0)),
+	)
+	if err := env.AddDef("badbool_p", Arrow(bb0, Prop()), pExploit, nil); err == nil {
+		t.Fatalf("expected BadBool.{0} elimination into Prop (Type 0) to be rejected")
+	}
+	// Even eliminating BadBool.{0} into Nat via BadBool.rec.{0} (Prop-only motive) must fail.
+	bbToNat := Lam("x", bb0,
+		App(App(App(App(Const("BadBool.rec", Zero()),
+			Lam("_", bb0, Const("Nat"))),
+			Const("Nat.zero")),
+			Const("Nat.zero")),
+			Var(0)),
+	)
+	if err := env.AddDef("badbool_to_nat", Arrow(bb0, Const("Nat")), bbToNat, nil); err == nil {
+		t.Fatalf("expected BadBool.{0} elimination into Nat to be rejected")
+	}
+
+	// 2. BadBoolMax.{u, v} : Sort (max u v) with two constructors.
+	mustAddInductive(t, env, InductiveDecl{
+		Name:        "BadBoolMax",
+		LevelParams: []string{"u", "v"},
+		NumParams:   0,
+		Type:        Sort(Max(u, v)),
+		Ctors: []CtorDecl{
+			{Name: "BadBoolMax.tt", Type: Const("BadBoolMax", u, v)},
+			{Name: "BadBoolMax.ff", Type: Const("BadBoolMax", u, v)},
+		},
+	})
+	if err := env.AddDef("badboolmax_large", Prop(), Const("BadBoolMax.rec", Zero(), Zero(), Succ(Zero())), nil); err == nil {
+		t.Fatalf("BadBoolMax.rec unexpectedly allowed large elimination")
+	}
+	bbMax00 := Const("BadBoolMax", Zero(), Zero())
+	if err := env.AddDef("badboolmax_to_prop",
+		Arrow(bbMax00, Prop()),
+		Lam("x", bbMax00,
+			App(App(App(App(Const("BadBoolMax.rec", Zero(), Zero()),
+				Lam("_", bbMax00, Prop())),
+				Const("True")),
+				Const("False")),
+				Var(0))),
+		nil,
+	); err == nil {
+		t.Fatalf("expected BadBoolMax.{0,0} elimination into Prop (Type 0) to be rejected")
+	}
+
+	// 3. BadBoolIMax.{u} : Sort (imax 1 u) with two constructors.
+	mustAddInductive(t, env, InductiveDecl{
+		Name:        "BadBoolIMax",
+		LevelParams: []string{"u"},
+		NumParams:   0,
+		Type:        Sort(IMax(Succ(Zero()), u)),
+		Ctors: []CtorDecl{
+			{Name: "BadBoolIMax.tt", Type: Const("BadBoolIMax", u)},
+			{Name: "BadBoolIMax.ff", Type: Const("BadBoolIMax", u)},
+		},
+	})
+	if err := env.AddDef("badboolimax_large", Prop(), Const("BadBoolIMax.rec", Zero(), Succ(Zero())), nil); err == nil {
+		t.Fatalf("BadBoolIMax.rec unexpectedly allowed large elimination")
+	}
+
+	// 4. Single-constructor Sort u inductive with non-Prop, non-index field must also be Prop-only!
+	mustAddInductive(t, env, InductiveDecl{
+		Name:        "BadWrap",
+		LevelParams: []string{"u"},
+		NumParams:   1,
+		Type:        Pi("α", Sort(u), Sort(u)),
+		Ctors: []CtorDecl{
+			{
+				Name: "BadWrap.mk",
+				Type: Pi("α", Sort(u), Arrow(Var(0), App(Const("BadWrap", u), Var(0)))),
+			},
+		},
+	})
+	if err := env.AddDef("badwrap_large", Prop(), Const("BadWrap.rec", Zero(), Succ(Zero())), nil); err == nil {
+		t.Fatalf("BadWrap.rec unexpectedly allowed large elimination")
+	}
+	bw0 := App(Const("BadWrap", Zero()), Const("True"))
+	if err := env.AddDef("badwrap_to_nat",
+		Arrow(bw0, Const("Nat")),
+		Lam("w", bw0,
+			App(App(App(App(Const("BadWrap.rec", Zero()), Const("True")),
+				Lam("_", bw0, Const("Nat"))),
+				Lam("_", Const("True"), Const("Nat.zero"))),
+				Var(0))),
+		nil,
+	); err == nil {
+		t.Fatalf("expected BadWrap.{0} elimination into Nat to be rejected")
+	}
+	// Even worse: BadWrap.{0} with a Prop? No, True : Prop so BadWrap.{0} True is fine only in Prop;
+	// check BadWrap.{u} with α : Sort u (non-Prop for u>0) cannot eliminate into Type.
+	if levelIsNonZero(u) || levelIsNonZero(Max(u, v)) || levelIsNonZero(IMax(Succ(Zero()), u)) {
+		t.Fatalf("levelIsNonZero returned true for level that can instantiate to 0")
+	}
+
+	// 5. Sanity: empty (PEmpty.{u}) and 0-field unit (PUnit.{u}) still allow large elimination.
+	mustAddInductive(t, env, InductiveDecl{
+		Name:        "PEmpty",
+		LevelParams: []string{"u"},
+		NumParams:   0,
+		Type:        Sort(u),
+		Ctors:       nil,
+	})
+	mustAddDef(t, env, "pempty_to_nat",
+		Arrow(Const("PEmpty", Zero()), Const("Nat")),
+		Lam("e", Const("PEmpty", Zero()),
+			App(App(Const("PEmpty.rec", Zero(), Succ(Zero())),
+				Lam("_", Const("PEmpty", Zero()), Const("Nat"))),
+				Var(0))),
+		nil,
+	)
+	mustAddInductive(t, env, InductiveDecl{
+		Name:        "PUnit",
+		LevelParams: []string{"u"},
+		NumParams:   0,
+		Type:        Sort(u),
+		Ctors: []CtorDecl{
+			{Name: "PUnit.unit", Type: Const("PUnit", u)},
+		},
+	})
+	mustAddDef(t, env, "punit_to_nat",
+		Arrow(Const("PUnit", Zero()), Const("Nat")),
+		Lam("x", Const("PUnit", Zero()),
+			App(App(App(Const("PUnit.rec", Zero(), Succ(Zero())),
+				Lam("_", Const("PUnit", Zero()), Const("Nat"))),
+				Const("Nat.zero")),
+				Var(0))),
+		nil,
+	)
+}
+
+func TestSymmetricEtaEquivalence(t *testing.T) {
+	env := NewEnv()
+	addNat(t, env)
+	nat := Const("Nat")
+	fnTy := Arrow(nat, nat)
+	succ := Const("Nat.succ")
+	succEta := Lam("n", nat, App(succ, Var(0)))
+	u1 := Succ(Zero())
+
+	// ConstTerm vs LamTerm in both directions.
+	mustProve(t, env, "eta_const_lhs", eqApp(u1, fnTy, succ, succEta), eqRefl(u1, fnTy, succ))
+	mustProve(t, env, "eta_const_rhs", eqApp(u1, fnTy, succEta, succ), eqRefl(u1, fnTy, succEta))
+
+	// VarTerm vs LamTerm in both directions.
+	varEta := Lam("n", nat, App(Var(1), Var(0)))
+	mustProve(t, env, "eta_var_lhs",
+		Pi("f", fnTy, eqApp(u1, fnTy, Var(0), varEta)),
+		Lam("f", fnTy, eqRefl(u1, fnTy, Var(0))),
+	)
+	mustProve(t, env, "eta_var_rhs",
+		Pi("f", fnTy, eqApp(u1, fnTy, varEta, Var(0))),
+		Lam("f", fnTy, eqRefl(u1, fnTy, varEta)),
+	)
+
+	// Direct isDefEq symmetry check.
+	tc := newTypeChecker(env.decls, nil)
+	eq1, err := tc.isDefEq(nil, succEta, succ)
+	if err != nil || !eq1 {
+		t.Fatalf("isDefEq(succEta, succ) = (%v, %v), want (true, nil)", eq1, err)
+	}
+	eq2, err := tc.isDefEq(nil, succ, succEta)
+	if err != nil || !eq2 {
+		t.Fatalf("isDefEq(succ, succEta) = (%v, %v), want (true, nil)", eq2, err)
+	}
+	ctx := localCtx{}.push("f", fnTy, nil)
+	eq3, err := tc.isDefEq(ctx, Var(0), varEta)
+	if err != nil || !eq3 {
+		t.Fatalf("isDefEq(f, fun n => f n) = (%v, %v), want (true, nil)", eq3, err)
+	}
+	eq4, err := tc.isDefEq(ctx, varEta, Var(0))
+	if err != nil || !eq4 {
+		t.Fatalf("isDefEq(fun n => f n, f) = (%v, %v), want (true, nil)", eq4, err)
+	}
+}
+
+func TestVerifyCertForcesUserTrackedAxioms(t *testing.T) {
+	baseEnv := NewEnv()
+	addFalseTrue(t, baseEnv)
+
+	cert := Certificate{
+		Version:    CertVersion,
+		KernelHash: KernelHash(),
+		Decls: []Decl{
+			{
+				Kind:        DeclAxiom,
+				Name:        "boom",
+				Type:        Const("False"),
+				UserTracked: false, // attempt to hide custom axiom from UserAxioms()
+			},
+		},
+		Theorems: []TheoremCert{
+			{
+				Name:  "false_from_boom",
+				Prop:  Const("False"),
+				Proof: Const("boom"),
+			},
+		},
+	}
+
+	raw, err := EncodeCert(cert)
+	if err != nil {
+		t.Fatalf("EncodeCert failed: %v", err)
+	}
+	decoded, err := DecodeCert(raw)
+	if err != nil {
+		t.Fatalf("DecodeCert failed: %v", err)
+	}
+	thms, err := VerifyCert(baseEnv, decoded)
+	if err != nil {
+		t.Fatalf("VerifyCert failed: %v", err)
+	}
+	if len(thms) != 1 {
+		t.Fatalf("expected 1 theorem, got %d", len(thms))
+	}
+	if !slices.Equal(thms[0].Axioms(), []string{"boom"}) {
+		t.Fatalf("Axioms() = %v, want [boom]", thms[0].Axioms())
+	}
+	if !slices.Equal(thms[0].UserAxioms(), []string{"boom"}) {
+		t.Fatalf("UserAxioms() = %v, want [boom] (cert must not hide custom axioms)", thms[0].UserAxioms())
+	}
+}
+
+func TestDecodeCertRejectsOversizedAndOverNested(t *testing.T) {
+	// 1. Over-nested term payload.
+	var deepTerm Term = Prop()
+	for i := 0; i < maxCertDepth+20; i++ {
+		deepTerm = Lam("x", Prop(), deepTerm)
+	}
+	rawDeepTerm, err := EncodeCert(Certificate{
+		Version:    CertVersion,
+		KernelHash: KernelHash(),
+		Decls:      []Decl{{Kind: DeclAxiom, Name: "deep", Type: deepTerm}},
+	})
+	if err != nil {
+		t.Fatalf("EncodeCert(deepTerm) failed: %v", err)
+	}
+	if _, err := DecodeCert(rawDeepTerm); err == nil {
+		t.Fatalf("DecodeCert accepted over-nested term payload (depth > %d)", maxCertDepth)
+	}
+
+	// 2. Over-nested level payload.
+	var deepLvl Level = Zero()
+	for i := 0; i < maxCertDepth+20; i++ {
+		deepLvl = Succ(deepLvl)
+	}
+	rawDeepLvl, err := EncodeCert(Certificate{
+		Version:    CertVersion,
+		KernelHash: KernelHash(),
+		Decls:      []Decl{{Kind: DeclAxiom, Name: "deepLvl", Type: Sort(deepLvl)}},
+	})
+	if err != nil {
+		t.Fatalf("EncodeCert(deepLvl) failed: %v", err)
+	}
+	if _, err := DecodeCert(rawDeepLvl); err == nil {
+		t.Fatalf("DecodeCert accepted over-nested level payload (depth > %d)", maxCertDepth)
+	}
+
+	// 3. Oversized raw byte slice.
+	oversized := make([]byte, maxCertBytes+1)
+	if _, err := DecodeCert(oversized); err == nil {
+		t.Fatalf("DecodeCert accepted oversized payload (%d bytes > %d)", len(oversized), maxCertBytes)
+	}
+}

@@ -183,7 +183,15 @@ func toWireLevel(l Level) (wireLevel, error) {
 	}
 }
 
-func fromWireLevel(w wireLevel) (Level, error) {
+const (
+	maxCertBytes = 16 << 20 // 16 MiB raw certificate size cap
+	maxCertDepth = 256      // maximum nesting depth for wire levels and terms
+)
+
+func fromWireLevel(w wireLevel, depth int) (Level, error) {
+	if depth > maxCertDepth {
+		return nil, fmt.Errorf("level nesting depth exceeds maximum %d", maxCertDepth)
+	}
 	switch w.Kind {
 	case "zero":
 		if w.Inner != nil || w.Left != nil || w.Right != nil || w.Name != "" {
@@ -194,7 +202,7 @@ func fromWireLevel(w wireLevel) (Level, error) {
 		if w.Inner == nil || w.Left != nil || w.Right != nil || w.Name != "" {
 			return nil, fmt.Errorf("invalid succ level")
 		}
-		inner, err := fromWireLevel(*w.Inner)
+		inner, err := fromWireLevel(*w.Inner, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -203,11 +211,11 @@ func fromWireLevel(w wireLevel) (Level, error) {
 		if w.Left == nil || w.Right == nil || w.Inner != nil || w.Name != "" {
 			return nil, fmt.Errorf("invalid max level")
 		}
-		left, err := fromWireLevel(*w.Left)
+		left, err := fromWireLevel(*w.Left, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		right, err := fromWireLevel(*w.Right)
+		right, err := fromWireLevel(*w.Right, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -216,11 +224,11 @@ func fromWireLevel(w wireLevel) (Level, error) {
 		if w.Left == nil || w.Right == nil || w.Inner != nil || w.Name != "" {
 			return nil, fmt.Errorf("invalid imax level")
 		}
-		left, err := fromWireLevel(*w.Left)
+		left, err := fromWireLevel(*w.Left, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		right, err := fromWireLevel(*w.Right)
+		right, err := fromWireLevel(*w.Right, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -316,13 +324,16 @@ func toWireTerm(t Term) (wireTerm, error) {
 	}
 }
 
-func fromWireTerm(w wireTerm) (Term, error) {
+func fromWireTerm(w wireTerm, depth int) (Term, error) {
+	if depth > maxCertDepth {
+		return nil, fmt.Errorf("term nesting depth exceeds maximum %d", maxCertDepth)
+	}
 	switch w.Kind {
 	case "sort":
 		if w.Level == nil || w.Index != nil || w.Name != "" || len(w.Levels) > 0 || w.Fn != nil || w.Arg != nil || w.Type != nil || w.Val != nil || w.Body != nil {
 			return nil, fmt.Errorf("invalid sort term")
 		}
-		l, err := fromWireLevel(*w.Level)
+		l, err := fromWireLevel(*w.Level, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -340,7 +351,7 @@ func fromWireTerm(w wireTerm) (Term, error) {
 		if len(w.Levels) > 0 {
 			lvls = make([]Level, len(w.Levels))
 			for i, wl := range w.Levels {
-				l, err := fromWireLevel(wl)
+				l, err := fromWireLevel(wl, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -352,11 +363,11 @@ func fromWireTerm(w wireTerm) (Term, error) {
 		if w.Fn == nil || w.Arg == nil || w.Level != nil || w.Index != nil || w.Name != "" || len(w.Levels) > 0 || w.Type != nil || w.Val != nil || w.Body != nil {
 			return nil, fmt.Errorf("invalid app term")
 		}
-		fn, err := fromWireTerm(*w.Fn)
+		fn, err := fromWireTerm(*w.Fn, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		arg, err := fromWireTerm(*w.Arg)
+		arg, err := fromWireTerm(*w.Arg, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -365,11 +376,11 @@ func fromWireTerm(w wireTerm) (Term, error) {
 		if w.Type == nil || w.Body == nil || w.Level != nil || w.Index != nil || len(w.Levels) > 0 || w.Fn != nil || w.Arg != nil || w.Val != nil {
 			return nil, fmt.Errorf("invalid lam term")
 		}
-		ty, err := fromWireTerm(*w.Type)
+		ty, err := fromWireTerm(*w.Type, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		body, err := fromWireTerm(*w.Body)
+		body, err := fromWireTerm(*w.Body, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -378,11 +389,11 @@ func fromWireTerm(w wireTerm) (Term, error) {
 		if w.Type == nil || w.Body == nil || w.Level != nil || w.Index != nil || len(w.Levels) > 0 || w.Fn != nil || w.Arg != nil || w.Val != nil {
 			return nil, fmt.Errorf("invalid pi term")
 		}
-		ty, err := fromWireTerm(*w.Type)
+		ty, err := fromWireTerm(*w.Type, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		body, err := fromWireTerm(*w.Body)
+		body, err := fromWireTerm(*w.Body, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -391,15 +402,15 @@ func fromWireTerm(w wireTerm) (Term, error) {
 		if w.Type == nil || w.Val == nil || w.Body == nil || w.Level != nil || w.Index != nil || len(w.Levels) > 0 || w.Fn != nil || w.Arg != nil {
 			return nil, fmt.Errorf("invalid let term")
 		}
-		ty, err := fromWireTerm(*w.Type)
+		ty, err := fromWireTerm(*w.Type, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		val, err := fromWireTerm(*w.Val)
+		val, err := fromWireTerm(*w.Val, depth+1)
 		if err != nil {
 			return nil, err
 		}
-		body, err := fromWireTerm(*w.Body)
+		body, err := fromWireTerm(*w.Body, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -498,6 +509,9 @@ func EncodeCert(c Certificate) ([]byte, error) {
 // DecodeCert strictly decodes a Certificate encoded by EncodeCert, rejecting
 // unknown fields, trailing bytes, and malformed level/term encodings.
 func DecodeCert(b []byte) (Certificate, error) {
+	if len(b) > maxCertBytes {
+		return Certificate{}, fmt.Errorf("decode certificate: size %d exceeds maximum %d bytes", len(b), maxCertBytes)
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	var wc wireCertificate
@@ -526,7 +540,7 @@ func DecodeCert(b []byte) (Certificate, error) {
 				if wd.Type == nil || wd.Val != nil || wd.Inductive != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s): invalid axiom fields", i, wd.Name)
 				}
-				ty, err := fromWireTerm(*wd.Type)
+				ty, err := fromWireTerm(*wd.Type, 0)
 				if err != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s) type: %w", i, wd.Name, err)
 				}
@@ -535,11 +549,11 @@ func DecodeCert(b []byte) (Certificate, error) {
 				if wd.Type == nil || wd.Val == nil || wd.Inductive != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s): invalid def fields", i, wd.Name)
 				}
-				ty, err := fromWireTerm(*wd.Type)
+				ty, err := fromWireTerm(*wd.Type, 0)
 				if err != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s) type: %w", i, wd.Name, err)
 				}
-				val, err := fromWireTerm(*wd.Val)
+				val, err := fromWireTerm(*wd.Val, 0)
 				if err != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s) val: %w", i, wd.Name, err)
 				}
@@ -549,7 +563,7 @@ func DecodeCert(b []byte) (Certificate, error) {
 				if wd.Inductive == nil || wd.Type != nil || wd.Val != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s): invalid inductive fields", i, wd.Name)
 				}
-				it, err := fromWireTerm(wd.Inductive.Type)
+				it, err := fromWireTerm(wd.Inductive.Type, 0)
 				if err != nil {
 					return Certificate{}, fmt.Errorf("decl %d (%s) inductive type: %w", i, wd.Name, err)
 				}
@@ -562,7 +576,7 @@ func DecodeCert(b []byte) (Certificate, error) {
 				if len(wd.Inductive.Ctors) > 0 {
 					ind.Ctors = make([]CtorDecl, len(wd.Inductive.Ctors))
 					for ci, wct := range wd.Inductive.Ctors {
-						cty, err := fromWireTerm(wct.Type)
+						cty, err := fromWireTerm(wct.Type, 0)
 						if err != nil {
 							return Certificate{}, fmt.Errorf("decl %d (%s) ctor %s: %w", i, wd.Name, wct.Name, err)
 						}
@@ -579,11 +593,11 @@ func DecodeCert(b []byte) (Certificate, error) {
 	if len(wc.Theorems) > 0 {
 		c.Theorems = make([]TheoremCert, len(wc.Theorems))
 		for i, wth := range wc.Theorems {
-			prop, err := fromWireTerm(wth.Prop)
+			prop, err := fromWireTerm(wth.Prop, 0)
 			if err != nil {
 				return Certificate{}, fmt.Errorf("theorem %d (%s) prop: %w", i, wth.Name, err)
 			}
-			proof, err := fromWireTerm(wth.Proof)
+			proof, err := fromWireTerm(wth.Proof, 0)
 			if err != nil {
 				return Certificate{}, fmt.Errorf("theorem %d (%s) proof: %w", i, wth.Name, err)
 			}
@@ -600,6 +614,8 @@ func DecodeCert(b []byte) (Certificate, error) {
 
 // VerifyCert strictly re-typechecks all declarations and theorem proofs in c
 // against a private clone of env. env is never mutated on either success or failure.
+// Any DeclAxiom inside an untrusted certificate is always tracked as userTracked=true
+// so certificates cannot hide custom axioms from Theorem.UserAxioms().
 func VerifyCert(env *Env, c Certificate) ([]Theorem, error) {
 	if env == nil {
 		return nil, fmt.Errorf("nil environment")
@@ -615,7 +631,8 @@ func VerifyCert(env *Env, c Certificate) ([]Theorem, error) {
 	for i, d := range c.Decls {
 		switch d.Kind {
 		case DeclAxiom:
-			if err := work.addAxiomInternal(d.Name, d.Type, d.LevelParams, false, d.UserTracked); err != nil {
+			// Untrusted certificates cannot mark custom axioms as untracked.
+			if err := work.addAxiomInternal(d.Name, d.Type, d.LevelParams, false, true); err != nil {
 				return nil, fmt.Errorf("cert decl %d (%s): %w", i, d.Name, err)
 			}
 		case DeclDef:

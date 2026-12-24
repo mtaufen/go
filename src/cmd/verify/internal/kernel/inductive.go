@@ -167,6 +167,7 @@ func (e *Env) AddInductive(decl InductiveDecl) error {
 	}
 	resultLevel := normalizeLevel(resSort.Level)
 	isProp := levelIsZero(resultLevel)
+	alwaysNonZero := levelIsNonZero(resultLevel)
 	params := indBinders[:decl.NumParams]
 	indices := indBinders[decl.NumParams:]
 	np := len(params)
@@ -290,10 +291,10 @@ func (e *Env) AddInductive(decl InductiveDecl) error {
 			}
 		}
 
-		// Subsingleton elimination check for single-constructor Prop inductives:
-		// every non-parameter field must either be in Prop or be directly fixed by
-		// a constructor return index expression.
-		if isProp && len(ctors) == 1 {
+		// Subsingleton elimination check for single-constructor inductives whose
+		// universe can instantiate to Prop (0): every non-parameter field must
+		// either be in Prop or be directly fixed by a constructor return index.
+		if !alwaysNonZero && len(ctors) == 1 {
 			for r := 0; r < nf; r++ {
 				if levelIsZero(fieldSorts[r]) {
 					continue
@@ -321,7 +322,7 @@ func (e *Env) AddInductive(decl InductiveDecl) error {
 		}
 	}
 
-	largeElim := !isProp || subsingleton
+	largeElim := alwaysNonZero || subsingleton
 	var recLevelParams []string
 	var motiveLevel Level
 	if largeElim {

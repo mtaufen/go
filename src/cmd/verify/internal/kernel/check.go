@@ -476,6 +476,12 @@ func (tc *typeChecker) isDefEq(ctx localCtx, a, b Term) (bool, error) {
 		return true, nil
 	}
 
+	if _, isLamA := wa.(LamTerm); !isLamA {
+		if xb, isLamB := wb.(LamTerm); isLamB {
+			return tc.isEtaEq(ctx, xb, wa)
+		}
+	}
+
 	switch xa := wa.(type) {
 	case SortTerm:
 		xb, ok := wb.(SortTerm)
@@ -515,9 +521,6 @@ func (tc *typeChecker) isDefEq(ctx localCtx, a, b Term) (bool, error) {
 		// η-equivalence: (λ x : A => body) == f  iff  body == f x (and A == dom(f)).
 		return tc.isEtaEq(ctx, xa, wb)
 	case AppTerm:
-		if xb, ok := wb.(LamTerm); ok {
-			return tc.isEtaEq(ctx, xb, xa)
-		}
 		xb, ok := wb.(AppTerm)
 		if !ok {
 			return false, nil
@@ -528,9 +531,6 @@ func (tc *typeChecker) isDefEq(ctx localCtx, a, b Term) (bool, error) {
 		}
 		return tc.isDefEq(ctx, xa.Arg, xb.Arg)
 	default:
-		if xb, ok := wb.(LamTerm); ok {
-			return tc.isEtaEq(ctx, xb, wa)
-		}
 		return false, nil
 	}
 }

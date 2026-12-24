@@ -450,8 +450,10 @@ func levelIsZero(l Level) bool {
 	return l != nil && levelLeq(l, LevelZero{})
 }
 
+// levelIsNonZero reports whether l is guaranteed strictly positive (>= 1)
+// for all natural-number assignments to universe parameters.
 func levelIsNonZero(l Level) bool {
-	return l != nil && levelLeq(LevelSucc{Inner: LevelZero{}}, l)
+	return l != nil && levelAlwaysPositive(normalizeLevel(l))
 }
 
 func freshLevelParam(existing []string, base string) string {
