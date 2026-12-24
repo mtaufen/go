@@ -953,6 +953,115 @@ func TestResolveAnchorMissingFuncDiagnostic(t *testing.T) {
 	}
 }
 
+func TestLowerPreservesExprInitOnPanicCloseParen(t *testing.T) {
+	intTy := verifyir.TypeDesc{Kind: verifyir.TypeInt64}
+	strTy := verifyir.TypeDesc{Kind: verifyir.TypeString}
+	chanTy := verifyir.TypeDesc{Kind: verifyir.TypeChan, ChanDir: verifyir.ChanBoth, Elem: &intTy}
+
+	mkInitStmt := func(name string) verifyir.Stmt {
+		return verifyir.Stmt{
+			Kind: verifyir.StmtAssign,
+			Op:   "AS",
+			Lhs:  []verifyir.Expr{{Kind: verifyir.ExprIdent, Op: "ONAME", Name: name, Type: intTy}},
+			Rhs:  []verifyir.Expr{{Kind: verifyir.ExprLit, Op: "LITERAL", Type: intTy, Lit: &verifyir.LitVal{Kind: verifyir.LitInt, Exact: "1"}}},
+		}
+	}
+
+	pkg := &verifyir.Package{
+		Version: verifyir.FormatVersion,
+		PkgPath: "example.com/initkeep",
+		PtrSize: 8,
+		Funcs: []verifyir.FuncDecl{
+			{
+				Sym:  "example.com/initkeep.F",
+				Name: "F",
+				Body: []verifyir.Stmt{
+					{
+						Kind: verifyir.StmtExpr,
+						Op:   "CALL",
+						Init: []verifyir.Stmt{mkInitStmt("s_panic")},
+						Expr: &verifyir.Expr{
+							Kind: verifyir.ExprUnary,
+							Op:   "PANIC",
+							Init: []verifyir.Stmt{mkInitStmt("e_panic")},
+							X:    ptrExpr(verifyir.Expr{Kind: verifyir.ExprLit, Op: "LITERAL", Type: strTy, Lit: &verifyir.LitVal{Kind: verifyir.LitString, Text: "boom"}}),
+						},
+					},
+					{
+						Kind: verifyir.StmtExpr,
+						Op:   "CALL",
+						Init: []verifyir.Stmt{mkInitStmt("s_close")},
+						Expr: &verifyir.Expr{
+							Kind: verifyir.ExprUnary,
+							Op:   "CLOSE",
+							Init: []verifyir.Stmt{mkInitStmt("e_close")},
+							X:    ptrExpr(verifyir.Expr{Kind: verifyir.ExprIdent, Op: "ONAME", Name: "ch", Type: chanTy}),
+						},
+					},
+					{
+						Kind: verifyir.StmtAssign,
+						Op:   "AS",
+						Lhs:  []verifyir.Expr{{Kind: verifyir.ExprIdent, Op: "ONAME", Name: "y", Type: intTy}},
+						Rhs: []verifyir.Expr{{
+							Kind: verifyir.ExprParen,
+							Op:   "PAREN",
+							Type: intTy,
+							Init: []verifyir.Stmt{mkInitStmt("outer_paren")},
+							X: ptrExpr(verifyir.Expr{
+								Kind: verifyir.ExprIdent,
+								Op:   "ONAME",
+								Name: "x",
+								Type: intTy,
+								Init: []verifyir.Stmt{mkInitStmt("inner_paren")},
+							}),
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	prog, err := Lower(pkg)
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+	fn := prog.Funcs["example.com/initkeep.F"]
+	if fn == nil || len(fn.Body) != 3 {
+		t.Fatalf("expected 3 statements in lowered body, got %+v", fn)
+	}
+
+	assertInitNames := func(label string, initStmts []Stmt, want []string) {
+		t.Helper()
+		if len(initStmts) != len(want) {
+			t.Fatalf("%s: got %d init stmts, want %d (%v)", label, len(initStmts), len(want), want)
+		}
+		for i, w := range want {
+			if len(initStmts[i].Lhs) != 1 || initStmts[i].Lhs[0].Name != w {
+				t.Errorf("%s: init[%d] lhs = %+v, want %q", label, i, initStmts[i].Lhs, w)
+			}
+		}
+	}
+
+	if fn.Body[0].Kind != StmtPanic {
+		t.Fatalf("body[0].Kind = %v, want StmtPanic", fn.Body[0].Kind)
+	}
+	assertInitNames("StmtPanic", fn.Body[0].Init, []string{"s_panic", "e_panic"})
+
+	if fn.Body[1].Kind != StmtClose {
+		t.Fatalf("body[1].Kind = %v, want StmtClose", fn.Body[1].Kind)
+	}
+	assertInitNames("StmtClose", fn.Body[1].Init, []string{"s_close", "e_close"})
+
+	if fn.Body[2].Kind != StmtAssign || len(fn.Body[2].Rhs) != 1 {
+		t.Fatalf("body[2] = %+v, want StmtAssign with 1 rhs", fn.Body[2])
+	}
+	rhs := fn.Body[2].Rhs[0]
+	if rhs.Kind != ExprIdent || rhs.Name != "x" {
+		t.Fatalf("unwrapped ExprParen = %+v, want ExprIdent x", rhs)
+	}
+	assertInitNames("ExprParen", rhs.Init, []string{"outer_paren", "inner_paren"})
+}
+
 func ptrExpr(e verifyir.Expr) *verifyir.Expr {
 	return &e
 }

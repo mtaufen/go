@@ -231,7 +231,7 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 	var obligations []SpecObligation
 	for _, k := range funcKeys {
 		fn := prog.Funcs[k]
-		if fn == nil || fn.IsClosure || !strings.HasPrefix(fn.Name, "Verify") {
+		if !isVerifySpecFunc(fn) {
 			continue
 		}
 
@@ -742,7 +742,7 @@ func EmbedTargetProgram(prog *coreir.Program) (kernel.Term, error) {
 
 	var verifyPrefixes []string
 	for _, fn := range prog.Funcs {
-		if fn != nil && !fn.IsClosure && strings.HasPrefix(fn.Name, "Verify") {
+		if isVerifySpecFunc(fn) {
 			if fn.Sym != "" {
 				verifyPrefixes = append(verifyPrefixes, fn.Sym+".")
 			}
@@ -765,7 +765,7 @@ func EmbedTargetProgram(prog *coreir.Program) (kernel.Term, error) {
 		if fn == nil {
 			continue
 		}
-		if !fn.IsClosure && strings.HasPrefix(fn.Name, "Verify") {
+		if isVerifySpecFunc(fn) {
 			continue
 		}
 		if isSpecClosure(fn) {
@@ -1067,18 +1067,33 @@ func verifyVMethod(ex *coreir.Expr) (string, bool) {
 	return "", false
 }
 
+func isVerifyVNamedType(t coreir.Type) bool {
+	return t.Kind == coreir.TypeNamed && (strings.HasSuffix(t.Sym, "go-verify.V") || t.Sym == "verify.V")
+}
+
+func isVerifyVType(t coreir.Type) bool {
+	if t.Kind == coreir.TypePtr && t.Elem != nil {
+		t = *t.Elem
+	}
+	return isVerifyVNamedType(t)
+}
+
 func isVerifyVReceiver(rx *coreir.Expr) bool {
 	if rx == nil {
 		return false
 	}
-	t := rx.Type
-	if t.Kind == coreir.TypePtr && t.Elem != nil {
-		t = *t.Elem
+	return isVerifyVType(rx.Type)
+}
+
+func isVerifySpecFunc(fn *coreir.Func) bool {
+	if fn == nil || fn.IsClosure || fn.IsMethod || !strings.HasPrefix(fn.Name, "Verify") {
+		return false
 	}
-	if t.Kind == coreir.TypeNamed {
-		return strings.HasSuffix(t.Sym, "go-verify.V") || t.Sym == "verify.V"
+	if len(fn.Params) != 1 {
+		return false
 	}
-	return false
+	pt := fn.Params[0].Type
+	return pt.Kind == coreir.TypePtr && pt.Elem != nil && isVerifyVNamedType(*pt.Elem)
 }
 
 func verifyPkgFunc(sym string) (string, bool) {

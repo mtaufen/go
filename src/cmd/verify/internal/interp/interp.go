@@ -666,8 +666,8 @@ func (in *interp) makeFrame(fn *coreir.Func, args []Value, env map[string]*cell,
 	}
 
 	// Parameters. verifyir/dump.go omits method receivers from Func.Params, so
-	// when a method receives an extra leading argument we infer the receiver
-	// variable name from the method body's PPARAM references.
+	// when a method receives an extra leading argument prefer the explicit
+	// RecvName and fall back to inferMethodRecvName only when it is empty.
 	paramArgs := args
 	if fn.IsMethod && len(args) == len(fn.Params)+1 {
 		recvType := coreir.Type{Kind: coreir.TypeNamed, Sym: fn.Recv}
@@ -675,7 +675,11 @@ func (in *interp) makeFrame(fn *coreir.Func, args []Value, env map[string]*cell,
 			elem := coreir.Type{Kind: coreir.TypeNamed, Sym: strings.TrimPrefix(fn.Recv, "*")}
 			recvType = coreir.Type{Kind: coreir.TypePtr, Elem: &elem}
 		}
-		if recvName := inferMethodRecvName(fn); recvName != "" && recvName != "_" {
+		recvName := fn.RecvName
+		if recvName == "" {
+			recvName = inferMethodRecvName(fn)
+		}
+		if recvName != "" && recvName != "_" {
 			c := in.newCell(recvType, recvName)
 			c.val = in.cloneValue(args[0], args[0].Type)
 			sc.define(recvName, c)

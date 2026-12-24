@@ -383,6 +383,7 @@ func (d *dumper) dumpFunc(fn *ir.Func) {
 	if sig := fn.Type(); sig != nil {
 		if recv := sig.Recv(); recv != nil {
 			fd.IsMethod = true
+			fd.RecvName = fieldName(recv)
 			if recv.Type != nil {
 				fd.Recv = recv.Type.LinkString()
 				d.dumpType(recv.Type)

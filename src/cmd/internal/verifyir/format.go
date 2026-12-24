@@ -153,6 +153,7 @@ type FuncDecl struct {
 	Sym         string
 	Name        string
 	Recv        string
+	RecvName    string
 	IsMethod    bool
 	IsClosure   bool
 	IsWrapper   bool

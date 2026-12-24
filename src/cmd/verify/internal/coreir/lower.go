@@ -376,6 +376,7 @@ func (l *lowerer) lowerFunc(fd verifyir.FuncDecl) (*Func, error) {
 		Sym:       fd.Sym,
 		Name:      fd.Name,
 		Recv:      fd.Recv,
+		RecvName:  fd.RecvName,
 		IsMethod:  fd.IsMethod,
 		IsClosure: fd.IsClosure,
 		IsWrapper: fd.IsWrapper,
@@ -689,10 +690,12 @@ func (l *lowerer) lowerStmt(s verifyir.Stmt, ctx string, ab *anchorBuilder) (Stm
 		switch e.Kind {
 		case ExprPanic:
 			out.Kind = StmtPanic
+			out.Init = append(out.Init, e.Init...)
 			out.Value = e.X
 			return out, nil
 		case ExprClose:
 			out.Kind = StmtClose
+			out.Init = append(out.Init, e.Init...)
 			out.Chan = e.X
 			return out, nil
 		default:
@@ -764,7 +767,17 @@ func (l *lowerer) lowerExpr(e verifyir.Expr, ctx string, ab *anchorBuilder) (Exp
 	switch e.Kind {
 	case verifyir.ExprParen:
 		if e.X != nil {
-			return l.lowerExpr(*e.X, ctx, ab)
+			inner, err := l.lowerExpr(*e.X, ctx, ab)
+			if err != nil {
+				return Expr{}, err
+			}
+			if len(out.Init) > 0 {
+				combined := make([]Stmt, 0, len(out.Init)+len(inner.Init))
+				combined = append(combined, out.Init...)
+				combined = append(combined, inner.Init...)
+				inner.Init = combined
+			}
+			return inner, nil
 		}
 		return out, nil
 	case verifyir.ExprIdent:

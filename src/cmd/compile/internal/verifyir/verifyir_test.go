@@ -752,3 +752,74 @@ func proofCompute() bool {
 		}
 	})
 }
+
+func TestMethodRecvName(t *testing.T) {
+	compileBin := buildTestCompile(t)
+	src := `package recvname
+
+type S struct {
+	v int
+}
+
+func (s *S) Unused() int {
+	return 42
+}
+
+func (m *S) Reassigned() int {
+	m = &S{v: 7}
+	return m.v
+}
+
+func (r *S) Captured() func() int {
+	return func() int {
+		return r.v
+	}
+}
+
+func (_ S) Blank() int {
+	return 1
+}
+
+func (S) Unnamed() int {
+	return 2
+}
+`
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "recv.go")
+	virPath := filepath.Join(dir, "recv.vir")
+	writeFile(t, srcPath, src)
+
+	cmd := exec.Command(compileBin, "-p", "example.com/recvname", "-complete", "-verifyir="+virPath, "-verifyir-only", "-o", filepath.Join(dir, "recv.o"), srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile -verifyir-only failed: %v\n%s", err, out)
+	}
+
+	pkg, err := verifyir.Read(virPath)
+	if err != nil {
+		t.Fatalf("verifyir.Read: %v", err)
+	}
+
+	got := make(map[string]verifyir.FuncDecl)
+	for _, fn := range pkg.Funcs {
+		if fn.IsMethod && !fn.IsWrapper && !fn.IsClosure {
+			got[fn.Name] = fn
+		}
+	}
+
+	for name, wantRecv := range map[string]string{
+		"Unused":     "s",
+		"Reassigned": "m",
+		"Captured":   "r",
+		"Blank":      "_",
+		"Unnamed":    "",
+	} {
+		fn, ok := got[name]
+		if !ok {
+			t.Fatalf("missing method %q in dumped package", name)
+		}
+		if fn.RecvName != wantRecv {
+			t.Errorf("method %s RecvName = %q, want %q", name, fn.RecvName, wantRecv)
+		}
+	}
+}
+

@@ -52,6 +52,12 @@ func closureExpr(sym string) coreir.Expr {
 	}
 }
 
+func verifyVParams() []coreir.Var {
+	return []coreir.Var{
+		{Name: "v", Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "github.com/mtaufen/go-verify.V"}}},
+	}
+}
+
 func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 	prog := &coreir.Program{
 		PkgPath: "example.com/demo",
@@ -65,11 +71,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifySafety": {
-				Sym:  "example.com/demo.VerifySafety",
-				Name: "VerifySafety",
-				Params: []coreir.Var{
-					{Name: "v", Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "github.com/mtaufen/go-verify.V"}}},
-				},
+				Sym:    "example.com/demo.VerifySafety",
+				Name:   "VerifySafety",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					// Unrelated db.Exists(ctx, key) must NOT be misclassified as a spec obligation.
 					{
@@ -116,8 +120,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifyNI": {
-				Sym:  "example.com/demo.VerifyNI",
-				Name: "VerifyNI",
+				Sym:    "example.com/demo.VerifyNI",
+				Name:   "VerifyNI",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -146,8 +151,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifyEventually": {
-				Sym:  "example.com/demo.VerifyEventually",
-				Name: "VerifyEventually",
+				Sym:    "example.com/demo.VerifyEventually",
+				Name:   "VerifyEventually",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -163,8 +169,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifyRefines": {
-				Sym:  "example.com/demo.VerifyRefines",
-				Name: "VerifyRefines",
+				Sym:    "example.com/demo.VerifyRefines",
+				Name:   "VerifyRefines",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -201,8 +208,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifyCustomHelper": {
-				Sym:  "example.com/demo.VerifyCustomHelper",
-				Name: "VerifyCustomHelper",
+				Sym:    "example.com/demo.VerifyCustomHelper",
+				Name:   "VerifyCustomHelper",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -220,8 +228,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifyMixedNeverDowngrades": {
-				Sym:  "example.com/demo.VerifyMixedNeverDowngrades",
-				Name: "VerifyMixedNeverDowngrades",
+				Sym:    "example.com/demo.VerifyMixedNeverDowngrades",
+				Name:   "VerifyMixedNeverDowngrades",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -250,8 +259,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 				},
 			},
 			"example.com/demo.VerifyRefinesNoDowngrade": {
-				Sym:  "example.com/demo.VerifyRefinesNoDowngrade",
-				Name: "VerifyRefinesNoDowngrade",
+				Sym:    "example.com/demo.VerifyRefinesNoDowngrade",
+				Name:   "VerifyRefinesNoDowngrade",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -433,8 +443,9 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 		PkgPath: "example.com/client",
 		Funcs: map[string]*coreir.Func{
 			"example.com/client.VerifyDepNI": {
-				Sym:  "example.com/client.VerifyDepNI",
-				Name: "VerifyDepNI",
+				Sym:    "example.com/client.VerifyDepNI",
+				Name:   "VerifyDepNI",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -480,8 +491,9 @@ func TestMultiObligationSiblingTrap8AndTCB(t *testing.T) {
 		PkgPath: "example.com/multi",
 		Funcs: map[string]*coreir.Func{
 			"example.com/multi.VerifyBoth": {
-				Sym:  "example.com/multi.VerifyBoth",
-				Name: "VerifyBoth",
+				Sym:    "example.com/multi.VerifyBoth",
+				Name:   "VerifyBoth",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -542,8 +554,9 @@ func TestDBExistsNotMisclassified(t *testing.T) {
 		PkgPath: "example.com/app",
 		Funcs: map[string]*coreir.Func{
 			"example.com/app.VerifyApp": {
-				Sym:  "example.com/app.VerifyApp",
-				Name: "VerifyApp",
+				Sym:    "example.com/app.VerifyApp",
+				Name:   "VerifyApp",
+				Params: verifyVParams(),
 				Body: []coreir.Stmt{
 					{
 						Kind: coreir.StmtExpr,
@@ -974,3 +987,87 @@ func TestAnchorMismatchStructuredJSON(t *testing.T) {
 		t.Fatalf("unexpected diagnostic JSON: %s", raw)
 	}
 }
+
+func TestNonSpecVerifyFuncPreserved(t *testing.T) {
+	sigFunc := &coreir.Func{
+		Sym:  "example.com/auth.VerifySignature",
+		Name: "VerifySignature",
+		Params: []coreir.Var{
+			{Name: "sig", Type: coreir.Type{Kind: coreir.TypeString}},
+		},
+		Results: []coreir.Var{
+			{Type: coreir.Type{Kind: coreir.TypeBool}},
+		},
+		Body: []coreir.Stmt{
+			{Kind: coreir.StmtReturn, Results: []coreir.Expr{{Kind: coreir.ExprLit, Lit: &coreir.LitVal{Kind: coreir.LitBool, Bool: true}}}},
+		},
+	}
+	specFunc := &coreir.Func{
+		Sym:    "example.com/auth.VerifyPkg",
+		Name:   "VerifyPkg",
+		Params: verifyVParams(),
+		Body: []coreir.Stmt{
+			{
+				Kind: coreir.StmtExpr,
+				Expr: func() *coreir.Expr {
+					c := vCall("Safety", pkgCall("Sequential"), closureExpr("example.com/auth.VerifyPkg.func1"))
+					return &c
+				}(),
+			},
+		},
+	}
+	specClosure := &coreir.Func{
+		Sym:       "example.com/auth.VerifyPkg.func1",
+		Name:      "func1",
+		IsClosure: true,
+	}
+
+	prog := &coreir.Program{
+		PkgPath: "example.com/auth",
+		PtrSize: 8,
+		Funcs: map[string]*coreir.Func{
+			sigFunc.Sym:     sigFunc,
+			specFunc.Sym:    specFunc,
+			specClosure.Sym: specClosure,
+		},
+	}
+
+	specs, err := ElaborateSpecs(prog, nil)
+	if err != nil {
+		t.Fatalf("ElaborateSpecs: %v", err)
+	}
+	if len(specs) != 1 || specs[0].Name != "VerifyPkg" {
+		t.Fatalf("expected only [VerifyPkg], got %+v", specs)
+	}
+
+	gotTerm, err := EmbedTargetProgram(prog)
+	if err != nil {
+		t.Fatalf("EmbedTargetProgram(prog): %v", err)
+	}
+	env, err := opsemEmbedEnv()
+	if err != nil {
+		t.Fatalf("opsemEmbedEnv: %v", err)
+	}
+	wantTerm, err := opsem.EmbedProgram(env, &coreir.Program{
+		PkgPath: prog.PkgPath,
+		PtrSize: prog.PtrSize,
+		Funcs:   map[string]*coreir.Func{sigFunc.Sym: sigFunc},
+	})
+	if err != nil {
+		t.Fatalf("EmbedProgram(expected): %v", err)
+	}
+	if gotTerm.String() != wantTerm.String() {
+		t.Fatalf("EmbedTargetProgram did not preserve VerifySignature while stripping VerifyPkg:\n got: %s\nwant: %s", gotTerm, wantTerm)
+	}
+	emptyTerm, err := opsem.EmbedProgram(env, &coreir.Program{
+		PkgPath: prog.PkgPath,
+		PtrSize: prog.PtrSize,
+	})
+	if err != nil {
+		t.Fatalf("EmbedProgram(empty): %v", err)
+	}
+	if gotTerm.String() == emptyTerm.String() {
+		t.Fatal("EmbedTargetProgram erroneously stripped VerifySignature (matches empty program)")
+	}
+}
+
