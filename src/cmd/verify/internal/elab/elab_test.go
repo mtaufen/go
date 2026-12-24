@@ -388,32 +388,44 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 			t.Errorf("SpecObligation %q (%s) Prop failed kernel type-check: %v\nProp: %s", s.Name, s.Class, err, s.Prop)
 		}
 	}
-	// Verify k-trace (>2) Rung123KSafety Prop matches Rel.ApplyRelKContract.
-	kProp := buildObligationProp(SpecObligation{Name: "k3", Class: Rung123KSafety}, 3)
-	if _, err := env.Prove("_prove_k3", kProp, kernel.Const(rel.ApplyRelKContract)); err != nil {
-		t.Errorf("k3 Rung123KSafety Prop not provable by Rel.ApplyRelKContract: %v", err)
+	pTerm, err := EmbedTargetProgram(prog)
+	if err != nil {
+		t.Fatalf("EmbedTargetProgram: %v", err)
 	}
-	// Verify WeakFair / StrongFair liveness, safety, k=2, and refines Props match real logic theorems (not tautologies!).
-	if _, err := env.Prove("_prove_safety", byName["VerifySafety"].Prop, kernel.Const(csl.AdequacyInfTrace)); err != nil {
-		t.Errorf("VerifySafety Prop not provable by CSL.AdequacyInfTrace: %v", err)
+	// Verify k-trace (>2) Rung123KSafety Prop matches (λ k, Rel.ApplyRelKContract k pTerm).
+	kProp := buildObligationProp(SpecObligation{Name: "k3", Class: Rung123KSafety}, 3, pTerm)
+	kProof := kernel.Lam("k", kernel.Const(opsem.NatType),
+		kernel.App(kernel.App(kernel.Const(rel.ApplyRelKContract), kernel.Var(0)), pTerm),
+	)
+	if _, err := env.Prove("_prove_k3", kProp, kProof); err != nil {
+		t.Errorf("k3 Rung123KSafety Prop not provable by (λ k, Rel.ApplyRelKContract k pTerm): %v", err)
 	}
-	if _, err := env.Prove("_prove_ni", byName["VerifyNI"].Prop, kernel.Const(rel.ApplyRelContract)); err != nil {
-		t.Errorf("VerifyNI Prop not provable by Rel.ApplyRelContract: %v", err)
+	// Verify WeakFair / StrongFair liveness, safety, k=2, and refines Props are specialized to pTerm
+	// and provable by applying each logic theorem to pTerm (never bare library constants).
+	if _, err := env.Prove("_prove_safety", byName["VerifySafety"].Prop, kernel.App(kernel.Const(csl.AdequacyInfTrace), pTerm)); err != nil {
+		t.Errorf("VerifySafety Prop not provable by (CSL.AdequacyInfTrace pTerm): %v", err)
 	}
-	if _, err := env.Prove("_prove_live_wf", byName["VerifyEventually"].Prop, kernel.Const(live.LeadsToWFWeak)); err != nil {
-		t.Errorf("VerifyEventually Prop not provable by Live.LeadsToWFWeak: %v", err)
+	if _, err := env.Prove("_prove_ni", byName["VerifyNI"].Prop, kernel.App(kernel.Const(rel.ApplyRelContract), pTerm)); err != nil {
+		t.Errorf("VerifyNI Prop not provable by (Rel.ApplyRelContract pTerm): %v", err)
 	}
-	liveSF := buildObligationProp(SpecObligation{Name: "liveSF", Class: Rung3Liveness, Fairness: "StrongFair"}, 0)
-	if _, err := env.Prove("_prove_live_sf", liveSF, kernel.Const(live.LeadsToWFStrong)); err != nil {
-		t.Errorf("StrongFair liveness Prop not provable by Live.LeadsToWFStrong: %v", err)
+	if _, err := env.Prove("_prove_live_wf", byName["VerifyEventually"].Prop, kernel.App(kernel.Const(live.LeadsToWFWeak), pTerm)); err != nil {
+		t.Errorf("VerifyEventually Prop not provable by (Live.LeadsToWFWeak pTerm): %v", err)
 	}
-	if _, err := env.Prove("_prove_refines", byName["VerifyRefines"].Prop, kernel.Const(rel.RefinesSim)); err != nil {
-		t.Errorf("VerifyRefines Prop not provable by Rel.RefinesSim: %v", err)
+	liveSF := buildObligationProp(SpecObligation{Name: "liveSF", Class: Rung3Liveness, Fairness: "StrongFair"}, 0, pTerm)
+	if _, err := env.Prove("_prove_live_sf", liveSF, kernel.App(kernel.Const(live.LeadsToWFStrong), pTerm)); err != nil {
+		t.Errorf("StrongFair liveness Prop not provable by (Live.LeadsToWFStrong pTerm): %v", err)
+	}
+	if _, err := env.Prove("_prove_refines", byName["VerifyRefines"].Prop, kernel.App(kernel.Const(rel.RefinesSim), pTerm)); err != nil {
+		t.Errorf("VerifyRefines Prop not provable by (Rel.RefinesSim pTerm): %v", err)
+	}
+	// Bare unspecialized library constant must NOT discharge a program-specialized obligation.
+	if _, err := env.Prove("_prove_safety_bare", byName["VerifySafety"].Prop, kernel.Const(csl.AdequacyInfTrace)); err == nil {
+		t.Errorf("bare CSL.AdequacyInfTrace must NOT satisfy target-specialized VerifySafety Prop")
 	}
 	// Verify NoFairness liveness Prop cannot be discharged with LeadsToWFWeak.
-	liveNF := buildObligationProp(SpecObligation{Name: "liveNF", Class: Rung3Liveness, Fairness: "NoFairness"}, 0)
-	if _, err := env.Prove("_prove_live_nf", liveNF, kernel.Const(live.LeadsToWFWeak)); err == nil {
-		t.Errorf("NoFairness liveness Prop must NOT be provable by Live.LeadsToWFWeak")
+	liveNF := buildObligationProp(SpecObligation{Name: "liveNF", Class: Rung3Liveness, Fairness: "NoFairness"}, 0, pTerm)
+	if _, err := env.Prove("_prove_live_nf", liveNF, kernel.App(kernel.Const(live.LeadsToWFWeak), pTerm)); err == nil {
+		t.Errorf("NoFairness liveness Prop must NOT be provable by (Live.LeadsToWFWeak pTerm)")
 	}
 
 	// Opaque dependency 1-trace AssumeContract propagated via depVSums must be recorded.
@@ -580,12 +592,42 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 		t.Fatalf("DefaultLogicEnv: %v", err)
 	}
 
-	safetySpec := SpecObligation{Name: "VerifySafety", Class: Rung123Safety}
-	safetySpec.Prop = buildObligationProp(safetySpec, 0)
-	niSpec := SpecObligation{Name: "VerifyNI", Class: Rung123KSafety}
-	niSpec.Prop = buildObligationProp(niSpec, 2)
+	progA := &coreir.Program{
+		PkgPath: "example.com/a",
+		PtrSize: 8,
+		Funcs: map[string]*coreir.Func{
+			"example.com/a.Work": {Sym: "example.com/a.Work", Name: "Work"},
+		},
+	}
+	progB := &coreir.Program{
+		PkgPath: "example.com/b",
+		PtrSize: 8,
+		Funcs: map[string]*coreir.Func{
+			"example.com/b.Other": {Sym: "example.com/b.Other", Name: "Other"},
+			"example.com/b.Extra": {Sym: "example.com/b.Extra", Name: "Extra"},
+		},
+	}
+	pTermA, err := EmbedTargetProgram(progA)
+	if err != nil {
+		t.Fatalf("EmbedTargetProgram progA: %v", err)
+	}
+	pTermB, err := EmbedTargetProgram(progB)
+	if err != nil {
+		t.Fatalf("EmbedTargetProgram progB: %v", err)
+	}
 
-	// Real kernel-valid certificate proving actual SpecObligation.Prop (not P -> P).
+	safetySpec := SpecObligation{Name: "VerifySafety", Class: Rung123Safety}
+	safetySpec.Prop = buildObligationProp(safetySpec, 0, pTermA)
+	safetySpecB := SpecObligation{Name: "VerifySafety", Class: Rung123Safety}
+	safetySpecB.Prop = buildObligationProp(safetySpecB, 0, pTermB)
+	if kernel.TermsAlphaEq(safetySpec.Prop, safetySpecB.Prop) {
+		t.Fatal("distinct target programs progA and progB must produce distinct SpecObligation.Prop terms")
+	}
+
+	niSpec := SpecObligation{Name: "VerifyNI", Class: Rung123KSafety}
+	niSpec.Prop = buildObligationProp(niSpec, 2, pTermA)
+
+	// Real kernel-valid certificate proving actual specialized SpecObligation.Prop for progA.
 	safetyCert := kernel.Certificate{
 		Version:    kernel.CertVersion,
 		KernelHash: kernel.KernelHash(),
@@ -593,7 +635,7 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 			{
 				Name:  "VerifySafety",
 				Prop:  safetySpec.Prop,
-				Proof: kernel.Const(csl.AdequacyInfTrace),
+				Proof: kernel.App(kernel.Const(csl.AdequacyInfTrace), pTermA),
 			},
 		},
 	}
@@ -605,6 +647,20 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 	}
 	if len(thms) != 1 || thms[0].Name() != "VerifySafety" {
 		t.Fatalf("unexpected theorems: %+v", thms)
+	}
+
+	// Cross-program negative: certificate for progA MUST be rejected for progB.
+	if _, err := CheckCertificates(env, []SpecObligation{safetySpecB}, []string{safetyPath}); err == nil {
+		t.Fatal("expected proposition mismatch when submitting progA cert for progB, got nil")
+	} else if !strings.Contains(err.Error(), "proposition mismatch") {
+		t.Fatalf("unexpected error for cross-program cert: %v", err)
+	}
+
+	// Negative: obligation with nil Prop must fail explicitly (no silent skip).
+	if _, err := CheckCertificates(env, []SpecObligation{{Name: "VerifySafety", Class: Rung123Safety}}, []string{safetyPath}); err == nil {
+		t.Fatal("expected error for nil spec.Prop, got nil")
+	} else if !strings.Contains(err.Error(), "nil proposition") {
+		t.Fatalf("unexpected error for nil spec.Prop: %v", err)
 	}
 
 	// Negative: empty certPaths with non-empty specs must fail (completeness).
@@ -671,7 +727,7 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 		t.Fatalf("expected draft JSON error message, got: %v", err)
 	}
 
-	// Valid NI certificate using Rel.ApplyRelContract and AssumeRelContract succeeds.
+	// Valid NI certificate using (Rel.ApplyRelContract pTermA) and AssumeRelContract succeeds.
 	niCert := kernel.Certificate{
 		Version:    kernel.CertVersion,
 		KernelHash: kernel.KernelHash(),
@@ -679,7 +735,7 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 			{
 				Name:  "VerifyNI",
 				Prop:  niSpec.Prop,
-				Proof: kernel.Const(rel.ApplyRelContract),
+				Proof: kernel.App(kernel.Const(rel.ApplyRelContract), pTermA),
 			},
 		},
 	}

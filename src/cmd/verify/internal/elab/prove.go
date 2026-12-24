@@ -220,7 +220,10 @@ func CheckCertificates(env *kernel.Env, specs []SpecObligation, certPaths []stri
 		if !ok {
 			return nil, fmt.Errorf("elab: missing verified theorem for obligation %q (%s)", spec.Name, spec.Class)
 		}
-		if spec.Prop != nil && !kernel.TermsAlphaEq(th.Prop(), spec.Prop) {
+		if spec.Prop == nil {
+			return nil, fmt.Errorf("elab: obligation %q (%s) has nil proposition", spec.Name, spec.Class)
+		}
+		if !kernel.TermsAlphaEq(th.Prop(), spec.Prop) {
 			return nil, fmt.Errorf("elab: theorem %q proposition mismatch:\n  got:  %s\n  want: %s", spec.Name, th.Prop(), spec.Prop)
 		}
 		specAllowed := make(map[string]bool)

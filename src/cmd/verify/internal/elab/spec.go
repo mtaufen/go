@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/kernel"
@@ -222,6 +223,11 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 	}
 	slices.Sort(funcKeys)
 
+	pTerm, err := EmbedTargetProgram(prog)
+	if err != nil {
+		return nil, fmt.Errorf("elab: embed target program %s: %w", prog.PkgPath, err)
+	}
+
 	var obligations []SpecObligation
 	for _, k := range funcKeys {
 		fn := prog.Funcs[k]
@@ -238,7 +244,7 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 			if sc.class == "" {
 				sc.class = Rung123Safety
 			}
-			obligations = append(obligations, sc.finalize())
+			obligations = append(obligations, sc.finalize(pTerm))
 			continue
 		}
 
@@ -256,7 +262,7 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 			if sc.class == "" {
 				sc.class = Rung123Safety
 			}
-			obligations = append(obligations, sc.finalize())
+			obligations = append(obligations, sc.finalize(pTerm))
 		}
 	}
 
@@ -689,7 +695,89 @@ func (c *specCollector) walkExpr(ex *coreir.Expr, bindings map[string]coreir.Exp
 	}
 }
 
-func (c *specCollector) finalize() SpecObligation {
+var (
+	embedEnvOnce sync.Once
+	embedEnvVal  *kernel.Env
+	embedEnvErr  error
+)
+
+func opsemEmbedEnv() (*kernel.Env, error) {
+	embedEnvOnce.Do(func() {
+		env := kernel.NewEnv()
+		if err := opsem.Register(env); err != nil {
+			embedEnvErr = err
+			return
+		}
+		embedEnvVal = env
+	})
+	return embedEnvVal, embedEnvErr
+}
+
+// EmbedTargetProgram strips VerifyXxx specification wrappers, their closures,
+// and go-verify shim globals from prog, then embeds the resulting target
+// program as a closed kernel.Term of type CoreGo.Program.
+func EmbedTargetProgram(prog *coreir.Program) (kernel.Term, error) {
+	if prog == nil {
+		return nil, fmt.Errorf("elab: nil coreir program")
+	}
+	env, err := opsemEmbedEnv()
+	if err != nil {
+		return nil, fmt.Errorf("elab: register opsem for embedding: %w", err)
+	}
+
+	var verifyPrefixes []string
+	for _, fn := range prog.Funcs {
+		if fn != nil && !fn.IsClosure && strings.HasPrefix(fn.Name, "Verify") {
+			if fn.Sym != "" {
+				verifyPrefixes = append(verifyPrefixes, fn.Sym+".")
+			}
+		}
+	}
+	isSpecClosure := func(fn *coreir.Func) bool {
+		if !fn.IsClosure {
+			return false
+		}
+		for _, pref := range verifyPrefixes {
+			if strings.HasPrefix(fn.Sym, pref) {
+				return true
+			}
+		}
+		return false
+	}
+
+	filteredFuncs := make(map[string]*coreir.Func, len(prog.Funcs))
+	for k, fn := range prog.Funcs {
+		if fn == nil {
+			continue
+		}
+		if !fn.IsClosure && strings.HasPrefix(fn.Name, "Verify") {
+			continue
+		}
+		if isSpecClosure(fn) {
+			continue
+		}
+		filteredFuncs[k] = fn
+	}
+
+	filteredGlobals := make(map[string]coreir.Global, len(prog.Globals))
+	for k, g := range prog.Globals {
+		if isVerifyPkgPath(g.Sym) || isVerifyPkgPath(k) {
+			continue
+		}
+		filteredGlobals[k] = g
+	}
+
+	target := &coreir.Program{
+		PkgPath: prog.PkgPath,
+		PtrSize: prog.PtrSize,
+		Types:   prog.Types,
+		Funcs:   filteredFuncs,
+		Globals: filteredGlobals,
+	}
+	return opsem.EmbedProgram(env, target)
+}
+
+func (c *specCollector) finalize(pTerm kernel.Term) SpecObligation {
 	// Non-crashable environments explicitly record the NoOOM assumption so
 	// nothing is silently trusted in the TCB manifest.
 	if c.hasEnv && !c.env.crashable {
@@ -712,7 +800,7 @@ func (c *specCollector) finalize() SpecObligation {
 		RefModels:         c.refModels,
 		Anchors:           c.anchors,
 	}
-	ob.Prop = buildObligationProp(ob, c.kTraces)
+	ob.Prop = buildObligationProp(ob, c.kTraces, pTerm)
 	return ob
 }
 
@@ -779,40 +867,43 @@ func kExists(ty, pred kernel.Term) kernel.Term {
 	return kApps(kernel.Const(opsem.Exists, kernel.Succ(kernel.Zero())), ty, pred)
 }
 
-// buildObligationProp constructs a genuine, non-tautological, well-typed closed
-// kernel.Term proposition of exact type Prop matching the obligation's rung
-// class and fairness requirement.
+// buildObligationProp constructs a genuine, non-tautological, closed
+// kernel.Term proposition of exact type Prop specialized directly to the
+// embedded target program pTerm (never universally quantified over arbitrary p
+// and never dischargeable by a bare library constant reference).
 //
-// Exact shapes emitted (zero X -> X tautologies):
-//   - Rung123Safety:      exact type of CSL.AdequacyInfTrace
-//   - Rung123KSafety k=2: exact type of Rel.ApplyRelContract
-//   - Rung123KSafety k>2: exact type of Rel.ApplyRelKContract
-//   - Rung3Liveness (WeakFair):   exact type of Live.LeadsToWFWeak
-//   - Rung3Liveness (StrongFair): exact type of Live.LeadsToWFStrong
-//   - Rung3Liveness (NoFairness): Live.LeadsToWFWeak shape with Fairness.noFairness
+// Exact specialized shapes emitted:
+//   - Rung123Safety:      (CSL.AdequacyInfTrace pTerm)
+//   - Rung123KSafety k=2: (Rel.ApplyRelContract pTerm)
+//   - Rung123KSafety k>2: (∀ k, Rel.AssumeRelKContract k pTerm P Q → Rel.RelHoareK k pTerm P Q)
+//   - Rung3Liveness (WeakFair):   (Live.LeadsToWFWeak pTerm)
+//   - Rung3Liveness (StrongFair): (Live.LeadsToWFStrong pTerm)
+//   - Rung3Liveness (NoFairness): Live.LeadsToWFWeak shape at pTerm with Fairness.noFairness
 //     (intentionally lacks IsWeakOrStrong so it cannot be discharged without fairness)
-//   - Rung3HyperRefines:  exact type of Rel.RefinesSim
-func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
+//   - Rung3HyperRefines:  (Rel.RefinesSim pTerm)
+func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kernel.Term {
 	progTy := kernel.Const(opsem.ProgramType)
 	natTy := kernel.Const(opsem.NatType)
 	infTrTy := kernel.Const(opsem.InfTraceType)
 	sysCfgTy := kernel.Const(opsem.SysConfigType)
 
+	// Note: pTerm is always closed (produced by opsem.EmbedProgram), so no
+	// de Bruijn shifting of pTerm is required under binders.
 	switch ob.Class {
 	case Rung123Safety:
 		gTy := kernel.Const(opsem.GlobalStateType)
 		gPredTy := kernel.Arrow(gTy, kernel.Prop())
 		valTy := kernel.Const(opsem.ValType)
 		sysPredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
-		// 0=tr, 1=Inv, 2=I, 3=p
-		return kernel.Pi("p", progTy, kernel.Pi("I", gPredTy, kernel.Pi("Inv", sysPredTy, kernel.Pi("tr", infTrTy,
+		// Outer binders: 2=I, 1=Inv, 0=tr
+		return kernel.Pi("I", gPredTy, kernel.Pi("Inv", sysPredTy, kernel.Pi("tr", infTrTy,
 			kArrows(
-				kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(3), kernel.Var(0)),
+				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
 				kernel.App(kernel.Var(1), kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero))),
 				kernel.Pi("c", sysCfgTy, kernel.Arrow(kernel.App(kernel.Var(2), kernel.Var(0)), kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.Var(0)))),
 				kernel.Pi("c", sysCfgTy, kernel.Pi("c'", sysCfgTy, kArrows(
 					kernel.App(kernel.Var(3), kernel.Var(1)),
-					kApps(kernel.Const(opsem.SysStep), kernel.Var(5), kernel.Var(1), kernel.Var(0)),
+					kApps(kernel.Const(opsem.SysStep), pTerm, kernel.Var(1), kernel.Var(0)),
 					kernel.App(kernel.Var(3), kernel.Var(0)),
 				))),
 				kernel.Pi("n", natTy,
@@ -825,26 +916,26 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 					),
 				),
 			),
-		))))
+		)))
 	case Rung123KSafety:
 		if kTraces > 2 {
-			// ∀ k : Nat, ∀ p : Program, ∀ P Q : KRelPred, AssumeRelKContract k p P Q -> RelHoareK k p P Q
+			// ∀ k : Nat, ∀ P Q : KRelPred, AssumeRelKContract k pTerm P Q -> RelHoareK k pTerm P Q
 			kRelTy := kernel.Const(rel.KRelPredType)
-			return kernel.Pi("k", natTy, kernel.Pi("p", progTy, kernel.Pi("P", kRelTy, kernel.Pi("Q", kRelTy,
+			return kernel.Pi("k", natTy, kernel.Pi("P", kRelTy, kernel.Pi("Q", kRelTy,
 				kernel.Arrow(
-					kApps(kernel.Const(rel.AssumeRelKContract), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
-					kApps(kernel.Const(rel.RelHoareK), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					kApps(kernel.Const(rel.AssumeRelKContract), kernel.Var(2), pTerm, kernel.Var(1), kernel.Var(0)),
+					kApps(kernel.Const(rel.RelHoareK), kernel.Var(2), pTerm, kernel.Var(1), kernel.Var(0)),
 				),
-			))))
+			)))
 		}
-		// ∀ p : Program, ∀ P Q : RelPred, AssumeRelContract p P Q -> RelHoare p P Q
+		// ∀ P Q : RelPred, AssumeRelContract pTerm P Q -> RelHoare pTerm P Q
 		relTy := kernel.Const(rel.RelPredType)
-		return kernel.Pi("p", progTy, kernel.Pi("P", relTy, kernel.Pi("Q", relTy,
+		return kernel.Pi("P", relTy, kernel.Pi("Q", relTy,
 			kernel.Arrow(
-				kApps(kernel.Const(rel.AssumeRelContract), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
-				kApps(kernel.Const(rel.RelHoare), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+				kApps(kernel.Const(rel.AssumeRelContract), pTerm, kernel.Var(1), kernel.Var(0)),
+				kApps(kernel.Const(rel.RelHoare), pTerm, kernel.Var(1), kernel.Var(0)),
 			),
-		)))
+		))
 	case Rung3Liveness:
 		fairCtor := opsem.FairnessNo
 		switch ob.Fairness {
@@ -856,12 +947,12 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 		actTy := kernel.Const(opsem.ActionType)
 		statePredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
 		succN := kernel.App(kernel.Const(opsem.NatSucc), kernel.Var(0))
-		// Under outer binders: 5=p, 4=A, 3=tr, 2=P, 1=Q, 0=rank
-		enabledPrem := func(p, A, tr, P, Q kernel.Term) kernel.Term {
+		// Outer binders: 4=A, 3=tr, 2=P, 1=Q, 0=rank
+		enabledPrem := func(A, tr, P, Q kernel.Term) kernel.Term {
 			return kernel.Pi("n", natTy, kArrows(
 				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
 				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-				kApps(kernel.Const(opsem.Enabled), kApps(kernel.Const(live.ProgAction), kShift(p, 1), kShift(A, 1)), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kApps(kernel.Const(opsem.Enabled), kApps(kernel.Const(live.ProgAction), pTerm, kShift(A, 1)), kernel.App(kShift(tr, 1), kernel.Var(0))),
 			))
 		}
 		nonIncPrem := func(tr, P, Q, rank kernel.Term) kernel.Term {
@@ -879,11 +970,11 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 				),
 			))
 		}
-		decPrem := func(p, A, tr, P, Q, rank kernel.Term) kernel.Term {
+		decPrem := func(A, tr, P, Q, rank kernel.Term) kernel.Term {
 			return kernel.Pi("n", natTy, kArrows(
 				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
 				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-				kApps(kernel.Const(opsem.Taken), kApps(kernel.Const(live.ProgAction), kShift(p, 1), kShift(A, 1)), kShift(tr, 1), kernel.Var(0)),
+				kApps(kernel.Const(opsem.Taken), kApps(kernel.Const(live.ProgAction), pTerm, kShift(A, 1)), kShift(tr, 1), kernel.Var(0)),
 				kOr(
 					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
 					kAnd(
@@ -895,27 +986,28 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 				),
 			))
 		}
-		return kernel.Pi("p", progTy, kernel.Pi("A", actTy, kernel.Pi("tr", infTrTy,
+		return kernel.Pi("A", actTy, kernel.Pi("tr", infTrTy,
 			kernel.Pi("P", statePredTy, kernel.Pi("Q", statePredTy, kernel.Pi("rank", kernel.Arrow(sysCfgTy, natTy),
 				kArrows(
-					kApps(kernel.Const(opsem.FairInfTrace), kernel.Var(5), kernel.Const(fairCtor), kApps(kernel.Const(live.ProgAction), kernel.Var(5), kernel.Var(4)), kernel.Var(3)),
-					enabledPrem(kernel.Var(5), kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
+					kApps(kernel.Const(opsem.FairInfTrace), pTerm, kernel.Const(fairCtor), kApps(kernel.Const(live.ProgAction), pTerm, kernel.Var(4)), kernel.Var(3)),
+					enabledPrem(kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
 					nonIncPrem(kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
-					decPrem(kernel.Var(5), kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					decPrem(kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
 					kApps(kernel.Const(live.LeadsTo), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
 				),
 			))),
-		)))
+		))
 	case Rung3HyperRefines:
 		simRelTy := kArrows(sysCfgTy, sysCfgTy, kernel.Prop())
-		return kernel.Pi("pI", progTy, kernel.Pi("pS", progTy, kernel.Pi("R", simRelTy,
+		// Outer binders: 3=pS, 2=R, 1=c0i, 0=c0s
+		return kernel.Pi("pS", progTy, kernel.Pi("R", simRelTy,
 			kernel.Pi("c0i", sysCfgTy, kernel.Pi("c0s", sysCfgTy,
 				kArrows(
-					kApps(kernel.Const(rel.Simulates), kernel.Var(4), kernel.Var(3), kernel.Var(2)),
+					kApps(kernel.Const(rel.Simulates), pTerm, kernel.Var(3), kernel.Var(2)),
 					kApps(kernel.Var(2), kernel.Var(1), kernel.Var(0)),
 					kernel.Pi("tri", infTrTy,
 						kArrows(
-							kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(5), kernel.Var(0)),
+							kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
 							kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
 							kExists(infTrTy, kernel.Lam("trs", infTrTy,
 								kAnd(
@@ -930,14 +1022,14 @@ func buildObligationProp(ob SpecObligation, kTraces int) kernel.Term {
 					),
 				),
 			)),
-		)))
+		))
 	default:
-		return kernel.Pi("p", progTy, kernel.Pi("tr", infTrTy,
+		return kernel.Pi("tr", infTrTy,
 			kernel.Arrow(
-				kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(1), kernel.Var(0)),
+				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
 				kernel.Pi("n", natTy, kernel.App(kernel.Const(csl.IsSafe), kernel.App(kernel.Var(1), kernel.Var(0)))),
 			),
-		))
+		)
 	}
 }
 
