@@ -31,11 +31,12 @@ type AnchorTarget struct {
 // the lowered program structure, listing the missing index/name, actual count,
 // and available anchors of that kind. Never references source line numbers.
 type AnchorMismatchError struct {
-	Key          AnchorKey
-	MissingIndex int
-	ActualCount  int
-	Available    []string
-	Reason       string
+	Key           AnchorKey
+	MissingIndex  int
+	ActualCount   int
+	Available     []string
+	Reason        string
+	availableKind string // overrides Key.Kind when listing non-anchor entries (e.g. "func")
 }
 
 func (e *AnchorMismatchError) Error() string {
@@ -46,13 +47,19 @@ func (e *AnchorMismatchError) Error() string {
 	} else {
 		fmt.Fprintf(&b, "missing %s", formatAnchorKey(e.Key))
 	}
-	if e.Key.Kind == "loop" || e.Key.Kind == "call" {
+	if e.Reason == "" && (e.Key.Kind == "loop" || e.Key.Kind == "call") {
 		fmt.Fprintf(&b, " (actual count: %d)", e.ActualCount)
 	}
-	if len(e.Available) > 0 {
-		fmt.Fprintf(&b, "; available %ss: [%s]", e.Key.Kind, strings.Join(e.Available, ", "))
-	} else if e.Key.Kind != "" {
-		fmt.Fprintf(&b, "; available %ss: []", e.Key.Kind)
+	label := e.availableKind
+	if label == "" && e.Reason == "" {
+		label = e.Key.Kind
+	}
+	if label != "" {
+		if len(e.Available) > 0 {
+			fmt.Fprintf(&b, "; available %ss: [%s]", label, strings.Join(e.Available, ", "))
+		} else {
+			fmt.Fprintf(&b, "; available %ss: []", label)
+		}
 	}
 	return b.String()
 }
@@ -217,11 +224,12 @@ func ResolveAnchor(prog *Program, key AnchorKey) (AnchorTarget, error) {
 		}
 		sort.Strings(avail)
 		return AnchorTarget{}, &AnchorMismatchError{
-			Key:          key,
-			MissingIndex: key.Index,
-			ActualCount:  len(avail),
-			Available:    avail,
-			Reason:       fmt.Sprintf("function %q not found in %s", key.FuncSym, prog.PkgPath),
+			Key:           key,
+			MissingIndex:  key.Index,
+			ActualCount:   len(avail),
+			Available:     avail,
+			Reason:        fmt.Sprintf("function %q not found in %s", key.FuncSym, prog.PkgPath),
+			availableKind: "func",
 		}
 	}
 
@@ -309,13 +317,8 @@ func resolveLabelAnchor(fn *Func, key AnchorKey) (AnchorTarget, error) {
 }
 
 func resolveCallAnchor(fn *Func, key AnchorKey) (AnchorTarget, error) {
-	// Prefer direct top-level match call[<Name>][<Index>].
-	topPath := fmt.Sprintf("call[%s][%d]", key.Name, key.Index)
-	if target, ok := fn.Anchors[topPath]; ok {
-		return target, nil
-	}
-
-	// Otherwise match the Index-th call with the given Name in deterministic DFS order.
+	// Match the Index-th call with the given Name consistently in deterministic
+	// DFS order across all scopes so nested and top-level calls never alias.
 	var matches []anchorEntry
 	var avail []string
 	for _, e := range fn.anchorOrder {

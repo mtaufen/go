@@ -808,3 +808,151 @@ func funcKeys(prog *Program) []string {
 	}
 	return keys
 }
+
+func TestResolveCallAnchorCrossScopeNoAlias(t *testing.T) {
+	lockCall := func() verifyir.Expr {
+		return verifyir.Expr{
+			Kind: verifyir.ExprCall,
+			Op:   "CALLFUNC",
+			Fun: &verifyir.Expr{
+				Kind: verifyir.ExprSelector,
+				Op:   "METHEXPR",
+				Sel:  "Lock",
+				Sym:  "sync.(*Mutex).Lock",
+				X:    &verifyir.Expr{Kind: verifyir.ExprType, Op: "TYPE"},
+			},
+			Args: []verifyir.Expr{
+				{Kind: verifyir.ExprIdent, Op: "NAME", Name: "mu"},
+			},
+		}
+	}
+
+	pkg := &verifyir.Package{
+		Version: verifyir.FormatVersion,
+		PkgPath: "example.com/calls",
+		PtrSize: 8,
+		Funcs: []verifyir.FuncDecl{
+			{
+				Sym:  "example.com/calls.Run",
+				Name: "Run",
+				Body: []verifyir.Stmt{
+					{
+						Kind: verifyir.StmtFor,
+						Op:   "FOR",
+						Body: []verifyir.Stmt{
+							{Kind: verifyir.StmtExpr, Op: "CALLFUNC", Expr: ptrExpr(lockCall())},
+						},
+					},
+					{Kind: verifyir.StmtExpr, Op: "CALLFUNC", Expr: ptrExpr(lockCall())},
+				},
+			},
+		},
+	}
+
+	prog, err := Lower(pkg)
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+
+	got0, err := ResolveAnchor(prog, AnchorKey{
+		PkgPath: "example.com/calls",
+		FuncSym: "example.com/calls.Run",
+		Kind:    "call",
+		Name:    "mu.Lock",
+		Index:   0,
+	})
+	if err != nil {
+		t.Fatalf("ResolveAnchor(Index=0) failed: %v", err)
+	}
+	if got0.Path != "loop[0]/call[mu.Lock][0]" {
+		t.Fatalf("Index=0 path = %q, want %q", got0.Path, "loop[0]/call[mu.Lock][0]")
+	}
+
+	got1, err := ResolveAnchor(prog, AnchorKey{
+		PkgPath: "example.com/calls",
+		FuncSym: "example.com/calls.Run",
+		Kind:    "call",
+		Name:    "mu.Lock",
+		Index:   1,
+	})
+	if err != nil {
+		t.Fatalf("ResolveAnchor(Index=1) failed: %v", err)
+	}
+	if got1.Path != "call[mu.Lock][0]" {
+		t.Fatalf("Index=1 path = %q, want %q", got1.Path, "call[mu.Lock][0]")
+	}
+	if got0.Path == got1.Path {
+		t.Fatalf("Index=0 and Index=1 aliased to the same target %q", got0.Path)
+	}
+
+	_, err = ResolveAnchor(prog, AnchorKey{
+		PkgPath: "example.com/calls",
+		FuncSym: "example.com/calls.Run",
+		Kind:    "call",
+		Name:    "mu.Lock",
+		Index:   2,
+	})
+	var mismatch *AnchorMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected *AnchorMismatchError for Index=2, got %T: %v", err, err)
+	}
+	if mismatch.ActualCount != 2 || mismatch.MissingIndex != 2 {
+		t.Errorf("mismatch = {MissingIndex:%d ActualCount:%d}, want {2, 2}", mismatch.MissingIndex, mismatch.ActualCount)
+	}
+	msg := mismatch.Error()
+	if !strings.Contains(msg, "available calls: [loop[0]/call[mu.Lock][0], call[mu.Lock][0]]") {
+		t.Errorf("unexpected mismatch diagnostic: %q", msg)
+	}
+}
+
+func TestResolveAnchorMissingFuncDiagnostic(t *testing.T) {
+	pkg := &verifyir.Package{
+		Version: verifyir.FormatVersion,
+		PkgPath: "foo",
+		PtrSize: 8,
+		Funcs: []verifyir.FuncDecl{
+			{Sym: "foo.A", Name: "A"},
+			{Sym: "foo.B", Name: "B"},
+		},
+	}
+	prog, err := Lower(pkg)
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+
+	_, err = ResolveAnchor(prog, AnchorKey{
+		PkgPath: "foo",
+		FuncSym: "foo.Bar",
+		Kind:    "loop",
+		Index:   0,
+	})
+	var mismatch *AnchorMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected *AnchorMismatchError, got %T: %v", err, err)
+	}
+	msg := mismatch.Error()
+	if strings.Contains(msg, "available loops:") {
+		t.Errorf("missing-function error mislabeled functions as loops: %q", msg)
+	}
+	if !strings.Contains(msg, "available funcs: [foo.A, foo.B]") {
+		t.Errorf("missing-function error should list available funcs: %q", msg)
+	}
+
+	_, err = ResolveAnchor(prog, AnchorKey{
+		PkgPath: "other",
+		FuncSym: "other.A",
+		Kind:    "loop",
+		Index:   0,
+	})
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected *AnchorMismatchError for package mismatch, got %T: %v", err, err)
+	}
+	pkgMsg := mismatch.Error()
+	if strings.Contains(pkgMsg, "available loops:") {
+		t.Errorf("package mismatch error mislabeled anchor kind: %q", pkgMsg)
+	}
+}
+
+func ptrExpr(e verifyir.Expr) *verifyir.Expr {
+	return &e
+}
