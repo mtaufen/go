@@ -343,9 +343,10 @@ func TestOpSemEmbedAndStepDeterminism(t *testing.T) {
 	syncProof := apps(kernel.Const(opsem.StepAssignGlobalOK),
 		p0, mkNat(1), mkNat(0), u8IRTy, e1, val1,
 		emptyHeap, emptyDefers, noPanic, mkVC([2]int{0, 1}, [2]int{1, 1}), vcT1AfterTick, mkNat(2),
-		emptyHeap, heapAfter, emptyMutexes, emptyChans, emptyAtomicVC, pendingWr, mkNat(1),
+		emptyHeap, heapAfter, emptyMutexes, emptyChans, emptyAtomicVC, pendingWr, pendingWr, mkNat(1),
 		apps(kernel.Const(opsem.VCTickEqMk), mkVC([2]int{0, 1}, [2]int{1, 1}), mkNat(1)),
 		apps(kernel.Const(opsem.VCGetEqMk), vcT1AfterTick, mkNat(1)),
+		apps(kernel.Const(opsem.NoExprGlobalRaceLit), pendingWr, vcT1AfterTick, mkNat(1), apps(kernel.Const(opsem.LitInt), bv1, mkBool(false))),
 		apps(kernel.Const(opsem.HasRaceEqCons),
 			acc0Wr, kernel.App(kernel.Const(opsem.ListNil), accTy), vcT1AfterTick, acc1Sync, mkBool(false), mkBool(false),
 			mkConflictProof(vcT1AfterTick, 0, 0, opsem.AccWrite, 1, 1, 0, opsem.AccWrite, 2, true, false, 1, false),
@@ -818,4 +819,196 @@ func TestFairnessPredicates(t *testing.T) {
 		t.Fatalf("StrongFair -> WeakFair proof failed: %v", err)
 	}
 	assertOnlyFoundationAxioms(t, env, sfThm.Axioms())
+}
+
+func TestRound2Fixes(t *testing.T) {
+	env := kernel.NewEnv()
+	if err := opsem.Register(env); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	natTy := kernel.Const(opsem.NatType)
+	boolTy := kernel.Const(opsem.BoolType)
+	valTy := kernel.Const(opsem.ValType)
+	exprTy := kernel.Const(opsem.ExprType)
+	accTy := kernel.Const(opsem.AccessType)
+	deferTy := kernel.Const(opsem.DeferFrameType)
+	muStateTy := kernel.Const(opsem.MutexStateType)
+	chanStateTy := kernel.Const(opsem.ChanStateType)
+	vcTy := kernel.Const(opsem.VClockType)
+	vcMapPairTy := apps(kernel.Const(opsem.ProdType), natTy, vcTy)
+	u8IRTy := apps(kernel.Const(opsem.TypeInt), kernel.Const(opsem.BitWidthW8), mkBool(false))
+	bv1 := mkBV8(1)
+	e1 := kernel.App(kernel.Const(opsem.ExprLit), apps(kernel.Const(opsem.LitInt), bv1, mkBool(false)))
+	p0 := emptyProg()
+	emptyHeap := kernel.App(kernel.Const(opsem.ListNil), apps(kernel.Const(opsem.ProdType), natTy, valTy))
+	emptyMutexes := kernel.App(kernel.Const(opsem.ListNil), apps(kernel.Const(opsem.ProdType), natTy, muStateTy))
+	emptyChans := kernel.App(kernel.Const(opsem.ListNil), apps(kernel.Const(opsem.ProdType), natTy, chanStateTy))
+	emptyAtomicVC := kernel.App(kernel.Const(opsem.ListNil), vcMapPairTy)
+	emptyDefers := kernel.App(kernel.Const(opsem.ListNil), deferTy)
+	noPanic := kernel.Const(opsem.PanicNone)
+	emptyVC := mkVC()
+
+	// 1. StepSeqLeft guard: CanSeqLeft returns false on StmtPanicRun and StmtReturnRun, true on StmtSkip.
+	panicRun := kernel.App(kernel.Const(opsem.StmtPanicRun), e1)
+	returnRunNone := kernel.App(kernel.Const(opsem.StmtReturnRun), kernel.App(kernel.Const(opsem.OptionNone), exprTy))
+	if _, err := env.Prove("can_seq_left_panic_run_false",
+		mkEq(boolTy, kernel.App(kernel.Const(opsem.CanSeqLeft), panicRun), mkBool(false)),
+		mkEqRefl(boolTy, mkBool(false))); err != nil {
+		t.Fatalf("CanSeqLeft(StmtPanicRun) = false failed: %v", err)
+	}
+	if _, err := env.Prove("can_seq_left_return_run_false",
+		mkEq(boolTy, kernel.App(kernel.Const(opsem.CanSeqLeft), returnRunNone), mkBool(false)),
+		mkEqRefl(boolTy, mkBool(false))); err != nil {
+		t.Fatalf("CanSeqLeft(StmtReturnRun) = false failed: %v", err)
+	}
+	if _, err := env.Prove("can_seq_left_skip_true",
+		mkEq(boolTy, kernel.App(kernel.Const(opsem.CanSeqLeft), kernel.Const(opsem.StmtSkip)), mkBool(true)),
+		mkEqRefl(boolTy, mkBool(true))); err != nil {
+		t.Fatalf("CanSeqLeft(StmtSkip) = true failed: %v", err)
+	}
+	// Prove Not (Eq Bool (CanSeqLeft (StmtPanicRun e1)) true) via Bool.rec discrimination.
+	boolDisj := kernel.Lam("heq", mkEq(boolTy, mkBool(false), mkBool(true)),
+		apps(kernel.Const("Eq.rec", kernel.Succ(kernel.Zero()), kernel.Zero()),
+			boolTy, mkBool(false),
+			kernel.Lam("b", boolTy, kernel.Lam("_", mkEq(boolTy, mkBool(false), kernel.Var(0)),
+				apps(kernel.Const(opsem.BoolRec, kernel.Succ(kernel.Zero())),
+					kernel.Lam("_", boolTy, kernel.Prop()),
+					kernel.Const(opsem.TrueType), kernel.Const(opsem.FalseType), kernel.Var(1)))),
+			kernel.Const(opsem.TrueIntro), mkBool(true), kernel.Var(0)))
+	if _, err := env.Prove("cannot_seq_left_panic_run",
+		kernel.App(kernel.Const(opsem.Not), mkEq(boolTy, kernel.App(kernel.Const(opsem.CanSeqLeft), panicRun), mkBool(true))),
+		boolDisj); err != nil {
+		t.Fatalf("Not (CanSeqLeft(PanicRun) = true) failed: %v", err)
+	}
+
+	// 2a. Plain write by thread 0 followed by unsynchronized atomic.Load / atomic.Store by thread 1 -> UB.
+	acc0Wr := apps(kernel.Const(opsem.AccessMk), mkNat(0), mkNat(0), kernel.Const(opsem.AccWrite), mkNat(1))
+	pendingWr := mkList(accTy, acc0Wr)
+	gPending := apps(kernel.Const(opsem.GlobalStateMk), emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, pendingWr, mkNat(1))
+	locT1 := apps(kernel.Const(opsem.LocalStateMk), emptyHeap, emptyDefers, noPanic, emptyVC)
+	vc1Tick := mkVC([2]int{1, 1})
+	mkConflictProof := func(vc kernel.Term, t1, a1 int, k1 string, tm1 int, t2, a2 int, k2 string, tm2 int, sameA, sameT bool, seen int, lt bool) kernel.Term {
+		return apps(kernel.Const(opsem.ConflictEqMk),
+			vc, mkNat(t1), mkNat(a1), kernel.Const(k1), mkNat(tm1), mkNat(t2), mkNat(a2), kernel.Const(k2), mkNat(tm2),
+			mkBool(sameA), mkBool(sameT), mkNat(seen), mkBool(lt),
+			apps(kernel.Const(opsem.NatBeqEqMk), mkNat(a1), mkNat(a2)),
+			apps(kernel.Const(opsem.NatBeqEqMk), mkNat(t1), mkNat(t2)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc, mkNat(t1)),
+			apps(kernel.Const(opsem.NatLtbEqMk), mkNat(seen), mkNat(tm1)),
+		)
+	}
+	acc1AtRd := apps(kernel.Const(opsem.AccessMk), mkNat(1), mkNat(0), kernel.Const(opsem.AccAtomicRead), mkNat(1))
+	if _, err := env.Prove("plain_then_atomic_load_ub",
+		apps(kernel.Const(opsem.Step), p0, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtAtomicLoad), mkNat(5), mkNat(0)), locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepAtomicLoadRace),
+			p0, mkNat(1), mkNat(5), mkNat(0), emptyVC, emptyVC, vc1Tick, mkNat(1), locT1, gPending,
+			apps(kernel.Const(opsem.VCMapGetEqMk), emptyAtomicVC, mkNat(0)),
+			apps(kernel.Const(opsem.VCJoinEqMk), emptyVC, emptyVC),
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(1)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc1Tick, mkNat(1)),
+			apps(kernel.Const(opsem.HasRaceEqCons),
+				acc0Wr, kernel.App(kernel.Const(opsem.ListNil), accTy), vc1Tick, acc1AtRd, mkBool(true), mkBool(false),
+				mkConflictProof(vc1Tick, 0, 0, opsem.AccWrite, 1, 1, 0, opsem.AccAtomicRead, 1, true, false, 0, true),
+				apps(kernel.Const(opsem.HasRaceEqNil), vc1Tick, acc1AtRd)),
+		)); err != nil {
+		t.Fatalf("plain-then-atomic.Load UB proof failed: %v", err)
+	}
+	acc1AtWr := apps(kernel.Const(opsem.AccessMk), mkNat(1), mkNat(0), kernel.Const(opsem.AccAtomicWrite), mkNat(1))
+	if _, err := env.Prove("plain_then_atomic_store_ub",
+		apps(kernel.Const(opsem.Step), p0, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtAtomicStore), mkNat(0), e1), locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepAtomicStoreRace),
+			p0, mkNat(1), mkNat(0), e1, vc1Tick, mkNat(1), locT1, gPending,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(1)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc1Tick, mkNat(1)),
+			apps(kernel.Const(opsem.HasRaceEqCons),
+				acc0Wr, kernel.App(kernel.Const(opsem.ListNil), accTy), vc1Tick, acc1AtWr, mkBool(true), mkBool(false),
+				mkConflictProof(vc1Tick, 0, 0, opsem.AccWrite, 1, 1, 0, opsem.AccAtomicWrite, 1, true, false, 0, true),
+				apps(kernel.Const(opsem.HasRaceEqNil), vc1Tick, acc1AtWr)),
+		)); err != nil {
+		t.Fatalf("plain-then-atomic.Store UB proof failed: %v", err)
+	}
+
+	// 2b. Compound expression reading racing global inside local assign -> UB via StepAssignLocalRace.
+	gExpr := apps(kernel.Const(opsem.ExprGlobal), mkNat(0), u8IRTy)
+	compoundRhs := apps(kernel.Const(opsem.ExprBinary), kernel.Const(opsem.BinOpAdd), gExpr, e1)
+	acc1Rd0 := apps(kernel.Const(opsem.AccessMk), mkNat(1), mkNat(0), kernel.Const(opsem.AccRead), mkNat(0))
+	if _, err := env.Prove("local_assign_compound_global_read_race_ub",
+		apps(kernel.Const(opsem.Step), p0, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtAssign), apps(kernel.Const(opsem.ExprIdent), mkNat(9), u8IRTy), compoundRhs), locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepAssignLocalRace),
+			p0, mkNat(1), mkNat(9), u8IRTy, compoundRhs, locT1, gPending,
+			apps(kernel.Const(opsem.HasExprGlobalRaceBinL),
+				pendingWr, emptyVC, mkNat(1), kernel.Const(opsem.BinOpAdd), gExpr, e1,
+				apps(kernel.Const(opsem.HasExprGlobalRaceGlob),
+					pendingWr, emptyVC, mkNat(1), mkNat(0), u8IRTy, mkNat(0),
+					apps(kernel.Const(opsem.VCGetEqMk), emptyVC, mkNat(1)),
+					apps(kernel.Const(opsem.HasRaceEqCons),
+						acc0Wr, kernel.App(kernel.Const(opsem.ListNil), accTy), emptyVC, acc1Rd0, mkBool(true), mkBool(false),
+						mkConflictProof(emptyVC, 0, 0, opsem.AccWrite, 1, 1, 0, opsem.AccRead, 0, true, false, 0, true),
+						apps(kernel.Const(opsem.HasRaceEqNil), emptyVC, acc1Rd0)),
+				)),
+		)); err != nil {
+		t.Fatalf("compound expr global read race UB proof failed: %v", err)
+	}
+
+	// 3. StepReturnVoidStart -> StepReturnVoidDone completes void return cleanly.
+	gEmpty := apps(kernel.Const(opsem.GlobalStateMk), emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, kernel.App(kernel.Const(opsem.ListNil), accTy), mkNat(0))
+	retVoid := kernel.App(kernel.Const(opsem.StmtReturn), kernel.App(kernel.Const(opsem.OptionNone), exprTy))
+	if _, err := env.Prove("return_void_start",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), retVoid, locT1, gEmpty),
+			apps(kernel.Const(opsem.ConfigRunning), returnRunNone, locT1, gEmpty)),
+		apps(kernel.Const(opsem.StepReturnVoidStart), p0, mkNat(0), locT1, gEmpty)); err != nil {
+		t.Fatalf("StepReturnVoidStart proof failed: %v", err)
+	}
+	if _, err := env.Prove("return_void_done",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), returnRunNone, locT1, gEmpty),
+			apps(kernel.Const(opsem.ConfigReturned), kernel.Const(opsem.ValNil), gEmpty)),
+		apps(kernel.Const(opsem.StepReturnVoidDone), p0, mkNat(0), emptyHeap, emptyVC, gEmpty)); err != nil {
+		t.Fatalf("StepReturnVoidDone proof failed: %v", err)
+	}
+
+	// 4. EmbedProgram global short-name collision: parameter/local "x" stays ExprIdent while global "example.com/demo.x" becomes ExprGlobal.
+	u8Ty := coreir.Type{Kind: coreir.TypeUint8, Bits: 8, Signed: false}
+	shadowProg := &coreir.Program{
+		PkgPath: "example.com/demo",
+		PtrSize: 8,
+		Globals: map[string]coreir.Global{
+			"x": {Sym: "example.com/demo.x", Name: "x", Type: u8Ty},
+		},
+		Funcs: map[string]*coreir.Func{
+			"shadow": {
+				Sym:    "example.com/demo.shadow",
+				Name:   "shadow",
+				Params: []coreir.Var{{Name: "x", Type: u8Ty}},
+				Body: []coreir.Stmt{
+					{
+						Kind: coreir.StmtAssign,
+						Lhs:  []coreir.Expr{{Kind: coreir.ExprIdent, Sym: "example.com/demo.x", Name: "x", Type: u8Ty}},
+						Rhs:  []coreir.Expr{{Kind: coreir.ExprIdent, Name: "x", Type: u8Ty}},
+					},
+				},
+			},
+		},
+	}
+	emb, err := opsem.EmbedProgram(env, shadowProg)
+	if err != nil {
+		t.Fatalf("EmbedProgram(shadowProg) failed: %v", err)
+	}
+	progTy := kernel.Const(opsem.ProgramType)
+	if _, err := env.Prove("shadow_prog_well_typed", mkEq(progTy, emb, emb), mkEqRefl(progTy, emb)); err != nil {
+		t.Fatalf("shadowProg failed kernel type check: %v", err)
+	}
+	s := emb.String()
+	// Must contain BOTH ExprGlobal (for LHS package global) and ExprIdent (for RHS shadowed param).
+	if !strings.Contains(s, "("+opsem.StmtAssign+" (("+opsem.ExprGlobal) || !strings.Contains(s, "("+opsem.ExprIdent+" ") {
+		t.Fatalf("expected StmtAssign with ExprGlobal LHS and ExprIdent RHS, got %s", s)
+	}
 }
