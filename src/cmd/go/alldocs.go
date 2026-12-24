@@ -29,6 +29,7 @@
 //	telemetry   manage telemetry data and settings
 //	test        test packages
 //	tool        run specified go tool
+//	verify      formally verify packages
 //	version     print Go version
 //	vet         report likely mistakes in packages
 //	work        workspace maintenance
@@ -1779,6 +1780,39 @@
 // For more about build flags, see 'go help build'.
 //
 // For more about each builtin tool command, see 'go doc cmd/<command>'.
+//
+// # Formally verify packages
+//
+// Usage:
+//
+//	go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [packages]
+//
+// Verify runs formal verification (cmd/verify) on the named packages.
+//
+// It enables the "verify" build tag during package loading without affecting
+// "go build". Dependencies remain opaque by default unless listed via
+// -verify-include or marked with verify.Transparent.
+//
+// It supports these flags:
+//
+//	-mode prove|check|all
+//		verification mode: prove (static proof checking), check (executable
+//		checking), or all (default "all")
+//	-run regexp
+//		run only verification properties matching the regular expression
+//	-json
+//		emit structured JSON output
+//	-tcb-report
+//		emit a trusted computing base (TCB) report
+//	-assume-lock file
+//		path to the reviewed assumptions lockfile manifest
+//	-verify-include pkg,...
+//		comma-separated list of dependency package paths to inspect
+//		transparently (may be repeated)
+//	-gen-certs
+//		compile and run *_proof.go proof builders to emit certificates
+//
+// For more about specifying packages, see 'go help packages'.
 //
 // # Print Go version
 //

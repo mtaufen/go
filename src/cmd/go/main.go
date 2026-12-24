@@ -39,6 +39,7 @@ import (
 	"cmd/go/internal/tool"
 	"cmd/go/internal/toolchain"
 	"cmd/go/internal/trace"
+	"cmd/go/internal/verify"
 	"cmd/go/internal/version"
 	"cmd/go/internal/vet"
 	"cmd/go/internal/work"
@@ -65,6 +66,7 @@ func init() {
 		telemetrycmd.CmdTelemetry,
 		test.CmdTest,
 		tool.CmdTool,
+		verify.CmdVerify,
 		version.CmdVersion,
 		vet.CmdVet,
 		workcmd.CmdWork,

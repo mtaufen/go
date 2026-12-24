@@ -1575,6 +1575,22 @@ type exportConfig struct {
 	TrimPath    string            // rewrites for source file paths, as in -trimpath
 }
 
+// VerifyConfig is the configuration passed to cmd/verify describing a single package.
+type VerifyConfig struct {
+	PkgPath         string
+	Mode            string
+	RunPattern      string
+	VIRPath         string
+	TransparentVIRs map[string]string
+	DepVSums        map[string]string
+	CertPaths       []string
+	GenCerts        bool
+	AssumeLock      string
+	TCBReport       bool
+	JSON            bool
+	OutVSum         string
+}
+
 // A vetModule describes the module to which a package belongs, in the
 // configuration of a vet tool. Its JSON encoding must match that of
 // golang.org/x/tools/go/analysis.Module, which the tool decodes.
@@ -2165,6 +2181,246 @@ func (b *Builder) exportActionID(a *Action, ecfg *exportConfig) cache.ActionID {
 		}
 	}
 	return cache.ActionID(h.Sum())
+}
+
+// verifyir runs cmd/compile -verifyir=<target> -verifyir-only to emit a .vir
+// Unified IR snapshot for a single package without emitting object files or
+// perturbing production build cache entries.
+func (b *Builder) verifyir(ctx context.Context, a *Action) error {
+	p := a.Package
+	if p.Error != nil {
+		return p.Error
+	}
+	if p.Module != nil && !allowedVersion(p.Module.GoVersion) {
+		return errors.New("module requires Go " + p.Module.GoVersion + " or later")
+	}
+
+	gofiles := p.GoFiles
+	if len(p.CompiledGoFiles) > 0 {
+		gofiles = p.CompiledGoFiles
+	}
+	if len(gofiles) == 0 {
+		return &load.NoGoError{Package: p}
+	}
+
+	h := cache.NewHash("verifyir " + p.ImportPath)
+	fmt.Fprintf(h, "compile %q\n", b.toolID("compile"))
+	fmt.Fprintf(h, "importPath %s\n", p.ImportPath)
+	fmt.Fprintf(h, "goos %s goarch %s\n", cfg.Goos, cfg.Goarch)
+	fmt.Fprintf(h, "tags %q\n", cfg.BuildContext.BuildTags)
+	for _, file := range gofiles {
+		abs := fsys.Actual(mkAbs(p.Dir, file))
+		fmt.Fprintf(h, "gofile %q %s\n", file, b.fileHash(abs))
+	}
+	for _, a1 := range a.Deps {
+		if a1.Mode == "build" && a1.Package != nil && a1.built != "" &&
+			a1.Package.ImportPath != "unsafe" && a1.Package.ImportPath != "builtin" {
+			fmt.Fprintf(h, "dep %q %s\n", a1.Package.ImportPath, b.fileHash(a1.built))
+		}
+	}
+	id := cache.ActionID(h.Sum())
+
+	if !cfg.BuildA && !cfg.BuildN {
+		if file, _, err := cache.GetFile(cache.Default(), id); err == nil {
+			a.built = file
+			return nil
+		}
+	}
+
+	sh := b.Shell(a)
+	if err := sh.Mkdir(a.Objdir); err != nil {
+		return err
+	}
+
+	var icfg bytes.Buffer
+	fmt.Fprintf(&icfg, "# import config\n")
+	for i, raw := range p.Internal.RawImports {
+		final := p.Imports[i]
+		if final != raw {
+			fmt.Fprintf(&icfg, "importmap %s=%s\n", raw, final)
+		}
+	}
+	for _, a1 := range a.Deps {
+		p1 := a1.Package
+		if a1.Mode != "build" || p1 == nil || p1.ImportPath == "" || a1.built == "" ||
+			p1.ImportPath == "unsafe" || p1.ImportPath == "builtin" {
+			continue
+		}
+		fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, a1.built)
+	}
+	importcfgPath := a.Objdir + "importcfg"
+	if err := sh.writeFile(importcfgPath, icfg.Bytes()); err != nil {
+		return err
+	}
+
+	vers := gover.Local()
+	if p.Module != nil {
+		v := p.Module.GoVersion
+		if v == "" {
+			v = gover.DefaultGoModVersion
+		}
+		if allowedVersion(v) {
+			vers = v
+		}
+	}
+	compileFlags := []string{
+		"-p", pkgPath(a),
+		"-lang=go" + gover.Lang(vers),
+		"-trimpath", a.trimpath(),
+		"-importcfg", importcfgPath,
+		"-verifyir=" + a.Target,
+		"-verifyir-only",
+	}
+	if p.Standard {
+		compileFlags = append(compileFlags, "-std")
+	}
+	if p.Internal.LocalPrefix == "" {
+		compileFlags = append(compileFlags, "-nolocalimports")
+	} else {
+		compileFlags = append(compileFlags, "-D", p.Internal.LocalPrefix)
+	}
+
+	args := []any{cfg.BuildToolexec, base.Tool("compile"), compileFlags}
+	for _, f := range gofiles {
+		args = append(args, fsys.Actual(mkAbs(p.Dir, f)))
+	}
+	out, err := sh.runOut(base.Cwd(), cfgChangedEnv, args...)
+	if err := sh.reportCmd(p.ImportPath, p.Dir, out, err); err != nil {
+		return err
+	}
+	a.built = a.Target
+
+	if !cfg.BuildN {
+		if f, err := os.Open(a.Target); err == nil {
+			defer f.Close() // ignore error
+			cache.Default().Put(id, f)
+		}
+	}
+	return nil
+}
+
+// verify executes cmd/verify for a single package using an isolated cache key
+// and writes the resulting .vsum summary file.
+func (b *Builder) verify(ctx context.Context, a *Action) error {
+	p := a.Package
+	if p.Error != nil {
+		return p.Error
+	}
+
+	var opts VerifyOptions
+	if a.verifyOpts != nil {
+		opts = *a.verifyOpts
+	}
+	if opts.Mode == "" {
+		opts.Mode = "all"
+	}
+
+	outVSum := a.Target
+	if opts.OutVSum != "" {
+		outVSum = opts.OutVSum
+	}
+	vcfg := VerifyConfig{
+		PkgPath:         p.ImportPath,
+		Mode:            opts.Mode,
+		RunPattern:      opts.RunPattern,
+		TransparentVIRs: make(map[string]string),
+		DepVSums:        maps.Clone(opts.DepVSums),
+		CertPaths:       slices.Clone(opts.CertPaths),
+		GenCerts:        opts.GenCerts,
+		AssumeLock:      opts.AssumeLock,
+		TCBReport:       opts.TCBReport,
+		JSON:            opts.JSON,
+		OutVSum:         outVSum,
+	}
+	for _, a1 := range a.Deps {
+		if a1.Mode == "verifyir" && a1.Package != nil && a1.built != "" {
+			if a1.Package == p || a1.Package.ImportPath == p.ImportPath {
+				vcfg.VIRPath = a1.built
+			} else {
+				vcfg.TransparentVIRs[a1.Package.ImportPath] = a1.built
+			}
+		}
+	}
+
+	h := cache.NewHash("verify " + p.ImportPath)
+	fmt.Fprintf(h, "verify %q\n", b.toolID("verify"))
+	fmt.Fprintf(h, "pkg %s\n", vcfg.PkgPath)
+	fmt.Fprintf(h, "mode %s\n", vcfg.Mode)
+	fmt.Fprintf(h, "run %s\n", vcfg.RunPattern)
+	fmt.Fprintf(h, "gencerts %v\n", vcfg.GenCerts)
+	fmt.Fprintf(h, "tcbreport %v\n", vcfg.TCBReport)
+	fmt.Fprintf(h, "json %v\n", vcfg.JSON)
+	fmt.Fprintf(h, "assumelock %s\n", vcfg.AssumeLock)
+	if vcfg.AssumeLock != "" {
+		if sum, err := cache.FileHash(vcfg.AssumeLock); err == nil {
+			fmt.Fprintf(h, "assumelock-hash %s\n", buildid.HashToString(sum))
+		}
+	}
+	if vcfg.VIRPath != "" {
+		fmt.Fprintf(h, "vir %s\n", b.fileHash(vcfg.VIRPath))
+	}
+	for _, k := range slices.Sorted(maps.Keys(vcfg.TransparentVIRs)) {
+		fmt.Fprintf(h, "tvir %q %s\n", k, b.fileHash(vcfg.TransparentVIRs[k]))
+	}
+	for _, k := range slices.Sorted(maps.Keys(vcfg.DepVSums)) {
+		fmt.Fprintf(h, "depvsum %q %s\n", k, b.fileHash(vcfg.DepVSums[k]))
+	}
+	for _, cp := range vcfg.CertPaths {
+		fmt.Fprintf(h, "cert %q %s\n", cp, b.fileHash(cp))
+	}
+	id := cache.ActionID(h.Sum())
+	stdoutKey := cache.Subkey(id, "stdout")
+
+	if !cfg.BuildA && !cfg.BuildN {
+		c := cache.Default()
+		vsumFile, _, err := cache.GetFile(c, id)
+		if err == nil {
+			stdoutFile, _, err2 := cache.GetFile(c, stdoutKey)
+			if err2 == nil {
+				if f, err3 := os.Open(stdoutFile); err3 == nil {
+					defer f.Close() // ignore error
+					a.built = vsumFile
+					return copyToStdout(f)
+				}
+			}
+		}
+	}
+
+	sh := b.Shell(a)
+	if err := sh.Mkdir(a.Objdir); err != nil {
+		return err
+	}
+
+	js, err := json.Marshal(vcfg)
+	if err != nil {
+		return fmt.Errorf("internal error marshaling verify config: %v", err)
+	}
+	cfgPath := a.Objdir + "verify.cfg"
+	if err := sh.writeFile(cfgPath, js); err != nil {
+		return err
+	}
+
+	tool := base.Tool("verify")
+	out, runErr := sh.runOut(base.Cwd(), cfgChangedEnv, cfg.BuildToolexec, tool, cfgPath)
+	if runErr != nil {
+		return sh.reportCmd(p.ImportPath, p.Dir, out, runErr)
+	}
+	if len(out) > 0 {
+		if err := copyToStdout(bytes.NewReader(out)); err != nil {
+			return err
+		}
+	}
+	a.built = outVSum
+
+	if !cfg.BuildN {
+		c := cache.Default()
+		cache.PutBytes(c, stdoutKey, out)
+		if f, err := os.Open(outVSum); err == nil {
+			defer f.Close() // ignore error
+			c.Put(id, f)
+		}
+	}
+	return nil
 }
 
 var stdoutMu sync.Mutex // serializes concurrent writes (of e.g. JSON values) to stdout

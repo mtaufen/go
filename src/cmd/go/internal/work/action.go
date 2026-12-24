@@ -15,10 +15,14 @@ import (
 	"debug/elf"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"internal/platform"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,10 +115,11 @@ type Action struct {
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
 
-	VetxOnly   bool   // Mode=="vet": only being called to supply info about dependencies
-	needFix    bool   // Mode=="vet": need secondary target, a .zip file containing fixes
-	FixArchive string // the created .zip file containing fixes (if needFix)
-	output     []byte // output redirect buffer (nil means use b.Print)
+	VetxOnly   bool           // Mode=="vet": only being called to supply info about dependencies
+	needFix    bool           // Mode=="vet": need secondary target, a .zip file containing fixes
+	FixArchive string         // the created .zip file containing fixes (if needFix)
+	verifyOpts *VerifyOptions // Mode=="verify": verification options for cmd/verify
+	output     []byte         // output redirect buffer (nil means use b.Print)
 
 	sh *Shell // lazily created per-Action shell; see Builder.Shell
 
@@ -888,6 +893,204 @@ func (b *Builder) vetAction(p *load.Package) *Action {
 		return a
 	})
 	return a
+}
+
+// VerifyOptions configures a verify action constructed by Builder.VerifyAction.
+type VerifyOptions struct {
+	Mode       string            // "prove", "check", or "all"
+	RunPattern string            // optional regexp matching property names
+	JSON       bool              // emit JSON output
+	TCBReport  bool              // emit TCB report
+	AssumeLock string            // optional assumptions lockfile path
+	Include    []string          // packages explicitly marked transparent via -verify-include
+	GenCerts   bool              // compile and run *_proof.go proof builders
+	CertPaths  []string          // optional certificate paths
+	DepVSums   map[string]string // optional precomputed dependency vsum paths
+	OutVSum    string            // optional override for output vsum path
+}
+
+// VerifyAction returns the action for running formal verification (cmd/verify)
+// on package p. Dependencies remain opaque by default: .vir snapshots are
+// emitted only for p and packages explicitly listed in opts.Include or
+// referenced by verify.Transparent markers.
+func (b *Builder) VerifyAction(p *load.Package, opts VerifyOptions) *Action {
+	a := b.cacheAction("verify", p, func() *Action {
+		optsCopy := opts
+		optsCopy.Include = slices.Clone(opts.Include)
+		optsCopy.CertPaths = slices.Clone(opts.CertPaths)
+		if opts.DepVSums != nil {
+			optsCopy.DepVSums = make(map[string]string, len(opts.DepVSums))
+			for k, v := range opts.DepVSums {
+				optsCopy.DepVSums[k] = v
+			}
+		}
+
+		objdir := b.NewObjdir()
+		target := optsCopy.OutVSum
+		if target == "" {
+			target = objdir + "verify.vsum"
+		}
+
+		act := &Action{
+			Mode:       "verify",
+			Package:    p,
+			Objdir:     objdir,
+			Target:     target,
+			verifyOpts: &optsCopy,
+			Actor:      ActorFunc((*Builder).verify),
+		}
+
+		// Always emit .vir for the target package itself.
+		act.Deps = append(act.Deps, b.verifyIRAction(p))
+
+		// Opaque-by-default dependency policy: only include packages explicitly
+		// listed in -verify-include or marked with verify.Transparent(...).
+		transparent := make(map[string]bool, len(optsCopy.Include))
+		for _, pkgPath := range optsCopy.Include {
+			if pkgPath != "" {
+				transparent[pkgPath] = true
+			}
+		}
+		for _, pkgPath := range discoverTransparentPackages(p) {
+			transparent[pkgPath] = true
+		}
+
+		visited := map[*load.Package]bool{p: true}
+		addedVIR := map[*load.Package]bool{p: true}
+		var allDeps []*load.Package
+		var collect func(cur *load.Package)
+		collect = func(cur *load.Package) {
+			if cur == nil || (cur.Error != nil && cur.Error.IsImportCycle) {
+				return
+			}
+			for _, dep := range cur.Internal.Imports {
+				if dep == nil || visited[dep] {
+					continue
+				}
+				if dep.Standard && (dep.ImportPath == "builtin" || dep.ImportPath == "unsafe") {
+					continue
+				}
+				visited[dep] = true
+				allDeps = append(allDeps, dep)
+				collect(dep)
+			}
+		}
+		collect(p)
+
+		for changed := true; changed; {
+			changed = false
+			for _, dep := range allDeps {
+				if transparent[dep.ImportPath] && !addedVIR[dep] {
+					addedVIR[dep] = true
+					act.Deps = append(act.Deps, b.verifyIRAction(dep))
+					for _, nested := range discoverTransparentPackages(dep) {
+						if !transparent[nested] {
+							transparent[nested] = true
+							changed = true
+						}
+					}
+				}
+			}
+		}
+
+		return act
+	})
+	return a
+}
+
+func (b *Builder) verifyIRAction(p *load.Package) *Action {
+	return b.cacheAction("verifyir", p, func() *Action {
+		objdir := b.NewObjdir()
+		a := &Action{
+			Mode:    "verifyir",
+			Package: p,
+			Objdir:  objdir,
+			Target:  objdir + "_pkg_.vir",
+		}
+		if p.Standard && (p.ImportPath == "builtin" || p.ImportPath == "unsafe") {
+			return a
+		}
+		if p.Error == nil || !p.Error.IsImportCycle {
+			for _, p1 := range p.Internal.Imports {
+				if p1 == nil || (p1.Standard && (p1.ImportPath == "builtin" || p1.ImportPath == "unsafe")) {
+					continue
+				}
+				a.Deps = append(a.Deps, b.CompileAction(ModeBuild, ModeBuild, p1))
+			}
+		}
+		a.Actor = ActorFunc((*Builder).verifyir)
+		return a
+	})
+}
+
+const verifyShimImportPath = "github.com/mtaufen/go-verify"
+
+// discoverTransparentPackages scans package p's Go source files for calls to
+// verify.Transparent("pkg/path") where verify imports the go-verify shim.
+func discoverTransparentPackages(p *load.Package) []string {
+	if p == nil || len(p.GoFiles) == 0 {
+		return nil
+	}
+	fset := token.NewFileSet()
+	var found []string
+	for _, gf := range p.GoFiles {
+		path := mkAbs(p.Dir, gf)
+		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		aliases := make(map[string]bool)
+		dotImport := false
+		for _, imp := range f.Imports {
+			impPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || impPath != verifyShimImportPath {
+				continue
+			}
+			if imp.Name != nil {
+				switch imp.Name.Name {
+				case "_":
+				case ".":
+					dotImport = true
+				default:
+					aliases[imp.Name.Name] = true
+				}
+			} else {
+				aliases["verify"] = true
+			}
+		}
+		if len(aliases) == 0 && !dotImport {
+			continue
+		}
+		for _, decl := range f.Decls {
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 {
+					return true
+				}
+				match := false
+				switch fn := call.Fun.(type) {
+				case *ast.SelectorExpr:
+					if id, ok := fn.X.(*ast.Ident); ok && aliases[id.Name] && fn.Sel.Name == "Transparent" {
+						match = true
+					}
+				case *ast.Ident:
+					if dotImport && fn.Name == "Transparent" {
+						match = true
+					}
+				}
+				if !match {
+					return true
+				}
+				if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if pkgPath, err := strconv.Unquote(lit.Value); err == nil && pkgPath != "" {
+						found = append(found, pkgPath)
+					}
+				}
+				return true
+			})
+		}
+	}
+	return found
 }
 
 // ExportAction returns an action to export the type information of p.
