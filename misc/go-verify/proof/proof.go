@@ -6,6 +6,7 @@ package proof
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -104,12 +105,17 @@ type certDraft struct {
 	Theorems   []theoremEntry   `json:"theorems"`
 }
 
-// Builder collects invariants and theorem proofs and emits a deterministic,
-// versioned JSON certificate draft.
+// Builder collects invariants, draft steps, and/or kernel-checkable DTT
+// declarations and theorem proofs, emitting deterministic JSON to disk.
 type Builder struct {
-	pkgPath    string
-	invariants []invariantEntry
-	theorems   []theoremEntry
+	pkgPath       string
+	invariants    []invariantEntry
+	theorems      []theoremEntry
+	kernelHash    string
+	decls         []Decl
+	kTheorems     []TheoremCert
+	hasKernelCert bool
+	targetInfo    *Certificate
 }
 
 // NewBuilder constructs a Builder scoped to pkgPath.
@@ -117,6 +123,87 @@ func NewBuilder(pkgPath string) *Builder {
 	return &Builder{
 		pkgPath: pkgPath,
 	}
+}
+
+// SetKernelHash sets the target kernel hash for emitted DTT certificates.
+func (b *Builder) SetKernelHash(hash string) {
+	b.kernelHash = hash
+	b.hasKernelCert = true
+}
+
+// KernelHash returns the configured kernel hash, falling back to
+// VERIFY_KERNEL_HASH or the hash embedded in VERIFY_TARGET_INFO.
+func (b *Builder) KernelHash() string {
+	if b.kernelHash != "" {
+		return b.kernelHash
+	}
+	if env := os.Getenv("VERIFY_KERNEL_HASH"); env != "" {
+		return env
+	}
+	if info, err := b.getTargetInfo(); err == nil && info.KernelHash != "" {
+		return info.KernelHash
+	}
+	return ""
+}
+
+func (b *Builder) getTargetInfo() (*Certificate, error) {
+	if b.targetInfo != nil {
+		return b.targetInfo, nil
+	}
+	info, err := loadTargetInfo()
+	if err != nil {
+		return nil, err
+	}
+	b.targetInfo = &info
+	return b.targetInfo, nil
+}
+
+// TargetProgram returns the closed embedded Core Go IR program term for the
+// package being verified during `go verify -mode=prove -gen-certs`.
+func (b *Builder) TargetProgram() (Term, error) {
+	info, err := b.getTargetInfo()
+	if err != nil {
+		return Term{}, err
+	}
+	for _, d := range info.Decls {
+		if d.Kind == DeclDef && d.Name == TargetProgramDeclName && d.Val != nil {
+			return *d.Val, nil
+		}
+	}
+	return Term{}, fmt.Errorf("proof: target program declaration %q not found in VERIFY_TARGET_INFO", TargetProgramDeclName)
+}
+
+// ObligationProp returns the statically elaborated closed DTT proposition for
+// obligation name during `go verify -mode=prove -gen-certs`.
+func (b *Builder) ObligationProp(name string) (Term, error) {
+	info, err := b.getTargetInfo()
+	if err != nil {
+		return Term{}, err
+	}
+	for _, d := range info.Decls {
+		if d.Kind == DeclDef && d.Name == name && d.Val != nil {
+			return *d.Val, nil
+		}
+	}
+	return Term{}, fmt.Errorf("proof: obligation %q not found in VERIFY_TARGET_INFO", name)
+}
+
+// AddDecl appends a DTT declaration to the emitted certificate in insertion order.
+func (b *Builder) AddDecl(d Decl) {
+	b.decls = append(b.decls, d)
+	b.hasKernelCert = true
+}
+
+// AddTheorem records a kernel-checkable theorem proof term for emission in
+// the .vcert Certificate wire format.
+func (b *Builder) AddTheorem(name string, prop, proof Term, levelParams ...string) {
+	b.kTheorems = append(b.kTheorems, TheoremCert{
+		Name:        name,
+		LevelParams: cloneStrings(levelParams),
+		Prop:        prop,
+		Proof:       proof,
+	})
+	b.hasKernelCert = true
 }
 
 // AttachInvariant associates invariant expression expr with anchor a.
@@ -137,57 +224,82 @@ func (b *Builder) Prove(theoremName string, steps ...Step) {
 	})
 }
 
-// EmitCert serializes the collected certificate draft as deterministic,
-// indented JSON to path.
+// EmitCert serializes the collected certificate as deterministic JSON to path.
+// When DTT declarations, theorems, or a kernel hash have been added, it emits
+// the strict cmd/verify/internal/kernel.Certificate wire format. Otherwise it
+// emits the legacy draft JSON format.
 func (b *Builder) EmitCert(path string) error {
-	invs := make([]invariantEntry, len(b.invariants))
-	copy(invs, b.invariants)
-	slices.SortStableFunc(invs, func(a, c invariantEntry) int {
-		if r := cmp.Compare(a.Anchor.PkgPath, c.Anchor.PkgPath); r != 0 {
-			return r
+	var data []byte
+	var err error
+	if b.hasKernelCert {
+		thms := make([]TheoremCert, len(b.kTheorems))
+		copy(thms, b.kTheorems)
+		slices.SortStableFunc(thms, func(a, c TheoremCert) int {
+			return cmp.Compare(a.Name, c.Name)
+		})
+		cert := Certificate{
+			Version:    CertVersion,
+			KernelHash: b.KernelHash(),
+			Decls:      b.decls,
+			Theorems:   thms,
 		}
-		if r := cmp.Compare(a.Anchor.FuncSym, c.Anchor.FuncSym); r != 0 {
-			return r
+		if cert.KernelHash == "" {
+			return fmt.Errorf("proof: cannot emit kernel certificate without kernel_hash (set VERIFY_KERNEL_HASH or call SetKernelHash)")
 		}
-		if r := cmp.Compare(a.Anchor.Kind, c.Anchor.Kind); r != 0 {
-			return r
+		data, err = json.Marshal(cert)
+		if err != nil {
+			return err
 		}
-		if r := cmp.Compare(a.Anchor.Name, c.Anchor.Name); r != 0 {
-			return r
-		}
-		if r := cmp.Compare(a.Anchor.Index, c.Anchor.Index); r != 0 {
-			return r
-		}
-		return cmp.Compare(a.Expr, c.Expr)
-	})
+	} else {
+		invs := make([]invariantEntry, len(b.invariants))
+		copy(invs, b.invariants)
+		slices.SortStableFunc(invs, func(a, c invariantEntry) int {
+			if r := cmp.Compare(a.Anchor.PkgPath, c.Anchor.PkgPath); r != 0 {
+				return r
+			}
+			if r := cmp.Compare(a.Anchor.FuncSym, c.Anchor.FuncSym); r != 0 {
+				return r
+			}
+			if r := cmp.Compare(a.Anchor.Kind, c.Anchor.Kind); r != 0 {
+				return r
+			}
+			if r := cmp.Compare(a.Anchor.Name, c.Anchor.Name); r != 0 {
+				return r
+			}
+			if r := cmp.Compare(a.Anchor.Index, c.Anchor.Index); r != 0 {
+				return r
+			}
+			return cmp.Compare(a.Expr, c.Expr)
+		})
 
-	thms := make([]theoremEntry, len(b.theorems))
-	for i, thm := range b.theorems {
-		steps := thm.Steps
-		if steps == nil {
-			steps = []Step{}
+		thms := make([]theoremEntry, len(b.theorems))
+		for i, thm := range b.theorems {
+			steps := thm.Steps
+			if steps == nil {
+				steps = []Step{}
+			}
+			thms[i] = theoremEntry{
+				Name:  thm.Name,
+				Steps: steps,
+			}
 		}
-		thms[i] = theoremEntry{
-			Name:  thm.Name,
-			Steps: steps,
+		slices.SortStableFunc(thms, func(a, c theoremEntry) int {
+			return cmp.Compare(a.Name, c.Name)
+		})
+
+		draft := certDraft{
+			Version:    certDraftVersion,
+			PkgPath:    b.pkgPath,
+			Invariants: invs,
+			Theorems:   thms,
 		}
-	}
-	slices.SortStableFunc(thms, func(a, c theoremEntry) int {
-		return cmp.Compare(a.Name, c.Name)
-	})
 
-	draft := certDraft{
-		Version:    certDraftVersion,
-		PkgPath:    b.pkgPath,
-		Invariants: invs,
-		Theorems:   thms,
+		data, err = json.MarshalIndent(draft, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
 	}
-
-	data, err := json.MarshalIndent(draft, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
 
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {

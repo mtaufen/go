@@ -7,12 +7,14 @@ package verify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -267,7 +269,7 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 		}
 
 		if (pkgOpts.Mode == "prove" || pkgOpts.Mode == "all") && pkgOpts.GenCerts {
-			generated, err := runGenCerts(ctx, p)
+			generated, err := runGenCerts(ctx, moduleLoader, p, pkgOpts)
 			if err != nil {
 				base.Errorf("go verify -gen-certs %s: %v", p.ImportPath, err)
 				continue
@@ -470,13 +472,75 @@ func findProofBuilders(p *load.Package) ([]proofBuilderFunc, error) {
 
 // runGenCerts compiles and executes *_proof.go proof builders (func ProofXxx(*proof.Builder))
 // via a temporary test driver in p.Dir, emitting deterministic .vcert files.
-func runGenCerts(ctx context.Context, p *load.Package) ([]string, error) {
+// It first lowers p's non-*_proof.go sources to .vir and runs `cmd/verify -emit-target-info`
+// so proof builders receive the exact kernel_hash, embedded target program, and
+// elaborated obligation propositions via VERIFY_TARGET_INFO.
+func runGenCerts(ctx context.Context, moduleLoader *modload.Loader, p *load.Package, opts work.VerifyOptions) ([]string, error) {
 	builders, err := findProofBuilders(p)
 	if err != nil {
 		return nil, err
 	}
 	if len(builders) == 0 {
 		return discoverCertFiles(p.Dir), nil
+	}
+
+	tmpDir, err := os.MkdirTemp("", "go-verify-gencerts-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	bInfo := work.NewBuilder("", moduleLoader.VendorDirOrEmpty)
+	defer func() { _ = bInfo.Close() }()
+	infoOpts := work.VerifyOptions{
+		Mode:       "check",
+		RunPattern: opts.RunPattern,
+		Include:    slices.Clone(opts.Include),
+		DepVSums:   maps.Clone(opts.DepVSums),
+		OutVSum:    filepath.Join(tmpDir, "info.vsum"),
+	}
+	infoAct := bInfo.VerifyAction(p, infoOpts)
+	bInfo.Do(ctx, infoAct)
+	if infoAct.Failed != nil {
+		return nil, fmt.Errorf("build verifyir for %s failed", p.ImportPath)
+	}
+	vcfg := work.VerifyConfig{
+		PkgPath:         p.ImportPath,
+		Mode:            "check",
+		RunPattern:      opts.RunPattern,
+		TransparentVIRs: make(map[string]string),
+		DepVSums:        maps.Clone(opts.DepVSums),
+	}
+	for _, a1 := range infoAct.Deps {
+		if a1.Mode == "verifyir" && a1.Package != nil && a1.BuiltTarget() != "" {
+			if a1.Package == p || a1.Package.ImportPath == p.ImportPath {
+				vcfg.VIRPath = a1.BuiltTarget()
+			} else {
+				vcfg.TransparentVIRs[a1.Package.ImportPath] = a1.BuiltTarget()
+			}
+		}
+	}
+	if vcfg.VIRPath == "" {
+		return nil, fmt.Errorf("missing verifyir output for %s", p.ImportPath)
+	}
+	cfgBytes, err := json.Marshal(vcfg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal target-info config: %w", err)
+	}
+	cfgPath := filepath.Join(tmpDir, "targetinfo.cfg")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		return nil, fmt.Errorf("write target-info config: %w", err)
+	}
+	infoPath := filepath.Join(tmpDir, "targetinfo.json")
+	infoCmd := exec.CommandContext(ctx, base.Tool("verify"), "-emit-target-info="+infoPath, cfgPath)
+	if out, err := infoCmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("emit target-info for %s: %w\n%s", p.ImportPath, err, out)
+	}
+	var meta struct {
+		KernelHash string `json:"kernel_hash"`
+	}
+	if raw, err := os.ReadFile(infoPath); err == nil {
+		_ = json.Unmarshal(raw, &meta)
 	}
 
 	byPkg := make(map[string][]proofBuilderFunc)
@@ -501,7 +565,9 @@ func runGenCerts(ctx context.Context, p *load.Package) ([]string, error) {
 	for _, pkgName := range pkgNames {
 		group := byPkg[pkgName]
 		outName := "verify.vcert"
-		if len(pkgNames) > 1 {
+		if len(pkgNames) == 1 && pkgName != "" {
+			outName = pkgName + ".vcert"
+		} else if len(pkgNames) > 1 {
 			outName = fmt.Sprintf("verify_%s.vcert", pkgName)
 		}
 		outPath := filepath.Join(p.Dir, outName)
@@ -535,6 +601,10 @@ func runGenCerts(ctx context.Context, p *load.Package) ([]string, error) {
 		}
 		cmd := exec.CommandContext(ctx, goBin, "test", "-tags=verify", "-run=^TestVerifyGenCerts$", "-count=1", ".")
 		cmd.Dir = p.Dir
+		cmd.Env = append(os.Environ(), "VERIFY_TARGET_INFO="+infoPath)
+		if meta.KernelHash != "" {
+			cmd.Env = append(cmd.Env, "VERIFY_KERNEL_HASH="+meta.KernelHash)
+		}
 		out, err := cmd.CombinedOutput()
 		_ = os.Remove(driverPath)
 		if err != nil {

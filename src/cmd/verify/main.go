@@ -24,6 +24,8 @@ import (
 	"cmd/internal/verifyir"
 	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/elab"
+	"cmd/verify/internal/kernel"
+	"cmd/verify/internal/logic/opsem"
 	"cmd/verify/internal/tcb"
 )
 
@@ -88,9 +90,10 @@ func fileSHA256(path string) (string, error) {
 }
 
 func main() {
+	emitTargetInfo := flag.String("emit-target-info", "", "write embedded target program and obligation props as a kernel.Certificate JSON envelope and exit")
 	objabi.AddVersionFlag()
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: verify [-V=full] verify.cfg\n")
+		fmt.Fprintf(os.Stderr, "usage: verify [-V=full] [-emit-target-info=path] verify.cfg\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -199,9 +202,46 @@ func main() {
 			}
 			specs = append(specs, s)
 		}
+		if *emitTargetInfo != "" {
+			pTerm, err := elab.EmbedTargetProgram(prog)
+			if err != nil {
+				emitFailure(cfg, fmt.Errorf("embed target program %s: %w", cfg.PkgPath, err))
+			}
+			decls := make([]kernel.Decl, 0, 1+len(specs))
+			decls = append(decls, kernel.Decl{
+				Kind: kernel.DeclDef,
+				Name: "__target_program",
+				Type: kernel.Const(opsem.ProgramType),
+				Val:  pTerm,
+			})
+			for _, s := range specs {
+				decls = append(decls, kernel.Decl{
+					Kind: kernel.DeclDef,
+					Name: s.Name,
+					Type: kernel.Prop(),
+					Val:  s.Prop,
+				})
+			}
+			envCert := kernel.Certificate{
+				Version:    kernel.CertVersion,
+				KernelHash: kernel.KernelHash(),
+				Decls:      decls,
+			}
+			encoded, err := kernel.EncodeCert(envCert)
+			if err != nil {
+				emitFailure(cfg, fmt.Errorf("encode target-info certificate: %w", err))
+			}
+			if err := os.WriteFile(*emitTargetInfo, encoded, 0o600); err != nil {
+				emitFailure(cfg, fmt.Errorf("write target-info %s: %w", *emitTargetInfo, err))
+			}
+			return
+		}
 		if err := elab.ValidateAnchors(prog, specs); err != nil {
 			emitFailure(cfg, err)
 		}
+	}
+	if *emitTargetInfo != "" {
+		emitFailure(cfg, fmt.Errorf("-emit-target-info requires VIRPath in config"))
 	}
 
 	var theoremNames []string

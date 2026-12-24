@@ -1,0 +1,26 @@
+{
+  "kernelVersion": "cmd/verify/internal/kernel:v1-d6287f86069a36a5",
+  "lowererVersion": "cmd/verify/internal/coreir:v1",
+  "foundations": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+  ],
+  "entries": [
+    {
+      "kind": "Declassify",
+      "symbol": "VerifyTenantIsolation",
+      "detail": "example.com/acceptance/tenant.resp.PublicLen"
+    },
+    {
+      "kind": "NoOOM",
+      "symbol": "VerifyTenantIsolation",
+      "detail": "non-crashable environment assumes no OOM"
+    },
+    {
+      "kind": "PtrSize",
+      "symbol": "example.com/acceptance/tenant",
+      "detail": "8"
+    }
+  ]
+}

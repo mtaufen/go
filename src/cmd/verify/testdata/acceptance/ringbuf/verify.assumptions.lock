@@ -1,0 +1,21 @@
+{
+  "kernelVersion": "cmd/verify/internal/kernel:v1-d6287f86069a36a5",
+  "lowererVersion": "cmd/verify/internal/coreir:v1",
+  "foundations": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+  ],
+  "entries": [
+    {
+      "kind": "NoOOM",
+      "symbol": "VerifyRingBufSafety",
+      "detail": "non-crashable environment assumes no OOM"
+    },
+    {
+      "kind": "PtrSize",
+      "symbol": "example.com/acceptance/ringbuf",
+      "detail": "8"
+    }
+  ]
+}

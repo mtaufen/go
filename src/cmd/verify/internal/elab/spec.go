@@ -372,52 +372,56 @@ func collectTopLevelPropCalls(prog *coreir.Program, fn *coreir.Func, bindings ma
 }
 
 func (c *specCollector) applyPropCall(method string, call *coreir.Expr, bindings map[string]coreir.Expr) {
+	args := call.Args
+	if len(args) > 0 && ((call.Fun != nil && call.Fun.Op == "METHEXPR") || isVerifyVReceiver(&args[0])) {
+		args = args[1:]
+	}
 	switch method {
 	case "Safety", "ForAll", "ZeroAlloc":
 		c.class = promoteClass(c.class, Rung123Safety)
-		if len(call.Args) >= 1 {
-			c.recordEnv(call.Args[0], bindings)
+		if len(args) >= 1 {
+			c.recordEnv(args[0], bindings)
 		}
-		for i := 1; i < len(call.Args); i++ {
-			c.walkExpr(&call.Args[i], bindings)
+		for i := 1; i < len(args); i++ {
+			c.walkExpr(&args[i], bindings)
 		}
 	case "NonInterference", "Idempotent", "ConstantTime", "ForAll2":
 		c.class = promoteClass(c.class, Rung123KSafety)
 		if c.kTraces < 2 {
 			c.kTraces = 2
 		}
-		if len(call.Args) >= 1 {
-			c.recordEnv(call.Args[0], bindings)
+		if len(args) >= 1 {
+			c.recordEnv(args[0], bindings)
 		}
-		for i := 1; i < len(call.Args); i++ {
-			c.walkExpr(&call.Args[i], bindings)
+		for i := 1; i < len(args); i++ {
+			c.walkExpr(&args[i], bindings)
 		}
 	case "ForAllK":
 		c.class = promoteClass(c.class, Rung123KSafety)
-		if len(call.Args) >= 2 {
-			if k, ok := extractIntLit(call.Args[0]); ok && k > c.kTraces {
+		if len(args) >= 2 {
+			if k, ok := extractIntLit(args[0]); ok && k > c.kTraces {
 				c.kTraces = k
 			}
-			c.recordEnv(call.Args[1], bindings)
-			for i := 2; i < len(call.Args); i++ {
-				c.walkExpr(&call.Args[i], bindings)
+			c.recordEnv(args[1], bindings)
+			for i := 2; i < len(args); i++ {
+				c.walkExpr(&args[i], bindings)
 			}
 		}
 	case "Eventually", "Exists":
 		c.class = promoteClass(c.class, Rung3Liveness)
-		if len(call.Args) >= 1 {
-			c.recordEnv(call.Args[0], bindings)
+		if len(args) >= 1 {
+			c.recordEnv(args[0], bindings)
 		}
-		for i := 1; i < len(call.Args); i++ {
-			c.walkExpr(&call.Args[i], bindings)
+		for i := 1; i < len(args); i++ {
+			c.walkExpr(&args[i], bindings)
 		}
 	case "Refines":
 		c.class = promoteClass(c.class, Rung3HyperRefines)
-		if len(call.Args) >= 1 {
-			c.recordEnv(call.Args[0], bindings)
+		if len(args) >= 1 {
+			c.recordEnv(args[0], bindings)
 		}
-		for i := 1; i < len(call.Args); i++ {
-			c.walkExpr(&call.Args[i], bindings)
+		for i := 1; i < len(args); i++ {
+			c.walkExpr(&args[i], bindings)
 		}
 	}
 }
@@ -462,6 +466,16 @@ func evalEnvExpr(ex coreir.Expr, bindings map[string]coreir.Expr) envSummary {
 
 func extractFairness(ex coreir.Expr, bindings map[string]coreir.Expr) string {
 	ex = resolveExprBinding(ex, bindings)
+	if n, ok := extractIntLit(ex); ok {
+		switch n {
+		case 0:
+			return "NoFairness"
+		case 1:
+			return "WeakFair"
+		case 2:
+			return "StrongFair"
+		}
+	}
 	name := ex.Name
 	if ex.Sym != "" {
 		if idx := strings.LastIndexByte(ex.Sym, '.'); idx >= 0 {
@@ -631,7 +645,8 @@ func (c *specCollector) walkExpr(ex *coreir.Expr, bindings map[string]coreir.Exp
 				c.addAssume(tcb.Entry{Kind: tcb.KindAssumeRelContract, Symbol: sym, Detail: detail})
 			case "Declassify":
 				if len(ex.Args) >= 1 {
-					c.addDeclass(formatExpr(ex.Args[0]))
+					arg := ex.Args[len(ex.Args)-1]
+					c.addDeclass(formatExpr(arg))
 				} else {
 					c.addDeclass("declassified")
 				}
@@ -1073,10 +1088,14 @@ func verifyPkgFunc(sym string) (string, bool) {
 	if strings.Contains(sym, "(*V).") || strings.Contains(sym, ".V.") || strings.Contains(sym, "(*Run).") {
 		return "", false
 	}
-	if idx := strings.LastIndexByte(sym, '.'); idx >= 0 {
-		return sym[idx+1:], true
+	base := sym
+	if br := strings.IndexByte(base, '['); br >= 0 {
+		base = base[:br]
 	}
-	return sym, true
+	if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+		return base[idx+1:], true
+	}
+	return base, true
 }
 
 func proofAnchorFunc(sym string) (string, bool) {
@@ -1127,7 +1146,14 @@ func bindCallParams(callee *coreir.Func, args []coreir.Expr, callerBinds map[str
 func resolveExprBinding(ex coreir.Expr, bindings map[string]coreir.Expr) coreir.Expr {
 	seen := make(map[string]bool)
 	cur := ex
-	for cur.Kind == coreir.ExprIdent && !seen[cur.Name] {
+	for {
+		if cur.Kind == coreir.ExprConv && cur.X != nil {
+			cur = *cur.X
+			continue
+		}
+		if cur.Kind != coreir.ExprIdent || seen[cur.Name] {
+			break
+		}
 		seen[cur.Name] = true
 		next, ok := bindings[cur.Name]
 		if !ok {
@@ -1165,6 +1191,11 @@ func extractIntLit(ex coreir.Expr) (int, bool) {
 
 func formatExpr(ex coreir.Expr) string {
 	switch ex.Kind {
+	case coreir.ExprConv:
+		if ex.X != nil {
+			return formatExpr(*ex.X)
+		}
+		return "<conv>"
 	case coreir.ExprIdent:
 		if ex.Sym != "" {
 			return ex.Sym
