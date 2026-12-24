@@ -10,6 +10,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -192,12 +198,112 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 	}()
 
 	root := &work.Action{Mode: "go verify"}
+	pkgSet := make(map[string]*load.Package, len(pkgs))
 	for _, p := range pkgs {
+		pkgSet[p.ImportPath] = p
+	}
+	// Determine which packages in this invocation are imported by another
+	// package in this invocation so their OutVSum is materialized even on cache hits.
+	importedInBatch := make(map[string]bool)
+	for _, p := range pkgs {
+		for _, dep := range p.Internal.Imports {
+			if dep != nil && pkgSet[dep.ImportPath] != nil {
+				importedInBatch[dep.ImportPath] = true
+			}
+		}
+	}
+	var ordered []*load.Package
+	visited := make(map[string]bool, len(pkgs))
+	var visit func(p *load.Package)
+	visit = func(p *load.Package) {
+		if p == nil || visited[p.ImportPath] {
+			return
+		}
+		visited[p.ImportPath] = true
+		for _, dep := range p.Internal.Imports {
+			if dep != nil {
+				if dp, ok := pkgSet[dep.ImportPath]; ok {
+					visit(dp)
+				}
+			}
+		}
+		ordered = append(ordered, p)
+	}
+	for _, p := range pkgs {
+		visit(p)
+	}
+
+	var batchVSumDir string
+	if len(importedInBatch) > 0 {
+		dir, err := os.MkdirTemp("", "go-verify-vsums-*")
+		if err != nil {
+			base.Fatalf("go verify: create temp vsum dir: %v", err)
+		}
+		defer os.RemoveAll(dir)
+		batchVSumDir = dir
+	}
+
+	vsumByPkg := make(map[string]*work.Action, len(ordered))
+	for _, p := range ordered {
+		// Decision 2A: without -gen-certs, never compile or execute *_proof.go.
+		if !opts.GenCerts {
+			stripProofFiles(p)
+		}
 		if err := checkPackageVerifiable(p); err != nil {
 			base.Errorf("%v", err)
 			continue
 		}
-		root.Deps = append(root.Deps, b.VerifyAction(p, opts))
+
+		pkgOpts := opts
+		pkgOpts.CertPaths = slices.Clone(opts.CertPaths)
+		if opts.DepVSums != nil {
+			pkgOpts.DepVSums = make(map[string]string, len(opts.DepVSums))
+			for k, v := range opts.DepVSums {
+				pkgOpts.DepVSums[k] = v
+			}
+		}
+		if pkgOpts.OutVSum == "" && importedInBatch[p.ImportPath] && batchVSumDir != "" {
+			pkgOpts.OutVSum = filepath.Join(batchVSumDir, fmt.Sprintf("%d.vsum", len(vsumByPkg)))
+		}
+
+		if (pkgOpts.Mode == "prove" || pkgOpts.Mode == "all") && pkgOpts.GenCerts {
+			generated, err := runGenCerts(ctx, p)
+			if err != nil {
+				base.Errorf("go verify -gen-certs %s: %v", p.ImportPath, err)
+				continue
+			}
+			pkgOpts.CertPaths = append(pkgOpts.CertPaths, generated...)
+		} else if len(pkgOpts.CertPaths) == 0 && (pkgOpts.Mode == "prove" || pkgOpts.Mode == "all") {
+			pkgOpts.CertPaths = discoverCertFiles(p.Dir)
+		}
+
+		var depActs []*work.Action
+		for _, dep := range p.Internal.Imports {
+			if dep == nil {
+				continue
+			}
+			if depAct, ok := vsumByPkg[dep.ImportPath]; ok {
+				if pkgOpts.DepVSums == nil {
+					pkgOpts.DepVSums = make(map[string]string)
+				}
+				pkgOpts.DepVSums[dep.ImportPath] = depAct.Target
+				depActs = append(depActs, depAct)
+				continue
+			}
+			if cached := findCachedVSum(dep.Dir); cached != "" {
+				if pkgOpts.DepVSums == nil {
+					pkgOpts.DepVSums = make(map[string]string)
+				}
+				if _, exists := pkgOpts.DepVSums[dep.ImportPath]; !exists {
+					pkgOpts.DepVSums[dep.ImportPath] = cached
+				}
+			}
+		}
+
+		act := b.VerifyAction(p, pkgOpts)
+		act.Deps = append(act.Deps, depActs...)
+		vsumByPkg[p.ImportPath] = act
+		root.Deps = append(root.Deps, act)
 	}
 	if len(root.Deps) == 0 {
 		base.ExitIfErrors()
@@ -217,4 +323,214 @@ func checkPackageVerifiable(p *load.Package) error {
 		return fmt.Errorf("go: can't verify %s: no Go files in %s", p.ImportPath, p.Dir)
 	}
 	return nil
+}
+
+// stripProofFiles removes *_proof.go files from a loaded package so that
+// Decision 2A is strictly enforced: without -gen-certs, *_proof.go files are
+// neither compiled nor executed during verification.
+func stripProofFiles(p *load.Package) {
+	if p == nil {
+		return
+	}
+	keep := func(files []string) []string {
+		if len(files) == 0 {
+			return files
+		}
+		out := make([]string, 0, len(files))
+		for _, f := range files {
+			if !strings.HasSuffix(f, "_proof.go") {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	p.GoFiles = keep(p.GoFiles)
+	p.TestGoFiles = keep(p.TestGoFiles)
+	p.XTestGoFiles = keep(p.XTestGoFiles)
+}
+
+func discoverCertFiles(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "*.vcert"))
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	slices.Sort(matches)
+	return matches
+}
+
+func findCachedVSum(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	p := filepath.Join(dir, "verify.vsum")
+	if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		return p
+	}
+	return ""
+}
+
+type proofBuilderFunc struct {
+	pkgName    string
+	funcName   string
+	returnsErr bool
+	proofAlias string
+	proofPath  string
+}
+
+func findProofBuilders(p *load.Package) ([]proofBuilderFunc, error) {
+	if p == nil || p.Dir == "" {
+		return nil, nil
+	}
+	files, err := filepath.Glob(filepath.Join(p.Dir, "*_proof.go"))
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(files)
+	fset := token.NewFileSet()
+	var builders []proofBuilderFunc
+	for _, file := range files {
+		af, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", file, err)
+		}
+		proofAlias := ""
+		proofPath := ""
+		for _, imp := range af.Imports {
+			unquoted := strings.Trim(imp.Path.Value, `"`)
+			if strings.HasSuffix(unquoted, "/proof") || unquoted == "proof" {
+				proofPath = unquoted
+				if imp.Name != nil && imp.Name.Name != "" {
+					proofAlias = imp.Name.Name
+				} else {
+					proofAlias = "proof"
+				}
+				break
+			}
+		}
+		if proofAlias == "" {
+			continue
+		}
+		for _, decl := range af.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Proof") {
+				continue
+			}
+			if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 || len(fn.Type.Params.List[0].Names) > 1 {
+				continue
+			}
+			star, ok := fn.Type.Params.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			sel, ok := star.X.(*ast.SelectorExpr)
+			if !ok {
+				continue
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok || id.Name != proofAlias || sel.Sel.Name != "Builder" {
+				continue
+			}
+			returnsErr := false
+			if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+				if len(fn.Type.Results.List) == 1 && len(fn.Type.Results.List[0].Names) <= 1 {
+					if resID, ok := fn.Type.Results.List[0].Type.(*ast.Ident); ok && resID.Name == "error" {
+						returnsErr = true
+					} else {
+						continue
+					}
+				} else {
+					continue
+				}
+			}
+			builders = append(builders, proofBuilderFunc{
+				pkgName:    af.Name.Name,
+				funcName:   fn.Name.Name,
+				returnsErr: returnsErr,
+				proofAlias: proofAlias,
+				proofPath:  proofPath,
+			})
+		}
+	}
+	return builders, nil
+}
+
+// runGenCerts compiles and executes *_proof.go proof builders (func ProofXxx(*proof.Builder))
+// via a temporary test driver in p.Dir, emitting deterministic .vcert files.
+func runGenCerts(ctx context.Context, p *load.Package) ([]string, error) {
+	builders, err := findProofBuilders(p)
+	if err != nil {
+		return nil, err
+	}
+	if len(builders) == 0 {
+		return discoverCertFiles(p.Dir), nil
+	}
+
+	byPkg := make(map[string][]proofBuilderFunc)
+	for _, bf := range builders {
+		byPkg[bf.pkgName] = append(byPkg[bf.pkgName], bf)
+	}
+	pkgNames := make([]string, 0, len(byPkg))
+	for name := range byPkg {
+		pkgNames = append(pkgNames, name)
+	}
+	slices.Sort(pkgNames)
+
+	goBin := filepath.Join(cfg.GOROOTbin, "go")
+	if _, err := os.Stat(goBin); err != nil {
+		goBin, err = os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("locate go binary: %w", err)
+		}
+	}
+
+	var outPaths []string
+	for _, pkgName := range pkgNames {
+		group := byPkg[pkgName]
+		outName := "verify.vcert"
+		if len(pkgNames) > 1 {
+			outName = fmt.Sprintf("verify_%s.vcert", pkgName)
+		}
+		outPath := filepath.Join(p.Dir, outName)
+
+		var src strings.Builder
+		fmt.Fprintf(&src, "//go:build verify\n\n")
+		fmt.Fprintf(&src, "package %s\n\n", pkgName)
+		fmt.Fprintf(&src, "import (\n")
+		fmt.Fprintf(&src, "\t\"testing\"\n")
+		fmt.Fprintf(&src, "\tproof %q\n", group[0].proofPath)
+		fmt.Fprintf(&src, ")\n\n")
+		fmt.Fprintf(&src, "func TestVerifyGenCerts(t *testing.T) {\n")
+		fmt.Fprintf(&src, "\tb := proof.NewBuilder(%q)\n", p.ImportPath)
+		for _, bf := range group {
+			if bf.returnsErr {
+				fmt.Fprintf(&src, "\tif err := %s(b); err != nil {\n", bf.funcName)
+				fmt.Fprintf(&src, "\t\tt.Fatalf(\"%s: %%v\", err)\n", bf.funcName)
+				fmt.Fprintf(&src, "\t}\n")
+			} else {
+				fmt.Fprintf(&src, "\t%s(b)\n", bf.funcName)
+			}
+		}
+		fmt.Fprintf(&src, "\tif err := b.EmitCert(%q); err != nil {\n", outPath)
+		fmt.Fprintf(&src, "\t\tt.Fatalf(\"EmitCert: %%v\", err)\n")
+		fmt.Fprintf(&src, "\t}\n")
+		fmt.Fprintf(&src, "}\n")
+
+		driverPath := filepath.Join(p.Dir, fmt.Sprintf("zz_verify_gencerts_%s_test.go", pkgName))
+		if err := os.WriteFile(driverPath, []byte(src.String()), 0o600); err != nil {
+			return nil, fmt.Errorf("write gen-certs driver %s: %w", driverPath, err)
+		}
+		defer os.Remove(driverPath)
+
+		cmd := exec.CommandContext(ctx, goBin, "test", "-tags=verify", "-run=^TestVerifyGenCerts$", "-count=1", ".")
+		cmd.Dir = p.Dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("run gen-certs driver: %w\n%s", err, out)
+		}
+		outPaths = append(outPaths, outPath)
+	}
+	slices.Sort(outPaths)
+	return outPaths, nil
 }

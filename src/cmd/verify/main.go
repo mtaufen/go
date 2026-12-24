@@ -10,12 +10,21 @@
 package main
 
 import (
-	"cmd/internal/objabi"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
-	"path/filepath"
+	"regexp"
+	"slices"
+
+	"cmd/internal/objabi"
+	"cmd/internal/verifyir"
+	"cmd/verify/internal/coreir"
+	"cmd/verify/internal/elab"
+	"cmd/verify/internal/tcb"
 )
 
 // Config is the JSON configuration passed by "go verify" for a single package.
@@ -34,10 +43,48 @@ type Config struct {
 	OutVSum         string
 }
 
-type vsumStub struct {
-	PkgPath string `json:"pkgPath"`
-	Mode    string `json:"mode"`
-	Status  string `json:"status"`
+type obligationSummary struct {
+	Name              string         `json:"name"`
+	Class             elab.RungClass `json:"class"`
+	Fairness          string         `json:"fairness"`
+	Declassifications []string       `json:"declassifications,omitempty"`
+}
+
+type result struct {
+	PkgPath     string              `json:"pkgPath"`
+	Mode        string              `json:"mode"`
+	Status      string              `json:"status"`
+	Obligations []obligationSummary `json:"obligations,omitempty"`
+	Theorems    []string            `json:"theorems,omitempty"`
+	Diagnostics []elab.Diagnostic   `json:"diagnostics,omitempty"`
+	Report      string              `json:"report,omitempty"`
+	VSum        *tcb.VSum           `json:"vsum,omitempty"`
+}
+
+func emitFailure(cfg Config, err error) {
+	if cfg.JSON {
+		res := result{
+			PkgPath:     cfg.PkgPath,
+			Mode:        cfg.Mode,
+			Status:      "failed",
+			Diagnostics: []elab.Diagnostic{elab.DiagnosticFromError(err)},
+		}
+		if out, mErr := json.Marshal(res); mErr == nil {
+			fmt.Printf("%s\n", out)
+			os.Exit(1)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "verify: %v\n", err)
+	os.Exit(1)
+}
+
+func fileSHA256(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func main() {
@@ -75,34 +122,181 @@ func main() {
 	switch cfg.Mode {
 	case "prove", "check", "all":
 	default:
-		fmt.Fprintf(os.Stderr, "verify: invalid mode %q (want prove, check, or all)\n", cfg.Mode)
-		os.Exit(1)
+		emitFailure(cfg, fmt.Errorf("invalid mode %q (want prove, check, or all)", cfg.Mode))
 	}
 
-	res := vsumStub{
-		PkgPath: cfg.PkgPath,
-		Mode:    cfg.Mode,
-		Status:  "stub",
+	var runRe *regexp.Regexp
+	if cfg.RunPattern != "" {
+		runRe, err = regexp.Compile(cfg.RunPattern)
+		if err != nil {
+			emitFailure(cfg, fmt.Errorf("invalid RunPattern %q: %w", cfg.RunPattern, err))
+		}
+	}
+
+	depVSums := make(map[string]*tcb.VSum, len(cfg.DepVSums))
+	for _, depPkg := range slices.Sorted(maps.Keys(cfg.DepVSums)) {
+		vsumPath := cfg.DepVSums[depPkg]
+		if vsumPath == "" {
+			continue
+		}
+		dv, err := tcb.ReadVSum(vsumPath)
+		if err != nil {
+			emitFailure(cfg, err)
+		}
+		depVSums[depPkg] = dv
+	}
+
+	var (
+		prog    *coreir.Program
+		ptrSize int
+		specs   []elab.SpecObligation
+	)
+	if cfg.VIRPath != "" {
+		virPkg, err := verifyir.Read(cfg.VIRPath)
+		if err != nil {
+			emitFailure(cfg, fmt.Errorf("read verifyir %s: %w", cfg.VIRPath, err))
+		}
+		prog, err = coreir.Lower(virPkg)
+		if err != nil {
+			emitFailure(cfg, err)
+		}
+		ptrSize = prog.PtrSize
+
+		// Merge transparent dependency IRs so helpers inside transparent
+		// packages can be unfolded statically.
+		for _, depPkg := range slices.Sorted(maps.Keys(cfg.TransparentVIRs)) {
+			tPath := cfg.TransparentVIRs[depPkg]
+			if tPath == "" {
+				continue
+			}
+			tvir, err := verifyir.Read(tPath)
+			if err != nil {
+				emitFailure(cfg, fmt.Errorf("read transparent verifyir %s (%s): %w", depPkg, tPath, err))
+			}
+			tprog, err := coreir.Lower(tvir)
+			if err != nil {
+				emitFailure(cfg, err)
+			}
+			for k, fn := range tprog.Funcs {
+				if _, exists := prog.Funcs[k]; !exists {
+					prog.Funcs[k] = fn
+				}
+			}
+			for k, g := range tprog.Globals {
+				if _, exists := prog.Globals[k]; !exists {
+					prog.Globals[k] = g
+				}
+			}
+		}
+
+		allSpecs, err := elab.ElaborateSpecs(prog, depVSums)
+		if err != nil {
+			emitFailure(cfg, err)
+		}
+		for _, s := range allSpecs {
+			if runRe != nil && !runRe.MatchString(s.Name) {
+				continue
+			}
+			specs = append(specs, s)
+		}
+		if err := elab.ValidateAnchors(prog, specs); err != nil {
+			emitFailure(cfg, err)
+		}
+	}
+
+	var theoremNames []string
+	var certHashes []string
+	if cfg.Mode == "prove" || cfg.Mode == "all" {
+		// Always run Trap #8 checks on elaborated specs; instantiate the full
+		// logic kernel environment and verify certificates when cert files exist.
+		var envErr error
+		env, envErr := elab.DefaultLogicEnv()
+		if envErr != nil {
+			emitFailure(cfg, envErr)
+		}
+		thms, err := elab.CheckCertificates(env, specs, cfg.CertPaths)
+		if err != nil {
+			emitFailure(cfg, err)
+		}
+		for _, th := range thms {
+			theoremNames = append(theoremNames, th.Name())
+		}
+		for _, cp := range cfg.CertPaths {
+			h, err := fileSHA256(cp)
+			if err != nil {
+				emitFailure(cfg, fmt.Errorf("hash certificate %s: %w", cp, err))
+			}
+			certHashes = append(certHashes, h)
+		}
+	}
+
+	specMetas := make([]tcb.SpecMeta, len(specs))
+	obSummaries := make([]obligationSummary, len(specs))
+	contracts := make(map[string]tcb.ContractSummary)
+	for i, s := range specs {
+		specMetas[i] = s.ToSpecMeta()
+		obSummaries[i] = obligationSummary{
+			Name:              s.Name,
+			Class:             s.Class,
+			Fairness:          s.Fairness,
+			Declassifications: slices.Clone(s.Declassifications),
+		}
+		for _, a := range s.Assumptions {
+			if a.Kind == tcb.KindAssumeContract || a.Kind == tcb.KindAssumeRelContract {
+				contracts[a.Symbol] = tcb.ContractSummary{
+					Symbol: a.Symbol,
+					Kind:   a.Kind,
+					Detail: a.Detail,
+				}
+			}
+		}
+		for _, r := range s.RefModels {
+			contracts[r.Symbol] = tcb.ContractSummary{
+				Symbol: r.Symbol,
+				Kind:   tcb.KindRefModel,
+				Detail: r.Detail,
+			}
+		}
+	}
+
+	manifest := tcb.BuildManifest(cfg.PkgPath, ptrSize, specMetas, depVSums)
+	vsum := &tcb.VSum{
+		PkgPath:    cfg.PkgPath,
+		Contracts:  contracts,
+		CertHashes: certHashes,
+		Manifest:   manifest,
 	}
 
 	if cfg.OutVSum != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.OutVSum), 0o777); err != nil {
-			fmt.Fprintf(os.Stderr, "verify: mkdir for %s: %v\n", cfg.OutVSum, err)
-			os.Exit(1)
+		if err := tcb.WriteVSum(cfg.OutVSum, vsum); err != nil {
+			emitFailure(cfg, err)
 		}
-		out, err := json.MarshalIndent(res, "", "  ")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "verify: marshal vsum: %v\n", err)
-			os.Exit(1)
+	}
+
+	var report string
+	if cfg.TCBReport {
+		report = tcb.FormatReport(manifest)
+		if !cfg.JSON {
+			fmt.Print(report)
 		}
-		out = append(out, '\n')
-		if err := os.WriteFile(cfg.OutVSum, out, 0o666); err != nil {
-			fmt.Fprintf(os.Stderr, "verify: write vsum %s: %v\n", cfg.OutVSum, err)
-			os.Exit(1)
+	}
+
+	if cfg.AssumeLock != "" {
+		if err := tcb.CheckLock(manifest, cfg.AssumeLock); err != nil {
+			emitFailure(cfg, err)
 		}
 	}
 
 	if cfg.JSON {
+		res := result{
+			PkgPath:     cfg.PkgPath,
+			Mode:        cfg.Mode,
+			Status:      "ok",
+			Obligations: obSummaries,
+			Theorems:    theoremNames,
+			Report:      report,
+			VSum:        vsum,
+		}
 		out, err := json.Marshal(res)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "verify: marshal output: %v\n", err)
