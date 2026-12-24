@@ -40,6 +40,7 @@ const (
 
 func registerTraceSemantics(env *kernel.Env) error {
 	natTy := kConst(NatType)
+	progTy := kConst(ProgramType)
 	sysCfgTy := kConst(SysConfigType)
 
 	// CoreGo.InfTrace := Nat -> SysConfig
@@ -55,7 +56,6 @@ func registerTraceSemantics(env *kernel.Env) error {
 	finTraceTy := kConst(FinTraceType)
 
 	// CoreGo.Action := SysConfig -> SysConfig -> Prop
-	// In CIC-lite, Prop : Type 0, so (SysConfig -> SysConfig -> Prop) : Type 0.
 	if err := env.AddDef(ActionType, tType, kArrows(sysCfgTy, sysCfgTy, tProp), nil); err != nil {
 		return err
 	}
@@ -144,8 +144,7 @@ func registerTraceSemantics(env *kernel.Env) error {
 	}
 	fairTy := kConst(FairnessType)
 
-	// CoreGo.WeakFair (A : Action) (tr : InfTrace) : Prop :=
-	//   EventuallyAlways (fun n => Enabled A (tr n)) -> InfinitelyOften (Taken A tr)
+	// CoreGo.WeakFair (A : Action) (tr : InfTrace) : Prop
 	if err := env.AddDef(WeakFair, kArrows(actionTy, infTraceTy, tProp),
 		kLam("A", actionTy, kLam("tr", infTraceTy,
 			kernel.Arrow(
@@ -156,8 +155,7 @@ func registerTraceSemantics(env *kernel.Env) error {
 		return err
 	}
 
-	// CoreGo.StrongFair (A : Action) (tr : InfTrace) : Prop :=
-	//   InfinitelyOften (fun n => Enabled A (tr n)) -> InfinitelyOften (Taken A tr)
+	// CoreGo.StrongFair (A : Action) (tr : InfTrace) : Prop
 	if err := env.AddDef(StrongFair, kArrows(actionTy, infTraceTy, tProp),
 		kLam("A", actionTy, kLam("tr", infTraceTy,
 			kernel.Arrow(
@@ -182,69 +180,73 @@ func registerTraceSemantics(env *kernel.Env) error {
 		return err
 	}
 
-	// CoreGo.StepOrStutter (c1 c2 : SysConfig) : Prop := Or (SysStep c1 c2) (Eq c1 c2)
-	if err := env.AddDef(StepOrStutter, kArrows(sysCfgTy, sysCfgTy, tProp),
-		kLam("c1", sysCfgTy, kLam("c2", sysCfgTy,
+	// CoreGo.StepOrStutter (prog : Program) (c1 c2 : SysConfig) : Prop :=
+	//   Or (SysStep prog c1 c2) (Eq c1 c2)
+	if err := env.AddDef(StepOrStutter, kArrows(progTy, sysCfgTy, sysCfgTy, tProp),
+		kLam("p", progTy, kLam("c1", sysCfgTy, kLam("c2", sysCfgTy,
 			kApps(kConst(Or),
-				kApps(kConst(SysStep), kVar(1), kVar(0)),
+				kApps(kConst(SysStep), kVar(2), kVar(1), kVar(0)),
 				kEq(lOne, sysCfgTy, kVar(1), kVar(0)),
+			),
+		))), nil); err != nil {
+		return err
+	}
+
+	// CoreGo.ValidInfTrace (prog : Program) (tr : InfTrace) : Prop :=
+	//   ∀ n, StepOrStutter prog (tr n) (tr (succ n))
+	if err := env.AddDef(ValidInfTrace, kArrows(progTy, infTraceTy, tProp),
+		kLam("p", progTy, kLam("tr", infTraceTy,
+			kPi("n", natTy,
+				kApps(kConst(StepOrStutter),
+					kVar(2),
+					kernel.App(kVar(1), kVar(0)),
+					kernel.App(kVar(1), kernel.App(kConst(NatSucc), kVar(0))),
+				),
 			),
 		)), nil); err != nil {
 		return err
 	}
 
-	// CoreGo.ValidInfTrace (tr : InfTrace) : Prop := ∀ n, StepOrStutter (tr n) (tr (succ n))
-	if err := env.AddDef(ValidInfTrace, kArrows(infTraceTy, tProp),
-		kLam("tr", infTraceTy,
-			kPi("n", natTy,
-				kApps(kConst(StepOrStutter),
-					kernel.App(kVar(1), kVar(0)),
-					kernel.App(kVar(1), kernel.App(kConst(NatSucc), kVar(0))),
-				),
-			),
-		), nil); err != nil {
-		return err
-	}
-
-	// CoreGo.ValidFinTrace : FinTrace -> Prop
+	// CoreGo.ValidFinTrace : Program -> FinTrace -> Prop
 	if err := env.AddInductive(kernel.InductiveDecl{
-		Name: ValidFinTrace,
-		Type: kArrows(finTraceTy, tProp),
+		Name:      ValidFinTrace,
+		NumParams: 1,
+		Type:      kArrows(progTy, finTraceTy, tProp),
 		Ctors: []kernel.CtorDecl{
 			{
 				Name: FinTraceNil,
-				Type: kernel.App(kConst(ValidFinTrace), kNil(sysCfgTy)),
+				Type: kPi("p", progTy, kApps(kConst(ValidFinTrace), kVar(0), kNil(sysCfgTy))),
 			},
 			{
 				Name: FinTraceSingle,
-				Type: kPi("c", sysCfgTy, kernel.App(kConst(ValidFinTrace), kCons(sysCfgTy, kVar(0), kNil(sysCfgTy)))),
+				Type: kPi("p", progTy, kPi("c", sysCfgTy,
+					kApps(kConst(ValidFinTrace), kVar(1), kCons(sysCfgTy, kVar(0), kNil(sysCfgTy))))),
 			},
 			{
 				Name: FinTraceCons,
-				Type: kPi("c1", sysCfgTy, kPi("c2", sysCfgTy, kPi("rest", finTraceTy,
+				Type: kPi("p", progTy, kPi("c1", sysCfgTy, kPi("c2", sysCfgTy, kPi("rest", finTraceTy,
 					kernel.Arrow(
-						kApps(kConst(SysStep), kVar(2), kVar(1)),
+						kApps(kConst(SysStep), kVar(3), kVar(2), kVar(1)),
 						kernel.Arrow(
-							kernel.App(kConst(ValidFinTrace), kCons(sysCfgTy, kVar(1), kVar(0))),
-							kernel.App(kConst(ValidFinTrace), kCons(sysCfgTy, kVar(2), kCons(sysCfgTy, kVar(1), kVar(0)))),
+							kApps(kConst(ValidFinTrace), kVar(3), kCons(sysCfgTy, kVar(1), kVar(0))),
+							kApps(kConst(ValidFinTrace), kVar(3), kCons(sysCfgTy, kVar(2), kCons(sysCfgTy, kVar(1), kVar(0)))),
 						),
 					),
-				))),
+				)))),
 			},
 		},
 	}); err != nil {
 		return err
 	}
 
-	// CoreGo.FairInfTrace (f : Fairness) (A : Action) (tr : InfTrace) : Prop :=
-	//   And (ValidInfTrace tr) (Fair f A tr)
-	if err := env.AddDef(FairInfTrace, kArrows(fairTy, actionTy, infTraceTy, tProp),
-		kLam("f", fairTy, kLam("A", actionTy, kLam("tr", infTraceTy,
+	// CoreGo.FairInfTrace (prog : Program) (f : Fairness) (A : Action) (tr : InfTrace) : Prop
+	if err := env.AddDef(FairInfTrace, kArrows(progTy, fairTy, actionTy, infTraceTy, tProp),
+		kLam("p", progTy, kLam("f", fairTy, kLam("A", actionTy, kLam("tr", infTraceTy,
 			kApps(kConst(And),
-				kernel.App(kConst(ValidInfTrace), kVar(0)),
+				kApps(kConst(ValidInfTrace), kVar(3), kVar(0)),
 				kApps(kConst(Fair), kVar(2), kVar(1), kVar(0)),
 			),
-		))), nil); err != nil {
+		)))), nil); err != nil {
 		return err
 	}
 	return nil
