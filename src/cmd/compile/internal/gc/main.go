@@ -31,6 +31,7 @@ import (
 	"cmd/compile/internal/stats"
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
+	"cmd/compile/internal/verifyir"
 	"cmd/internal/dwarf"
 	"cmd/internal/obj"
 	"cmd/internal/objabi"
@@ -257,6 +258,24 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	// Apply bloop markings.
 	bloop.Walk(typecheck.Target)
 
+	// Opt-in full typed Unified IR dump for formal verification.
+	// Captured before inlining, devirtualization, escape analysis, or SSA.
+	var verifyPkg *verifyir.Package
+	if base.Flag.VerifyIR != "" {
+		verifyPkg = verifyir.Extract(typecheck.Target)
+		if base.Flag.VerifyIROnly {
+			preWrappers := len(typecheck.Target.Funcs)
+			noder.MakeWrappers(typecheck.Target)
+			verifyir.AppendNewFuncs(verifyPkg, typecheck.Target.Funcs[preWrappers:])
+			if err := verifyir.Write(verifyPkg, base.Flag.VerifyIR); err != nil {
+				base.Fatalf("verifyir dump failed: %v", err)
+			}
+			base.ExitIfErrors()
+			base.FlushErrors()
+			return
+		}
+	}
+
 	// Interleaved devirtualization and inlining.
 	base.Timer.Start("fe", "devirtualize-and-inline")
 	interleaved.DevirtualizeAndInlinePackage(typecheck.Target, profile)
@@ -267,7 +286,19 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		}
 	}
 
+	var verifyPreWrappers int
+	if verifyPkg != nil {
+		verifyPreWrappers = len(typecheck.Target.Funcs)
+	}
+
 	noder.MakeWrappers(typecheck.Target) // must happen after inlining
+
+	if verifyPkg != nil {
+		verifyir.AppendNewFuncs(verifyPkg, typecheck.Target.Funcs[verifyPreWrappers:])
+		if err := verifyir.Write(verifyPkg, base.Flag.VerifyIR); err != nil {
+			base.Fatalf("verifyir dump failed: %v", err)
+		}
+	}
 
 	// Must happen after inlining and MakeWrappers, see noder.DropUnusedImportedInsts.
 	noder.DropUnusedImportedInsts(typecheck.Target)

@@ -130,6 +130,8 @@ type CmdFlags struct {
 	WB                 bool         "help:\"enable write barrier\"" // TODO: remove
 	PgoProfile         string       "help:\"read profile or pre-process profile from `file`\""
 	ErrorURL           bool         "help:\"print explanatory URL with error message if applicable\""
+	VerifyIR           string       "help:\"write full typed Unified IR to `file` for formal verification\""
+	VerifyIROnly       bool         "flag:\"verifyir-only\" help:\"exit after writing -verifyir output without emitting object files\""
 
 	// Configuration derived from flags; not a flag itself.
 	Cfg struct {
