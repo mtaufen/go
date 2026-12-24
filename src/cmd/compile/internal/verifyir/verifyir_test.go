@@ -182,6 +182,26 @@ func UseGeneric(x int64) int64 {
 	return b.Get()
 }
 
+type EmbeddedLocker struct {
+	sync.Mutex
+	count int64
+}
+
+func (l *EmbeddedLocker) Inc() int64 {
+	l.Lock()
+	defer l.Unlock()
+	l.count++
+	return l.count
+}
+
+func Identity[T any](x T) T {
+	return x
+}
+
+func UseQualifiedGeneric(m *sync.Mutex) *sync.Mutex {
+	return Identity[*sync.Mutex](m)
+}
+
 func NonInlineableBigLoopSwitch(xs []int64, mode int, ch chan int64) int64 {
 	var total int64
 	for i := 0; i < len(xs); i++ {
@@ -406,6 +426,9 @@ func WithPanicRecover(trigger bool) (res int64) {
 		}
 	}
 	for _, fn := range pkg.Funcs {
+		if fn.IsWrapper {
+			continue
+		}
 		for _, s := range fn.Body {
 			walkStmt(s)
 		}
@@ -429,6 +452,112 @@ func WithPanicRecover(trigger bool) (res int64) {
 		if exprOps[wantOp] == 0 {
 			t.Errorf("expected at least one expr op %q in dumped fixture IR (ops=%v)", wantOp, exprOps)
 		}
+	}
+
+	// Verify generic function instantiated with a package-qualified type argument
+	// preserves its full bracketed short name (does not split on '.' inside [...]).
+	foundIdentity := false
+	for _, fn := range pkg.Funcs {
+		if strings.Contains(fn.Sym, "Identity[") {
+			foundIdentity = true
+			if !strings.HasPrefix(fn.Name, "Identity[") || !strings.HasSuffix(fn.Name, "]") {
+				t.Errorf("garbled generic FuncDecl.Name = %q for Sym = %q", fn.Name, fn.Sym)
+			}
+		}
+	}
+	if !foundIdentity {
+		t.Errorf("expected instantiated generic Identity[...] in pkg.Funcs")
+	}
+
+	// Verify promoted method calls resolve to the defining method symbol (sync.(*Mutex).Lock),
+	// not the embedding outer struct (*EmbeddedLocker), and field selectors leave Sym empty.
+	foundPromotedLock := false
+	var checkSelectors func(s verifyir.Stmt)
+	var checkExprSelectors func(e verifyir.Expr)
+	checkExprSelectors = func(e verifyir.Expr) {
+		if e.Kind == verifyir.ExprSelector {
+			if e.Op == "DOT" || e.Op == "DOTPTR" {
+				if e.Sym != "" {
+					t.Errorf("field selector %s (%q) unexpectedly set Sym=%q", e.Op, e.Sel, e.Sym)
+				}
+			}
+		}
+		for _, init := range e.Init {
+			checkSelectors(init)
+		}
+		for _, child := range []*verifyir.Expr{e.X, e.Y, e.Fun, e.Index, e.Low, e.High, e.Max, e.Key, e.Value, e.Len, e.Cap} {
+			if child != nil {
+				checkExprSelectors(*child)
+			}
+		}
+		for _, a := range e.Args {
+			checkExprSelectors(a)
+		}
+	}
+	checkSelectors = func(s verifyir.Stmt) {
+		for _, init := range s.Init {
+			checkSelectors(init)
+		}
+		for _, e := range s.Lhs {
+			checkExprSelectors(e)
+		}
+		for _, e := range s.Rhs {
+			checkExprSelectors(e)
+		}
+		for _, e := range s.Results {
+			checkExprSelectors(e)
+		}
+		for _, ep := range []*verifyir.Expr{s.Target, s.Value, s.Expr, s.Cond, s.Key, s.X, s.Chan, s.Call} {
+			if ep != nil {
+				checkExprSelectors(*ep)
+			}
+		}
+		if s.Post != nil {
+			checkSelectors(*s.Post)
+		}
+		for _, bs := range s.Body {
+			checkSelectors(bs)
+		}
+		for _, es := range s.Else {
+			checkSelectors(es)
+		}
+	}
+	for _, fn := range pkg.Funcs {
+		for _, s := range fn.Body {
+			checkSelectors(s)
+		}
+		if strings.Contains(fn.Recv, "EmbeddedLocker") && fn.Name == "Inc" {
+			var findLock func(e verifyir.Expr)
+			findLock = func(e verifyir.Expr) {
+				if e.Kind == verifyir.ExprSelector && e.Sel == "Lock" {
+					foundPromotedLock = true
+					if strings.Contains(e.Sym, "EmbeddedLocker") {
+						t.Errorf("promoted Lock() misattributed to embedding struct: Sym=%q", e.Sym)
+					}
+					if e.Sym != "sync.(*Mutex).Lock" {
+						t.Errorf("promoted Lock() Sym = %q, want %q", e.Sym, "sync.(*Mutex).Lock")
+					}
+				}
+				for _, child := range []*verifyir.Expr{e.X, e.Y, e.Fun} {
+					if child != nil {
+						findLock(*child)
+					}
+				}
+				for _, a := range e.Args {
+					findLock(a)
+				}
+			}
+			for _, s := range fn.Body {
+				for _, ep := range []*verifyir.Expr{s.Expr, s.Call} {
+					if ep != nil {
+						findLock(*ep)
+					}
+				}
+			}
+		}
+	}
+	if !foundPromotedLock {
+		t.Errorf("did not find promoted Lock() selector in (*EmbeddedLocker).Inc")
 	}
 
 	// Verify -verifyir without -verifyir-only emits both .vir and an identical .a object file.
@@ -584,12 +713,6 @@ func proofCompute() bool {
 		}
 
 		baselineCompile := os.Getenv("VERIFY_BASELINE_COMPILE")
-		if baselineCompile == "" {
-			candidate := filepath.Join(runtime.GOROOT(), ".superpowers", "sdd", "2026-12-24-phase1-formal-verification-foundation", "baseline", "compile")
-			if _, err := os.Stat(candidate); err == nil {
-				baselineCompile = candidate
-			}
-		}
 		if baselineCompile == "" {
 			t.Skip("no unmodified baseline compiler configured via VERIFY_BASELINE_GO or VERIFY_BASELINE_COMPILE")
 		}

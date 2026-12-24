@@ -108,8 +108,24 @@ func shortName(sym *types.Sym) string {
 		return ""
 	}
 	name := sym.Name
-	if idx := strings.LastIndex(name, "."); idx >= 0 {
-		return name[idx+1:]
+	depth := 0
+	lastDot := -1
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case '.':
+			if depth == 0 {
+				lastDot = i
+			}
+		}
+	}
+	if lastDot >= 0 {
+		return name[lastDot+1:]
 	}
 	return name
 }
@@ -717,11 +733,17 @@ func (d *dumper) dumpExpr(n ir.Node) Expr {
 		}
 		if n.Sel != nil {
 			e.Sel = n.Sel.Name
-			e.Sym = fullSym(n.Sel)
 		}
-		if n.Selection != nil && n.Selection.Sym != nil && n.X != nil && n.X.Type() != nil {
-			if n.Op() == ir.ODOTMETH || n.Op() == ir.ODOTINTER || n.Op() == ir.OMETHVALUE || n.Op() == ir.OMETHEXPR {
-				e.Sym = n.X.Type().LinkString() + "." + n.Selection.Sym.Name
+		switch n.Op() {
+		case ir.ODOTMETH, ir.ODOTINTER, ir.OMETHVALUE, ir.OMETHEXPR:
+			if n.Selection != nil {
+				if n.Selection.Nname != nil && n.Selection.Nname.Sym() != nil {
+					e.Sym = fullSym(n.Selection.Nname.Sym())
+				} else if n.Selection.Type != nil && n.Selection.Type.Recv() != nil && n.Selection.Type.Recv().Type != nil && n.Selection.Sym != nil {
+					e.Sym = n.Selection.Type.Recv().Type.LinkString() + "." + n.Selection.Sym.Name
+				} else if n.X != nil && n.X.Type() != nil && n.Selection.Sym != nil {
+					e.Sym = n.X.Type().LinkString() + "." + n.Selection.Sym.Name
+				}
 			}
 		}
 	case *ir.IndexExpr:
