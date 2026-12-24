@@ -5,11 +5,14 @@
 package verify
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"cmd/go/internal/load"
@@ -255,5 +258,127 @@ func init() {
 	want := []string{"example.com/marked", "example.com/target"}
 	if !slices.Equal(got, want) {
 		t.Errorf("verifyir packages = %v, want %v", got, want)
+	}
+}
+
+func TestCheckPackageVerifiable(t *testing.T) {
+	tests := []struct {
+		name    string
+		pkg     *load.Package
+		wantErr string
+	}{
+		{
+			name: "pure Go",
+			pkg: &load.Package{
+				PackagePublic: load.PackagePublic{
+					ImportPath: "example.com/pure",
+					GoFiles:    []string{"pure.go"},
+				},
+			},
+		},
+		{
+			name: "no Go files",
+			pkg: &load.Package{
+				PackagePublic: load.PackagePublic{
+					ImportPath: "example.com/empty",
+					Dir:        "/tmp/empty",
+				},
+			},
+			wantErr: "no Go files",
+		},
+		{
+			name: "cgo only",
+			pkg: &load.Package{
+				PackagePublic: load.PackagePublic{
+					ImportPath: "example.com/cgoonly",
+					CgoFiles:   []string{"cgo.go"},
+				},
+			},
+			wantErr: "cgo is not supported",
+		},
+		{
+			name: "mixed Go and cgo",
+			pkg: &load.Package{
+				PackagePublic: load.PackagePublic{
+					ImportPath: "example.com/mixed",
+					GoFiles:    []string{"pure.go"},
+					CgoFiles:   []string{"cgo.go"},
+				},
+			},
+			wantErr: "cgo is not supported",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkPackageVerifiable(tc.pkg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestVerifyCacheHitCopiesOutVSum(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
+
+	srcDir := t.TempDir()
+	src := "package sample\n\nfunc F() int { return 1 }\n"
+	if err := os.WriteFile(filepath.Join(srcDir, "sample.go"), []byte(src), 0o644); err != nil {
+		t.Fatalf("WriteFile sample.go: %v", err)
+	}
+
+	pkg := &load.Package{
+		PackagePublic: load.PackagePublic{
+			ImportPath: "example.com/sample",
+			Dir:        srcDir,
+			GoFiles:    []string{"sample.go"},
+		},
+	}
+
+	out1 := filepath.Join(t.TempDir(), "run1", "out.vsum")
+	b1 := work.NewBuilder(t.TempDir(), func() string { return "" })
+	defer b1.Close()
+	a1 := b1.VerifyAction(pkg, work.VerifyOptions{Mode: "prove", OutVSum: out1})
+	b1.Do(context.Background(), a1)
+	if a1.Failed != nil {
+		t.Fatalf("first verify action failed")
+	}
+	wantBytes, err := os.ReadFile(out1)
+	if err != nil {
+		t.Fatalf("ReadFile out1: %v", err)
+	}
+	if len(wantBytes) == 0 {
+		t.Fatalf("expected non-empty vsum from first run")
+	}
+
+	// Second run uses a fresh Builder and a different explicit OutVSum path
+	// whose parent directory does not exist yet; must hit cache and copy.
+	out2 := filepath.Join(t.TempDir(), "nested", "run2", "out.vsum")
+	b2 := work.NewBuilder(t.TempDir(), func() string { return "" })
+	defer b2.Close()
+	a2 := b2.VerifyAction(pkg, work.VerifyOptions{Mode: "prove", OutVSum: out2})
+	b2.Do(context.Background(), a2)
+	if a2.Failed != nil {
+		t.Fatalf("second verify action failed")
+	}
+	if a2.BuiltTarget() != out2 {
+		t.Fatalf("a2.BuiltTarget() = %q, want %q", a2.BuiltTarget(), out2)
+	}
+	gotBytes, err := os.ReadFile(out2)
+	if err != nil {
+		t.Fatalf("ReadFile out2 after cache hit: %v", err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("cached out2 mismatch:\n got: %s\nwant: %s", gotBytes, wantBytes)
 	}
 }

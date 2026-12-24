@@ -2379,7 +2379,18 @@ func (b *Builder) verify(ctx context.Context, a *Action) error {
 			if err2 == nil {
 				if f, err3 := os.Open(stdoutFile); err3 == nil {
 					defer f.Close() // ignore error
-					a.built = vsumFile
+					if opts.OutVSum != "" {
+						sh := b.Shell(a)
+						if err := sh.Mkdir(filepath.Dir(opts.OutVSum)); err != nil {
+							return err
+						}
+						if err := sh.CopyFile(opts.OutVSum, vsumFile, 0o666, true); err != nil {
+							return err
+						}
+						a.built = opts.OutVSum
+					} else {
+						a.built = vsumFile
+					}
 					return copyToStdout(f)
 				}
 			}

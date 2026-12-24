@@ -193,8 +193,8 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 
 	root := &work.Action{Mode: "go verify"}
 	for _, p := range pkgs {
-		if len(p.GoFiles) == 0 && len(p.CgoFiles) == 0 {
-			base.Errorf("go: can't verify %s: no Go files in %s", p.ImportPath, p.Dir)
+		if err := checkPackageVerifiable(p); err != nil {
+			base.Errorf("%v", err)
 			continue
 		}
 		root.Deps = append(root.Deps, b.VerifyAction(p, opts))
@@ -207,4 +207,14 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		base.SetExitStatus(1)
 	}
+}
+
+func checkPackageVerifiable(p *load.Package) error {
+	if len(p.CgoFiles) > 0 {
+		return fmt.Errorf("go: can't verify %s: cgo is not supported by go verify", p.ImportPath)
+	}
+	if len(p.GoFiles) == 0 {
+		return fmt.Errorf("go: can't verify %s: no Go files in %s", p.ImportPath, p.Dir)
+	}
+	return nil
 }
