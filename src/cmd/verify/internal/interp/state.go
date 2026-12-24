@@ -380,10 +380,12 @@ type chanObj struct {
 	buf      []chanSlot
 	closed   bool
 	closeVC  vectorClock
-	// recvVC records the vector clock of the receive that most recently freed a
-	// buffered slot, modeling Go's memory-model edge from the k-th receive to
-	// the (k+C)-th send completion.
-	recvVC vectorClock
+	// recvVCs is a ring buffer of length cap. The k-th receive stores its VC
+	// in recvVCs[k%cap]; the (k+cap)-th send joins recvVCs[sendCount%cap]
+	// before completing, matching Go's memory model.
+	recvVCs   []vectorClock
+	sendCount uint64
+	recvCount uint64
 }
 
 type mutexObj struct {
@@ -512,6 +514,15 @@ const (
 	gDone
 )
 
+type selectCase struct {
+	idx  int
+	comm *coreir.Stmt
+	body []coreir.Stmt
+	send bool
+	ch   *chanObj
+	val  Value
+}
+
 type goroutine struct {
 	id     int
 	vc     vectorClock
@@ -519,12 +530,18 @@ type goroutine struct {
 	status gStatus
 	panics []*panicEntry
 
+	// Direct rendezvous delivery (bypasses ch.buf so no third goroutine can steal it).
+	hasPendingRecv bool
+	pendingRecvVal Value
+	pendingRecvOK  bool
+
 	// Blocked operation metadata (re-attempted when runnable or woken).
-	blockedStmt *coreir.Stmt
-	blockedChan *chanObj
-	blockedSend bool
-	blockedVal  Value
-	blockedMu   *mutexObj
+	blockedStmt        *coreir.Stmt
+	blockedSelectCases []selectCase
+	blockedChan        *chanObj
+	blockedSend        bool
+	blockedVal         Value
+	blockedMu          *mutexObj
 }
 
 func (g *goroutine) currentFrame() *frame {

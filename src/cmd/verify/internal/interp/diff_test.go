@@ -710,3 +710,360 @@ func TestDiffGoConformanceSubset(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectNonIdentAndNondet(t *testing.T) {
+	// Struct field & slice element channel expressions in select, plus blocking
+	// rendezvous coordination in both send and recv directions.
+	src := `package main
+
+type box struct {
+	ch chan int
+}
+
+func main() {
+	b := box{ch: make(chan int)}
+	chs := []chan int{make(chan int), make(chan int)}
+
+	go func() {
+		b.ch <- 11
+	}()
+	select {
+	case v := <-b.ch:
+		println("field_recv", v)
+	case <-chs[0]:
+		println("wrong")
+	}
+
+	done := make(chan bool)
+	go func() {
+		println("slice_recv", <-chs[1])
+		done <- true
+	}()
+	select {
+	case chs[1] <- 22:
+		println("slice_send_ok")
+	case chs[0] <- 99:
+		println("wrong")
+	}
+	<-done
+}
+`
+	diffProgram(t, "SelectNonIdentCoord", src, nil, Config{Seed: 3, MaxSteps: 50000, CheckRaces: true})
+
+	// Seeded nondeterminism must explore distinct ready cases across seeds.
+	nondetSrc := `package main
+
+func main() {
+	c1 := make(chan int, 1)
+	c2 := make(chan int, 1)
+	c1 <- 1
+	c2 <- 2
+	select {
+	case v := <-c1:
+		println(v)
+	case v := <-c2:
+		println(v)
+	}
+}
+`
+	prog := compileLower(t, "main", nondetSrc, nil)
+	seen := make(map[string]bool)
+	for seed := int64(0); seed < 32; seed++ {
+		res, err := Run(prog, "main.main", nil, Config{Seed: seed, MaxSteps: 10000, CheckRaces: true})
+		if err != nil {
+			t.Fatalf("seed %d: error: %v", seed, err)
+		}
+		if res.Kind != OutcomeReturn {
+			t.Fatalf("seed %d: outcome = %v, want OutcomeReturn", seed, res.Kind)
+		}
+		seen[strings.TrimSpace(traceOutput(res))] = true
+	}
+	if !seen["1"] || !seen["2"] {
+		t.Fatalf("expected seeded select to explore both cases 1 and 2, saw %v", seen)
+	}
+}
+
+func TestBufferedChanSlotReuseAndRendezvousVC(t *testing.T) {
+	// With cap == 2, the 1st receive does NOT synchronize before the 2nd send.
+	raceCap2 := `package main
+
+func main() {
+	ch := make(chan int, 2)
+	done := make(chan bool)
+	x := 0
+	ch <- 1
+	go func() {
+		<-ch
+		x = 1
+		done <- true
+	}()
+	ch <- 2
+	x = 2
+	<-done
+	_ = x
+}
+`
+	prog := compileLower(t, "main", raceCap2, nil)
+	res, err := Run(prog, "main.main", nil, Config{Seed: 1, MaxSteps: 50000, CheckRaces: true})
+	if err != nil {
+		t.Fatalf("raceCap2 error: %v", err)
+	}
+	if res.Kind != OutcomeUBRace {
+		t.Fatalf("cap==2 1st-recv vs 2nd-send: got %v, want OutcomeUBRace", res.Kind)
+	}
+
+	// With cap == 2, the 1st receive (k=1) DOES synchronize before the 3rd send (k+2=3).
+	safeCap2 := `package main
+
+func main() {
+	ch := make(chan int, 2)
+	done := make(chan bool)
+	x := 0
+	go func() {
+		x = 42
+		<-ch
+		done <- true
+	}()
+	ch <- 1
+	ch <- 2
+	ch <- 3
+	println("after_3rd_send", x)
+	<-done
+}
+`
+	// Schedule receiver first so 3rd send completes only after 1st receive frees slot 0.
+	prog = compileLower(t, "main", safeCap2, nil)
+	res, err = Run(prog, "main.main", nil, Config{Seed: 2, MaxSteps: 50000, CheckRaces: true})
+	if err != nil {
+		t.Fatalf("safeCap2 error: %v", err)
+	}
+	if res.Kind != OutcomeReturn {
+		t.Fatalf("cap==2 1st-recv vs 3rd-send: got %v, want OutcomeReturn", res.Kind)
+	}
+
+	// Unbuffered rendezvous must NOT hide a race on writes performed AFTER send/recv.
+	rendezvousPostRace := `package main
+
+func main() {
+	ch := make(chan int)
+	done := make(chan bool)
+	x := 0
+	go func() {
+		<-ch
+		x = 2
+		done <- true
+	}()
+	ch <- 1
+	x = 1
+	<-done
+	_ = x
+}
+`
+	prog = compileLower(t, "main", rendezvousPostRace, nil)
+	res, err = Run(prog, "main.main", nil, Config{Seed: 1, MaxSteps: 50000, CheckRaces: true})
+	if err != nil {
+		t.Fatalf("rendezvousPostRace error: %v", err)
+	}
+	if res.Kind != OutcomeUBRace {
+		t.Fatalf("rendezvous post-send/recv write: got %v, want OutcomeUBRace", res.Kind)
+	}
+}
+
+func TestNilChanDeadlock(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "nil_send",
+			src:  "package main\nfunc main() { var ch chan int; ch <- 1 }\n",
+		},
+		{
+			name: "nil_recv",
+			src:  "package main\nfunc main() { var ch chan int; <-ch }\n",
+		},
+		{
+			name: "nil_range",
+			src:  "package main\nfunc main() { var ch chan int; for range ch {} }\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := compileLower(t, "main", tc.src, nil)
+			res, err := Run(prog, "main.main", nil, Config{Seed: 1, MaxSteps: 1000, CheckRaces: true})
+			if err != nil {
+				t.Fatalf("%s: error: %v", tc.name, err)
+			}
+			if res.Kind != OutcomeDeadlock {
+				t.Fatalf("%s: got %v (steps=%d), want OutcomeDeadlock", tc.name, res.Kind, res.Steps)
+			}
+		})
+	}
+}
+
+func TestAtomicStoreDoesNotOverSync(t *testing.T) {
+	// g2 and g3 have NO happens-before edge between them. If g3's plain
+	// atomic.Store(flag, 2) falsely joined g2's atomicWriteVC, g1 observing
+	// flag==2 after <-g3Done would falsely acquire HB to g2's plain write x=1
+	// and miss the data race.
+	src := `package main
+
+import "sync/atomic"
+
+func main() {
+	var flag int32
+	x := 0
+	g3Done := make(chan bool)
+	g2Done := make(chan bool)
+	go func() {
+		x = 1
+		atomic.StoreInt32(&flag, 1)
+		g2Done <- true
+	}()
+	go func() {
+		atomic.StoreInt32(&flag, 2)
+		g3Done <- true
+	}()
+	<-g3Done
+	if atomic.LoadInt32(&flag) == 2 {
+		_ = x
+	}
+	<-g2Done
+}
+`
+	prog := compileLower(t, "main", src, []string{"sync/atomic"})
+	sawRace := false
+	for seed := int64(0); seed < 32; seed++ {
+		res, err := Run(prog, "main.main", nil, Config{Seed: seed, MaxSteps: 50000, CheckRaces: true})
+		if err != nil {
+			t.Fatalf("seed %d: error: %v", seed, err)
+		}
+		if res.Kind == OutcomeUBRace {
+			sawRace = true
+			break
+		}
+		if res.Kind != OutcomeReturn {
+			t.Fatalf("seed %d: unexpected outcome %v", seed, res.Kind)
+		}
+	}
+	if !sawRace {
+		t.Fatalf("atomic.Store over-sync test: expected OutcomeUBRace on at least one seed")
+	}
+}
+
+func TestWholeStructAliasingAndRace(t *testing.T) {
+	// Whole-struct overwrite must preserve &s.a aliasing.
+	aliasSrc := `package main
+
+type pair struct {
+	a, b int
+}
+
+func main() {
+	s := pair{a: 1, b: 2}
+	p := &s.a
+	s = pair{a: 99, b: 100}
+	println("after_assign", *p, s.a, s.b)
+	*p = 77
+	println("after_ptr_write", *p, s.a, s.b)
+}
+`
+	diffProgram(t, "WholeStructAliasing", aliasSrc, nil, Config{Seed: 1, MaxSteps: 50000, CheckRaces: true})
+
+	// Concurrent *p = 1 vs s = pair{...} must be reported as OutcomeUBRace.
+	raceSrc := `package main
+
+type pair struct {
+	a, b int
+}
+
+func main() {
+	s := pair{a: 1, b: 2}
+	p := &s.a
+	done := make(chan bool)
+	go func() {
+		*p = 10
+		done <- true
+	}()
+	s = pair{a: 20, b: 30}
+	<-done
+}
+`
+	prog := compileLower(t, "main", raceSrc, nil)
+	res, err := Run(prog, "main.main", nil, Config{Seed: 1, MaxSteps: 50000, CheckRaces: true})
+	if err != nil {
+		t.Fatalf("struct race error: %v", err)
+	}
+	if res.Kind != OutcomeUBRace {
+		t.Fatalf("whole-struct vs field ptr write: got %v, want OutcomeUBRace", res.Kind)
+	}
+
+	// Concurrent *pa = 1 vs arr = [2]int{...} must also report OutcomeUBRace.
+	arrRaceSrc := `package main
+
+func main() {
+	arr := [2]int{1, 2}
+	pa := &arr[0]
+	done := make(chan bool)
+	go func() {
+		*pa = 10
+		done <- true
+	}()
+	arr = [2]int{20, 30}
+	<-done
+}
+`
+	prog = compileLower(t, "main", arrRaceSrc, nil)
+	res, err = Run(prog, "main.main", nil, Config{Seed: 1, MaxSteps: 50000, CheckRaces: true})
+	if err != nil {
+		t.Fatalf("array race error: %v", err)
+	}
+	if res.Kind != OutcomeUBRace {
+		t.Fatalf("whole-array vs elem ptr write: got %v, want OutcomeUBRace", res.Kind)
+	}
+}
+
+func TestDeferBuiltinCloseAndPanic(t *testing.T) {
+	closeSrc := `package main
+
+func closeLater(ch chan int) {
+	defer close(ch)
+	ch <- 7
+}
+
+func catchDeferredPanic() (r string) {
+	defer func() {
+		if x := recover(); x != nil {
+			r = x.(string)
+		}
+	}()
+	defer panic("deferred_boom")
+	return "ok"
+}
+
+func main() {
+	ch := make(chan int, 1)
+	closeLater(ch)
+	v1, ok1 := <-ch
+	v2, ok2 := <-ch
+	println("close", v1, ok1, v2, ok2)
+	println("catch", catchDeferredPanic())
+}
+`
+	diffProgram(t, "DeferBuiltinCloseAndPanic", closeSrc, nil, Config{Seed: 1, MaxSteps: 50000, CheckRaces: true})
+
+	unrecSrc := `package main
+
+func main() {
+	defer panic("fatal_defer")
+}
+`
+	prog := compileLower(t, "main", unrecSrc, nil)
+	res, err := Run(prog, "main.main", nil, Config{Seed: 1, MaxSteps: 10000, CheckRaces: true})
+	if err != nil {
+		t.Fatalf("unrec defer panic error: %v", err)
+	}
+	if res.Kind != OutcomePanic || !strings.Contains(res.PanicVal, "fatal_defer") {
+		t.Fatalf("got outcome=%v panic=%q, want OutcomePanic containing fatal_defer", res.Kind, res.PanicVal)
+	}
+}

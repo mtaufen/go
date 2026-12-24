@@ -251,7 +251,8 @@ func (in *interp) wakeBlocked() {
 			}
 		case gBlockedChan:
 			if g.blockedChan == nil {
-				g.status = gRunnable
+				// Nil-channel send/receive blocks forever and must deadlock if no
+				// other goroutine can make progress.
 				continue
 			}
 			ch := g.blockedChan
@@ -265,7 +266,7 @@ func (in *interp) wakeBlocked() {
 				}
 			}
 		case gBlockedSelect:
-			if g.blockedStmt != nil && in.selectHasReady(g, g.blockedStmt) {
+			if len(g.blockedSelectCases) > 0 && in.selectCasesHaveReady(g, g.blockedSelectCases) {
 				g.status = gRunnable
 			}
 		}
@@ -280,9 +281,11 @@ func (in *interp) hasWaitingRecv(ch *chanObj, self *goroutine) bool {
 		if other.status == gBlockedChan && !other.blockedSend && other.blockedChan == ch {
 			return true
 		}
-		if other.status == gBlockedSelect && other.blockedStmt != nil {
-			if in.selectWaitingOnChan(other, other.blockedStmt, ch, false) {
-				return true
+		if other.status == gBlockedSelect {
+			for _, sc := range other.blockedSelectCases {
+				if sc.comm != nil && !sc.send && sc.ch == ch {
+					return true
+				}
 			}
 		}
 	}
@@ -297,28 +300,9 @@ func (in *interp) hasWaitingSend(ch *chanObj, self *goroutine) bool {
 		if other.status == gBlockedChan && other.blockedSend && other.blockedChan == ch {
 			return true
 		}
-		if other.status == gBlockedSelect && other.blockedStmt != nil {
-			if in.selectWaitingOnChan(other, other.blockedStmt, ch, true) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (in *interp) selectWaitingOnChan(g *goroutine, sel *coreir.Stmt, ch *chanObj, send bool) bool {
-	for _, cc := range sel.CommCases {
-		if cc.Comm == nil {
-			continue
-		}
-		if send && cc.Comm.Kind == coreir.StmtSend && cc.Comm.Chan != nil {
-			if cv, ok := in.peekChan(g, cc.Comm.Chan); ok && cv == ch {
-				return true
-			}
-		}
-		if !send {
-			if r := extractRecvExpr(cc.Comm); r != nil && r.X != nil {
-				if cv, ok := in.peekChan(g, r.X); ok && cv == ch {
+		if other.status == gBlockedSelect {
+			for _, sc := range other.blockedSelectCases {
+				if sc.comm != nil && sc.send && sc.ch == ch {
 					return true
 				}
 			}
@@ -327,35 +311,21 @@ func (in *interp) selectWaitingOnChan(g *goroutine, sel *coreir.Stmt, ch *chanOb
 	return false
 }
 
-func (in *interp) peekChan(g *goroutine, e *coreir.Expr) (*chanObj, bool) {
-	fr := g.currentFrame()
-	if fr == nil || e == nil {
-		return nil, false
-	}
-	if e.Kind == coreir.ExprIdent {
-		if c := in.lookupCell(fr, e.Name, e.Sym, e.Class); c != nil && c.val.Kind == ValChan {
-			return c.val.Chan, true
-		}
-	}
-	return nil, false
-}
-
-func (in *interp) selectHasReady(g *goroutine, sel *coreir.Stmt) bool {
-	for _, cc := range sel.CommCases {
-		if cc.Comm == nil {
+func (in *interp) selectCasesHaveReady(g *goroutine, cases []selectCase) bool {
+	for _, sc := range cases {
+		if sc.comm == nil {
 			return true
 		}
-		if cc.Comm.Kind == coreir.StmtSend {
-			if ch, ok := in.peekChan(g, cc.Comm.Chan); ok {
-				if ch != nil && (ch.closed || (ch.cap > 0 && len(ch.buf) < ch.cap) || in.hasWaitingRecv(ch, g)) {
-					return true
-				}
+		if sc.ch == nil {
+			continue
+		}
+		if sc.send {
+			if sc.ch.closed || (sc.ch.cap > 0 && len(sc.ch.buf) < sc.ch.cap) || in.hasWaitingRecv(sc.ch, g) {
+				return true
 			}
-		} else if r := extractRecvExpr(cc.Comm); r != nil {
-			if ch, ok := in.peekChan(g, r.X); ok {
-				if ch != nil && (ch.closed || len(ch.buf) > 0 || in.hasWaitingSend(ch, g)) {
-					return true
-				}
+		} else {
+			if sc.ch.closed || len(sc.ch.buf) > 0 || in.hasWaitingSend(sc.ch, g) {
+				return true
 			}
 		}
 	}
@@ -564,8 +534,36 @@ func (in *interp) checkWrite(g *goroutine, c *cell) error {
 	return nil
 }
 
-func (in *interp) readCell(g *goroutine, c *cell) (Value, error) {
+func (in *interp) checkReadRecursive(g *goroutine, c *cell) error {
 	if err := in.checkRead(g, c); err != nil {
+		return err
+	}
+	if !in.cfg.CheckRaces || c == nil {
+		return nil
+	}
+	switch c.val.Kind {
+	case ValStruct:
+		if c.val.Struct != nil {
+			for _, fc := range c.val.Struct.fields {
+				if err := in.checkReadRecursive(g, fc); err != nil {
+					return err
+				}
+			}
+		}
+	case ValArray:
+		if c.val.Array != nil {
+			for _, ec := range c.val.Array.elems {
+				if err := in.checkReadRecursive(g, ec); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (in *interp) readCell(g *goroutine, c *cell) (Value, error) {
+	if err := in.checkReadRecursive(g, c); err != nil {
 		return Value{}, err
 	}
 	return in.cloneValue(c.val, c.typ), nil
@@ -574,6 +572,27 @@ func (in *interp) readCell(g *goroutine, c *cell) (Value, error) {
 func (in *interp) writeCell(g *goroutine, c *cell, v Value) error {
 	if err := in.checkWrite(g, c); err != nil {
 		return err
+	}
+	// Preserve existing field/element cells when overwriting structs or arrays
+	// so pointers taken via &s.f / &a[i] remain aliased and race detection
+	// catches concurrent *p = x vs s = s2.
+	if c.val.Kind == ValStruct && c.val.Struct != nil && v.Kind == ValStruct && v.Struct != nil &&
+		len(c.val.Struct.fields) == len(v.Struct.fields) {
+		for i, fc := range c.val.Struct.fields {
+			if err := in.writeCell(g, fc, v.Struct.fields[i].val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if c.val.Kind == ValArray && c.val.Array != nil && v.Kind == ValArray && v.Array != nil &&
+		len(c.val.Array.elems) == len(v.Array.elems) {
+		for i, ec := range c.val.Array.elems {
+			if err := in.writeCell(g, ec, v.Array.elems[i].val); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	c.val = in.coerceValue(v, c.typ)
 	return nil
@@ -618,9 +637,8 @@ func (in *interp) atomicWrite(g *goroutine, c *cell, v Value) error {
 		}
 	}
 	c.val = in.coerceValue(v, c.typ)
-	if c.hasAtomic {
-		g.vc.join(c.atomicWriteVC)
-	}
+	// Plain atomic.Store must NOT join c.atomicWriteVC; only loads and RMWs
+	// (via atomicRead) observe prior atomic writes and acquire their VC.
 	c.atomicWriteVC = g.vc.clone()
 	c.hasAtomic = true
 	if c.atomicWrites == nil {
@@ -766,6 +784,21 @@ func (in *interp) stepGoroutine(g *goroutine) error {
 				tp = g.panics[len(g.panics)-1]
 			}
 			in.record(EventDefer, g.id, "run defer")
+			if d.fn.Func != nil && strings.HasPrefix(d.fn.Func.sym, "<builtin:") && strings.HasSuffix(d.fn.Func.sym, ">") {
+				name := strings.TrimSuffix(strings.TrimPrefix(d.fn.Func.sym, "<builtin:"), ">")
+				synth := &coreir.Func{
+					Sym:  d.fn.Func.sym,
+					Name: name,
+					Body: []coreir.Stmt{},
+				}
+				df := in.makeFrame(synth, nil, nil, nil)
+				df.isDefer = true
+				df.deferParent = fr
+				df.targetPanic = tp
+				g.frames = append(g.frames, df)
+				in.execBuiltinDirect(g, df, name, d.args)
+				return nil
+			}
 			df, err := in.pushCallFrame(g, d.fn, d.args, nil)
 			if err != nil {
 				return err
@@ -1082,21 +1115,34 @@ func (in *interp) stepRange(g *goroutine, fr *frame) error {
 		ch := rg.rangeTarget.Chan
 		if ch == nil {
 			g.status = gBlockedChan
+			g.blockedChan = nil
 			return errSuspend
 		}
-		val, ok, err := in.tryChanRecv(g, ch)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			if ch.closed {
-				fr.stack = fr.stack[:len(fr.stack)-1]
-				return nil
+		var val Value
+		var ok bool
+		var err error
+		if g.hasPendingRecv {
+			val = g.pendingRecvVal
+			ok = g.pendingRecvOK
+			g.hasPendingRecv = false
+			g.pendingRecvVal = Value{}
+			g.pendingRecvOK = false
+			in.record(EventRecv, g.id, fmt.Sprintf("chan %d rendezvous", ch.id))
+		} else {
+			val, ok, err = in.tryChanRecv(g, ch)
+			if err != nil {
+				return err
 			}
-			g.status = gBlockedChan
-			g.blockedChan = ch
-			g.blockedSend = false
-			return errSuspend
+			if !ok {
+				if ch.closed {
+					fr.stack = fr.stack[:len(fr.stack)-1]
+					return nil
+				}
+				g.status = gBlockedChan
+				g.blockedChan = ch
+				g.blockedSend = false
+				return errSuspend
+			}
 		}
 		if stmt.Key != nil && stmt.Key.Name != "_" {
 			if err := in.assignRangeVar(g, fr, *stmt.Key, val, stmt.Def); err != nil {
@@ -1308,7 +1354,9 @@ func (in *interp) execStmt(g *goroutine, fr *frame, stmt coreir.Stmt) error {
 		if len(vals) > 0 {
 			for i, rc := range fr.results {
 				if i < len(vals) {
-					rc.val = in.coerceValue(vals[i], rc.typ)
+					if err := in.writeCell(g, rc, vals[i]); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -1327,6 +1375,7 @@ func (in *interp) execStmt(g *goroutine, fr *frame, stmt coreir.Stmt) error {
 		}
 		if chVal.Chan == nil {
 			g.status = gBlockedChan
+			g.blockedChan = nil
 			return errSuspend
 		}
 		if chVal.Chan.closed {
@@ -1392,6 +1441,44 @@ func (in *interp) execStmt(g *goroutine, fr *frame, stmt coreir.Stmt) error {
 
 	case coreir.StmtDefer:
 		if stmt.Call == nil {
+			in.popTopStmt(fr)
+			return nil
+		}
+		switch stmt.Call.Kind {
+		case coreir.ExprClose:
+			var args []Value
+			if stmt.Call.X != nil {
+				v, err := in.evalExpr(g, fr, *stmt.Call.X)
+				if err != nil {
+					return err
+				}
+				args = []Value{v}
+			}
+			fr.defers = append(fr.defers, deferredCall{
+				fn:   Value{Kind: ValFunc, Func: &funcVal{id: in.allocID(), sym: "<builtin:close>"}},
+				args: args,
+			})
+			in.popTopStmt(fr)
+			return nil
+		case coreir.ExprPanic:
+			var args []Value
+			if stmt.Call.X != nil {
+				v, err := in.evalExpr(g, fr, *stmt.Call.X)
+				if err != nil {
+					return err
+				}
+				args = []Value{v}
+			}
+			fr.defers = append(fr.defers, deferredCall{
+				fn:   Value{Kind: ValFunc, Func: &funcVal{id: in.allocID(), sym: "<builtin:panic>"}},
+				args: args,
+			})
+			in.popTopStmt(fr)
+			return nil
+		case coreir.ExprRecover:
+			fr.defers = append(fr.defers, deferredCall{
+				fn: Value{Kind: ValFunc, Func: &funcVal{id: in.allocID(), sym: "<builtin:recover>"}},
+			})
 			in.popTopStmt(fr)
 			return nil
 		}
@@ -1617,24 +1704,62 @@ func (in *interp) execSwitch(g *goroutine, fr *frame, stmt coreir.Stmt) error {
 }
 
 func (in *interp) execSelect(g *goroutine, fr *frame, stmt coreir.Stmt) error {
+	cases := g.blockedSelectCases
+	if len(cases) == 0 {
+		// Evaluate all channel expressions and send RHS values once upon
+		// entering select (matching Go spec), supporting arbitrary expressions
+		// such as struct fields and slice elements.
+		cases = make([]selectCase, len(stmt.CommCases))
+		for i, cc := range stmt.CommCases {
+			sc := selectCase{idx: i, comm: cc.Comm, body: cc.Body}
+			if cc.Comm == nil {
+				cases[i] = sc
+				continue
+			}
+			if cc.Comm.Kind == coreir.StmtSend {
+				sc.send = true
+				if cc.Comm.Chan != nil {
+					cv, err := in.evalExpr(g, fr, *cc.Comm.Chan)
+					if err != nil {
+						return err
+					}
+					sc.ch = cv.Chan
+				}
+				if cc.Comm.Value != nil {
+					vv, err := in.evalExpr(g, fr, *cc.Comm.Value)
+					if err != nil {
+						return err
+					}
+					sc.val = vv
+				}
+			} else if r := extractRecvExpr(cc.Comm); r != nil && r.X != nil {
+				cv, err := in.evalExpr(g, fr, *r.X)
+				if err != nil {
+					return err
+				}
+				sc.ch = cv.Chan
+			}
+			cases[i] = sc
+		}
+	}
+
 	var ready []int
 	defaultIdx := -1
-	for i, cc := range stmt.CommCases {
-		if cc.Comm == nil {
+	for i, sc := range cases {
+		if sc.comm == nil {
 			defaultIdx = i
 			continue
 		}
-		if cc.Comm.Kind == coreir.StmtSend {
-			if ch, ok := in.peekChan(g, cc.Comm.Chan); ok && ch != nil {
-				if ch.closed || (ch.cap > 0 && len(ch.buf) < ch.cap) || in.hasWaitingRecv(ch, g) {
-					ready = append(ready, i)
-				}
+		if sc.ch == nil {
+			continue
+		}
+		if sc.send {
+			if sc.ch.closed || (sc.ch.cap > 0 && len(sc.ch.buf) < sc.ch.cap) || in.hasWaitingRecv(sc.ch, g) {
+				ready = append(ready, i)
 			}
-		} else if r := extractRecvExpr(cc.Comm); r != nil {
-			if ch, ok := in.peekChan(g, r.X); ok && ch != nil {
-				if ch.closed || len(ch.buf) > 0 || in.hasWaitingSend(ch, g) {
-					ready = append(ready, i)
-				}
+		} else {
+			if sc.ch.closed || len(sc.ch.buf) > 0 || in.hasWaitingSend(sc.ch, g) {
+				ready = append(ready, i)
 			}
 		}
 	}
@@ -1647,18 +1772,97 @@ func (in *interp) execSelect(g *goroutine, fr *frame, stmt coreir.Stmt) error {
 	} else {
 		g.status = gBlockedSelect
 		g.blockedStmt = &stmt
+		g.blockedSelectCases = cases
 		return errSuspend
 	}
 
-	in.record(EventSelect, g.id, fmt.Sprintf("case %d", chosen))
-	cc := stmt.CommCases[chosen]
-	in.popTopStmt(fr)
-	fr.stack = append(fr.stack, execItem{kind: execLabelExit, label: stmt.Label})
-	fr.pushScope()
-	fr.pushStmts(cc.Body)
-	if cc.Comm != nil {
-		fr.stack = append(fr.stack, execItem{kind: execStmt, stmt: *cc.Comm})
+	sc := cases[chosen]
+	g.blockedSelectCases = nil
+	g.blockedStmt = nil
+
+	if sc.comm == nil {
+		in.record(EventSelect, g.id, fmt.Sprintf("case %d", chosen))
+		in.popTopStmt(fr)
+		fr.stack = append(fr.stack, execItem{kind: execLabelExit, label: stmt.Label})
+		fr.pushScope()
+		fr.pushStmts(sc.body)
+		return nil
 	}
+
+	if sc.send {
+		if sc.ch.closed {
+			return in.raisePanic(g, fr, StringValue("send on closed channel"))
+		}
+		ok, err := in.tryChanSend(g, sc.ch, sc.val)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			g.status = gBlockedSelect
+			g.blockedStmt = &stmt
+			g.blockedSelectCases = cases
+			return errSuspend
+		}
+		in.commitSelectSendDone(g, fr, stmt, sc)
+		return nil
+	}
+
+	val, ok, err := in.tryChanRecv(g, sc.ch)
+	if err != nil {
+		return err
+	}
+	if !ok && !sc.ch.closed {
+		g.status = gBlockedSelect
+		g.blockedStmt = &stmt
+		g.blockedSelectCases = cases
+		return errSuspend
+	}
+	return in.commitSelectRecv(g, fr, stmt, sc, val, ok)
+}
+
+func (in *interp) commitSelectSendDone(g *goroutine, fr *frame, selStmt coreir.Stmt, sc selectCase) {
+	in.record(EventSelect, g.id, fmt.Sprintf("case %d", sc.idx))
+	in.popTopStmt(fr)
+	fr.clearMemo()
+	fr.stack = append(fr.stack, execItem{kind: execLabelExit, label: selStmt.Label})
+	fr.pushScope()
+	fr.pushStmts(sc.body)
+}
+
+func (in *interp) commitSelectRecv(g *goroutine, fr *frame, selStmt coreir.Stmt, sc selectCase, val Value, ok bool) error {
+	in.record(EventSelect, g.id, fmt.Sprintf("case %d", sc.idx))
+	in.popTopStmt(fr)
+	fr.clearMemo()
+	fr.stack = append(fr.stack, execItem{kind: execLabelExit, label: selStmt.Label})
+	fr.pushScope()
+	if sc.comm != nil && sc.comm.Kind == coreir.StmtAssign && len(sc.comm.Lhs) > 0 {
+		vals := []Value{val, BoolValue(ok)}
+		for i, lhs := range sc.comm.Lhs {
+			if i >= len(vals) || (lhs.Kind == coreir.ExprIdent && lhs.Name == "_") {
+				continue
+			}
+			if sc.comm.Def && lhs.Kind == coreir.ExprIdent {
+				t := lhs.Type
+				if t.Kind == coreir.TypeInvalid {
+					t = vals[i].Type
+				}
+				c := in.newCell(t, lhs.Name)
+				fr.sc.define(lhs.Name, c)
+				if err := in.writeCell(g, c, vals[i]); err != nil {
+					return err
+				}
+				continue
+			}
+			c, err := in.evalAddr(g, fr, lhs)
+			if err != nil {
+				return err
+			}
+			if err := in.writeCell(g, c, vals[i]); err != nil {
+				return err
+			}
+		}
+	}
+	fr.pushStmts(sc.body)
 	return nil
 }
 
@@ -1666,6 +1870,8 @@ func (in *interp) execSelect(g *goroutine, fr *frame, stmt coreir.Stmt) error {
 
 func (in *interp) tryChanSend(g *goroutine, ch *chanObj, val Value) (bool, error) {
 	// Direct rendezvous with a waiting receiver (unbuffered or empty buffered).
+	// Deliver directly to the receiver instead of staging in ch.buf so no third
+	// goroutine can steal the value and len(ch.buf) remains 0 on unbuffered chans.
 	if ch.cap == 0 || len(ch.buf) == 0 {
 		for _, other := range in.gors {
 			if other == g || other.status == gDone {
@@ -1676,21 +1882,52 @@ func (in *interp) tryChanSend(g *goroutine, ch *chanObj, val Value) (bool, error
 				merged.join(other.vc)
 				g.vc = merged.clone()
 				other.vc = merged.clone()
+				delivered := in.cloneValue(val, ch.elemType)
 				g.vc.inc(g.id)
 				other.vc.inc(other.id)
-				// Deliver directly by pushing into a 1-slot buffer so other's retry reads it.
-				ch.buf = append(ch.buf, chanSlot{val: in.cloneValue(val, ch.elemType), sendVC: g.vc.clone()})
+				other.hasPendingRecv = true
+				other.pendingRecvVal = delivered
+				other.pendingRecvOK = true
+				other.blockedChan = nil
 				other.status = gRunnable
 				in.record(EventSend, g.id, fmt.Sprintf("chan %d rendezvous", ch.id))
 				return true, nil
 			}
+			if other.status == gBlockedSelect && other.blockedStmt != nil {
+				for _, sc := range other.blockedSelectCases {
+					if sc.comm != nil && !sc.send && sc.ch == ch {
+						merged := g.vc.clone()
+						merged.join(other.vc)
+						g.vc = merged.clone()
+						other.vc = merged.clone()
+						delivered := in.cloneValue(val, ch.elemType)
+						g.vc.inc(g.id)
+						other.vc.inc(other.id)
+						selStmt := *other.blockedStmt
+						other.blockedSelectCases = nil
+						other.blockedStmt = nil
+						if ofr := other.currentFrame(); ofr != nil {
+							if err := in.commitSelectRecv(other, ofr, selStmt, sc, delivered, true); err != nil {
+								return false, err
+							}
+						}
+						other.status = gRunnable
+						in.record(EventSend, g.id, fmt.Sprintf("chan %d select rendezvous", ch.id))
+						return true, nil
+					}
+				}
+			}
 		}
 	}
 	if ch.cap > 0 && len(ch.buf) < ch.cap {
-		if ch.recvVC != nil {
-			g.vc.join(ch.recvVC)
+		if len(ch.recvVCs) == ch.cap {
+			if rv := ch.recvVCs[int(ch.sendCount%uint64(ch.cap))]; rv != nil {
+				g.vc.join(rv)
+			}
 		}
-		ch.buf = append(ch.buf, chanSlot{val: in.cloneValue(val, ch.elemType), sendVC: g.vc.clone()})
+		ch.sendCount++
+		sendVC := g.vc.clone()
+		ch.buf = append(ch.buf, chanSlot{val: in.cloneValue(val, ch.elemType), sendVC: sendVC})
 		g.vc.inc(g.id)
 		in.record(EventSend, g.id, fmt.Sprintf("chan %d buf", ch.id))
 		return true, nil
@@ -1703,7 +1940,10 @@ func (in *interp) tryChanRecv(g *goroutine, ch *chanObj) (Value, bool, error) {
 		slot := ch.buf[0]
 		ch.buf = ch.buf[1:]
 		g.vc.join(slot.sendVC)
-		ch.recvVC = g.vc.clone()
+		if ch.cap > 0 && len(ch.recvVCs) == ch.cap {
+			ch.recvVCs[int(ch.recvCount%uint64(ch.cap))] = g.vc.clone()
+		}
+		ch.recvCount++
 		g.vc.inc(g.id)
 		in.record(EventRecv, g.id, fmt.Sprintf("chan %d", ch.id))
 		return slot.val, true, nil
@@ -1719,9 +1959,9 @@ func (in *interp) tryChanRecv(g *goroutine, ch *chanObj) (Value, bool, error) {
 				merged.join(other.vc)
 				g.vc = merged.clone()
 				other.vc = merged.clone()
+				val := in.cloneValue(other.blockedVal, ch.elemType)
 				g.vc.inc(g.id)
 				other.vc.inc(other.id)
-				val := in.cloneValue(other.blockedVal, ch.elemType)
 				// Mark sender's send statement complete and wake it.
 				if ofr := other.currentFrame(); ofr != nil {
 					in.popTopStmt(ofr)
@@ -1732,6 +1972,28 @@ func (in *interp) tryChanRecv(g *goroutine, ch *chanObj) (Value, bool, error) {
 				other.status = gRunnable
 				in.record(EventRecv, g.id, fmt.Sprintf("chan %d rendezvous", ch.id))
 				return val, true, nil
+			}
+			if other.status == gBlockedSelect && other.blockedStmt != nil {
+				for _, sc := range other.blockedSelectCases {
+					if sc.comm != nil && sc.send && sc.ch == ch {
+						merged := g.vc.clone()
+						merged.join(other.vc)
+						g.vc = merged.clone()
+						other.vc = merged.clone()
+						val := in.cloneValue(sc.val, ch.elemType)
+						g.vc.inc(g.id)
+						other.vc.inc(other.id)
+						selStmt := *other.blockedStmt
+						other.blockedSelectCases = nil
+						other.blockedStmt = nil
+						if ofr := other.currentFrame(); ofr != nil {
+							in.commitSelectSendDone(other, ofr, selStmt, sc)
+						}
+						other.status = gRunnable
+						in.record(EventRecv, g.id, fmt.Sprintf("chan %d select rendezvous", ch.id))
+						return val, true, nil
+					}
+				}
 			}
 		}
 	}
@@ -1781,6 +2043,21 @@ func (in *interp) evalAddr(g *goroutine, fr *frame, e coreir.Expr) (*cell, error
 		return c, nil
 
 	case coreir.ExprIndex:
+		if resolveType(in.prog, e.X.Type).Kind == coreir.TypeArray {
+			baseCell, err := in.evalAddr(g, fr, *e.X)
+			if err != nil {
+				return nil, err
+			}
+			iv, err := in.evalExpr(g, fr, *e.Index)
+			if err != nil {
+				return nil, err
+			}
+			idx := int(iv.asSigned())
+			if baseCell.val.Kind != ValArray || baseCell.val.Array == nil || idx < 0 || idx >= len(baseCell.val.Array.elems) {
+				return nil, in.raisePanic(g, fr, StringValue("runtime error: index out of range"))
+			}
+			return baseCell.val.Array.elems[idx], nil
+		}
 		xv, err := in.evalExpr(g, fr, *e.X)
 		if err != nil {
 			return nil, err
@@ -2450,7 +2727,11 @@ func (in *interp) evalConv(g *goroutine, fr *frame, e coreir.Expr) ([]Value, err
 		}
 		bs := make([]byte, xv.Slice.len)
 		for i := 0; i < xv.Slice.len; i++ {
-			bs[i] = byte(xv.Slice.buf.elems[xv.Slice.off+i].val.asUnsigned())
+			bv, err := in.readCell(g, xv.Slice.buf.elems[xv.Slice.off+i])
+			if err != nil {
+				return nil, err
+			}
+			bs[i] = byte(bv.asUnsigned())
 		}
 		return []Value{StringValue(string(bs))}, nil
 	case "RUNESTR":
@@ -2651,7 +2932,11 @@ func (in *interp) evalMake(g *goroutine, fr *frame, e coreir.Expr) ([]Value, err
 		if rt.Elem != nil {
 			et = *rt.Elem
 		}
-		v = Value{Kind: ValChan, Type: e.Type, Chan: &chanObj{id: in.allocID(), elemType: et, cap: capacity}}
+		var recvVCs []vectorClock
+		if capacity > 0 {
+			recvVCs = make([]vectorClock, capacity)
+		}
+		v = Value{Kind: ValChan, Type: e.Type, Chan: &chanObj{id: in.allocID(), elemType: et, cap: capacity, recvVCs: recvVCs}}
 
 	default:
 		return nil, fmt.Errorf("interp: unsupported make type %s", e.Type.String())
@@ -2931,17 +3216,29 @@ func (in *interp) evalRecv(g *goroutine, fr *frame, e coreir.Expr) ([]Value, err
 	}
 	if chVal.Chan == nil {
 		g.status = gBlockedChan
+		g.blockedChan = nil
 		return nil, errSuspend
 	}
-	val, ok, err := in.tryChanRecv(g, chVal.Chan)
-	if err != nil {
-		return nil, err
-	}
-	if !ok && !chVal.Chan.closed {
-		g.status = gBlockedChan
-		g.blockedChan = chVal.Chan
-		g.blockedSend = false
-		return nil, errSuspend
+	var val Value
+	var ok bool
+	if g.hasPendingRecv {
+		val = g.pendingRecvVal
+		ok = g.pendingRecvOK
+		g.hasPendingRecv = false
+		g.pendingRecvVal = Value{}
+		g.pendingRecvOK = false
+		in.record(EventRecv, g.id, fmt.Sprintf("chan %d rendezvous", chVal.Chan.id))
+	} else {
+		val, ok, err = in.tryChanRecv(g, chVal.Chan)
+		if err != nil {
+			return nil, err
+		}
+		if !ok && !chVal.Chan.closed {
+			g.status = gBlockedChan
+			g.blockedChan = chVal.Chan
+			g.blockedSend = false
+			return nil, errSuspend
+		}
 	}
 	res := []Value{val, BoolValue(ok)}
 	fr.memo = append(fr.memo, memoEntry{vals: res})
@@ -3066,8 +3363,8 @@ func (in *interp) pushCallFrame(g *goroutine, fnVal Value, args []Value, onRetur
 			Body: []coreir.Stmt{},
 		}
 		fr := in.makeFrame(synth, nil, nil, onReturn)
-		in.execBuiltinDirect(g, name, args)
 		g.frames = append(g.frames, fr)
+		in.execBuiltinDirect(g, fr, name, args)
 		return fr, nil
 	}
 
@@ -3097,7 +3394,11 @@ func (in *interp) pushCallFrame(g *goroutine, fnVal Value, args []Value, onRetur
 			elemT := callArgs[0].Type
 			callArgs[0] = Value{Kind: ValPtr, Type: coreir.Type{Kind: coreir.TypePtr, Elem: &elemT}, Ptr: c}
 		} else if !wantsPtr && callArgs[0].Kind == ValPtr && callArgs[0].Ptr != nil {
-			callArgs[0] = in.cloneValue(callArgs[0].Ptr.val, callArgs[0].Ptr.typ)
+			rv, err := in.readCell(g, callArgs[0].Ptr)
+			if err != nil {
+				return nil, err
+			}
+			callArgs[0] = rv
 		}
 	}
 	fr := in.makeFrame(fn, callArgs, fv.env, onReturn)
@@ -3105,12 +3406,34 @@ func (in *interp) pushCallFrame(g *goroutine, fnVal Value, args []Value, onRetur
 	return fr, nil
 }
 
-func (in *interp) execBuiltinDirect(g *goroutine, name string, args []Value) {
+func (in *interp) execBuiltinDirect(g *goroutine, fr *frame, name string, args []Value) {
 	switch name {
 	case "print":
 		in.record(EventPrint, g.id, joinPrint(args, "", false))
 	case "println":
 		in.record(EventPrint, g.id, joinPrint(args, " ", true))
+	case "close":
+		if len(args) == 0 || args[0].Chan == nil {
+			_ = in.raisePanic(g, fr, StringValue("close of nil channel"))
+			return
+		}
+		ch := args[0].Chan
+		if ch.closed {
+			_ = in.raisePanic(g, fr, StringValue("close of closed channel"))
+			return
+		}
+		ch.closed = true
+		ch.closeVC = g.vc.clone()
+		g.vc.inc(g.id)
+		in.record(EventClose, g.id, fmt.Sprintf("chan %d", ch.id))
+	case "panic":
+		var pv Value
+		if len(args) > 0 {
+			pv = args[0]
+		}
+		_ = in.raisePanic(g, fr, pv)
+	case "recover":
+		_, _ = in.evalRecover(g, fr)
 	}
 }
 
@@ -3284,8 +3607,12 @@ func (in *interp) evalBuiltin(g *goroutine, fr *frame, e coreir.Expr) ([]Value, 
 			}
 			buf := &sliceBuf{id: in.allocID(), elems: make([]*cell, newCap)}
 			for i := 0; i < cur.len; i++ {
+				ev, err := in.readCell(g, cur.buf.elems[cur.off+i])
+				if err != nil {
+					return nil, err
+				}
 				c := in.newCell(et, "")
-				c.val = in.cloneValue(cur.buf.elems[cur.off+i].val, et)
+				c.val = ev
 				buf.elems[i] = c
 			}
 			for i := cur.len; i < newCap; i++ {
@@ -3400,10 +3727,17 @@ func (in *interp) evalMutexOp(g *goroutine, fr *frame, e coreir.Expr, lock bool)
 	if muDirect != nil {
 		return in.doMutexOp(g, fr, muDirect, lock)
 	}
-	if muCell == nil || muCell.val.Kind != ValMutex || muCell.val.Mutex == nil {
+	if muCell == nil {
 		return nil, in.raisePanic(g, fr, StringValue("runtime error: invalid mutex pointer"))
 	}
-	return in.doMutexOp(g, fr, muCell.val.Mutex, lock)
+	mv, err := in.readCell(g, muCell)
+	if err != nil {
+		return nil, err
+	}
+	if mv.Kind != ValMutex || mv.Mutex == nil {
+		return nil, in.raisePanic(g, fr, StringValue("runtime error: invalid mutex pointer"))
+	}
+	return in.doMutexOp(g, fr, mv.Mutex, lock)
 }
 
 func (in *interp) doMutexOp(g *goroutine, fr *frame, mu *mutexObj, lock bool) ([]Value, error) {
