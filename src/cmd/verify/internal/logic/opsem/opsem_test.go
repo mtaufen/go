@@ -1011,4 +1011,46 @@ func TestRound2Fixes(t *testing.T) {
 	if !strings.Contains(s, "("+opsem.StmtAssign+" (("+opsem.ExprGlobal) || !strings.Contains(s, "("+opsem.ExprIdent+" ") {
 		t.Fatalf("expected StmtAssign with ExprGlobal LHS and ExprIdent RHS, got %s", s)
 	}
+
+	// 5. StepAssignLocal reading a global from fresh vc=[] ticks vc to {0:1}, records AccRead with time=1,
+	// and a subsequent unsynchronized write by thread 1 triggers HasRaceEq ... true (and Config.ub).
+	val1 := apps(kernel.Const(opsem.ValInt), bv1, mkBool(false))
+	gHeapWith0 := mkList(apps(kernel.Const(opsem.ProdType), natTy, valTy), mkPair(natTy, valTy, mkNat(0), val1))
+	locT0Fresh := apps(kernel.Const(opsem.LocalStateMk), emptyHeap, emptyDefers, noPanic, emptyVC)
+	vcT0Ticked := mkVC([2]int{0, 1})
+	acc0Rd1 := apps(kernel.Const(opsem.AccessMk), mkNat(0), mkNat(0), kernel.Const(opsem.AccRead), mkNat(1))
+	pendingAfterRd := mkList(accTy, acc0Rd1)
+	lhAfterRd := mkList(apps(kernel.Const(opsem.ProdType), natTy, valTy), mkPair(natTy, valTy, mkNat(9), val1))
+	gBeforeRd := apps(kernel.Const(opsem.GlobalStateMk), gHeapWith0, emptyMutexes, emptyChans, emptyAtomicVC, kernel.App(kernel.Const(opsem.ListNil), accTy), mkNat(1))
+	gAfterRd := apps(kernel.Const(opsem.GlobalStateMk), gHeapWith0, emptyMutexes, emptyChans, emptyAtomicVC, pendingAfterRd, mkNat(1))
+	assignFromGlobal := apps(kernel.Const(opsem.StmtAssign), apps(kernel.Const(opsem.ExprIdent), mkNat(9), u8IRTy), gExpr)
+	if _, err := env.Prove("assign_local_global_read_ticks_vc",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), assignFromGlobal, locT0Fresh, gBeforeRd),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip),
+				apps(kernel.Const(opsem.LocalStateMk), lhAfterRd, emptyDefers, noPanic, vcT0Ticked),
+				gAfterRd)),
+		apps(kernel.Const(opsem.StepAssignLocal),
+			p0, mkNat(0), mkNat(9), u8IRTy, gExpr, val1,
+			emptyHeap, lhAfterRd, emptyDefers, noPanic, emptyVC, vcT0Ticked,
+			gHeapWith0, emptyMutexes, emptyChans, emptyAtomicVC, kernel.App(kernel.Const(opsem.ListNil), accTy), pendingAfterRd, mkNat(1),
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceGlobal),
+				kernel.App(kernel.Const(opsem.ListNil), accTy), vcT0Ticked, mkNat(0), mkNat(0), u8IRTy, mkNat(1),
+				apps(kernel.Const(opsem.VCGetEqMk), vcT0Ticked, mkNat(0)),
+				apps(kernel.Const(opsem.HasRaceEqNil), vcT0Ticked, acc0Rd1)),
+			apps(kernel.Const(opsem.EvalEqGlobal), emptyHeap, gHeapWith0, mkNat(0), u8IRTy),
+			apps(kernel.Const(opsem.HeapWriteEqMk), emptyHeap, mkNat(9), val1),
+		)); err != nil {
+		t.Fatalf("StepAssignLocal ticked vc proof failed: %v", err)
+	}
+	// Thread 1 unsynchronized write races against recorded acc0Rd1 (time=1 > vc1[0]=0).
+	if _, err := env.Prove("recorded_read_triggers_write_race",
+		apps(kernel.Const(opsem.HasRaceEq), pendingAfterRd, vc1Tick, acc1AtWr, mkBool(true)),
+		apps(kernel.Const(opsem.HasRaceEqCons),
+			acc0Rd1, kernel.App(kernel.Const(opsem.ListNil), accTy), vc1Tick, acc1AtWr, mkBool(true), mkBool(false),
+			mkConflictProof(vc1Tick, 0, 0, opsem.AccRead, 1, 1, 0, opsem.AccAtomicWrite, 1, true, false, 0, true),
+			apps(kernel.Const(opsem.HasRaceEqNil), vc1Tick, acc1AtWr))); err != nil {
+		t.Fatalf("recorded read triggering write race failed: %v", err)
+	}
 }

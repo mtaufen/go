@@ -2723,11 +2723,12 @@ func registerStepRelations(env *kernel.Env) error {
 		// and checks/records global reads inside rhs via NoExprGlobalRace.
 		{Name: StepAssignLocal, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"rhs", exprTy}, {"v", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
 			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
-				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc"), v("tid"), v("rhs"), v("ps'")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("rhs"), v("ps'")),
 				evalW(v("lh"), v("gh"), v("rhs"), kSome(valTy, v("v"))),
 				kApps(kConst(HeapWriteEq), v("lh"), v("id"), v("v"), v("lh'")),
 			}, step(v("p"), v("tid"),
@@ -2735,7 +2736,7 @@ func registerStepRelations(env *kernel.Env) error {
 					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
 					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc")),
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
 					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
 		})},
 		{Name: StepAssignLocalRace, Type: forall([]bnd{
@@ -2827,27 +2828,29 @@ func registerStepRelations(env *kernel.Env) error {
 		// stepIfTrue / stepIfFalse / stepIfExprRace
 		{Name: StepIfTrue, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
 			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
-				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc"), v("tid"), v("c"), v("ps'")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
 				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(ValBool), kConst(BoolTrue)))),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtIf), v("c"), v("s1"), v("s2")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
-				runCfg(v("s1"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
+				runCfg(v("s1"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
 		})},
 		{Name: StepIfFalse, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
 			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
-				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc"), v("tid"), v("c"), v("ps'")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
 				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(ValBool), kConst(BoolFalse)))),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtIf), v("c"), v("s1"), v("s2")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
-				runCfg(v("s2"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
+				runCfg(v("s2"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
 		})},
 		{Name: StepIfExprRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy}, {"l", locTy}, {"g", gTy},
