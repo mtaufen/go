@@ -8,9 +8,6 @@ import (
 	"github.com/mtaufen/go-verify/proof"
 )
 
-
-}
-
 func (c *rbCtx) buildEmitAll(
 	entryID int,
 	prop proof.Term,
