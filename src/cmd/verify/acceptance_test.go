@@ -761,15 +761,34 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 			if name, ok := constName(progHead); !ok || name != opsem.ProgramMk || len(progArgs) != 3 {
 				t.Fatalf("unexpected __target_program head: %v (args=%d)", progHead, len(progArgs))
 			}
+			type funcInfo struct {
+				params []int
+				locals []int
+				body   kernel.Term
+			}
 			funcTerms := decodeListTerms(progArgs[2])
 			progFuncs := make(map[int]kernel.Term, len(funcTerms))
+			progFuncInfos := make(map[int]funcInfo, len(funcTerms))
 			for _, ft := range funcTerms {
 				fh, fa := unfoldApps(ft)
 				if name, ok := constName(fh); !ok || name != opsem.FuncMk || len(fa) != 5 {
 					continue
 				}
 				if id, ok := decodeNatTerm(fa[0]); ok {
-					progFuncs[id] = fa[4] // body
+					var info funcInfo
+					for _, pt := range decodeListTerms(fa[1]) {
+						if pid, ok := decodeNatTerm(pt); ok {
+							info.params = append(info.params, pid)
+						}
+					}
+					for _, lt := range decodeListTerms(fa[2]) {
+						if lid, ok := decodeNatTerm(lt); ok {
+							info.locals = append(info.locals, lid)
+						}
+					}
+					info.body = fa[4]
+					progFuncs[id] = fa[4]
+					progFuncInfos[id] = info
 				}
 			}
 
@@ -783,7 +802,15 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 			exprInvalid := 0
 			typeInvalid := 0
 
-			for fid, body := range progFuncs {
+			for fid, info := range progFuncInfos {
+				body := info.body
+				bound := make(map[int]bool, len(info.params)+len(info.locals))
+				for _, pid := range info.params {
+					bound[pid] = true
+				}
+				for _, lid := range info.locals {
+					bound[lid] = true
+				}
 				walkTerm(body, func(tm kernel.Term) {
 					h, a := unfoldApps(tm)
 					name, ok := constName(h)
@@ -796,11 +823,88 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 					case opsem.TypeInvalid:
 						typeInvalid++
 					case opsem.StmtAssert:
-						assertCount[fid]++
+						if len(a) == 1 {
+							assertCount[fid]++
+						}
 					case opsem.StmtObserve:
-						observeCount[fid]++
+						if len(a) == 1 {
+							observeCount[fid]++
+						}
+					case opsem.StmtDecl:
+						if len(a) == 3 {
+							if dst, ok := decodeNatTerm(a[0]); ok {
+								bound[dst] = true
+							}
+						}
+					case opsem.StmtRecvOk:
+						if len(a) == 3 {
+							if vdst, ok := decodeNatTerm(a[0]); ok {
+								bound[vdst] = true
+							}
+							if odst, ok := decodeNatTerm(a[1]); ok {
+								bound[odst] = true
+							}
+						}
+					case opsem.StmtAllocStruct, opsem.StmtLen:
+						if len(a) == 2 {
+							if dst, ok := decodeNatTerm(a[0]); ok {
+								bound[dst] = true
+							}
+						}
+					case opsem.StmtMakeSlice:
+						if len(a) == 3 {
+							if dst, ok := decodeNatTerm(a[0]); ok {
+								bound[dst] = true
+							}
+						}
+					case opsem.StmtAtomicLoad:
+						if len(a) == 2 {
+							if dst, ok := decodeNatTerm(a[0]); ok {
+								bound[dst] = true
+							}
+						}
+					case opsem.StmtAtomicAdd, opsem.StmtAtomicLoadPtr:
+						if len(a) == 3 {
+							if dst, ok := decodeNatTerm(a[0]); ok {
+								bound[dst] = true
+							}
+						}
+					case opsem.StmtAtomicAddPtr, opsem.StmtAtomicCAS:
+						if len(a) == 4 {
+							if dst, ok := decodeNatTerm(a[0]); ok {
+								bound[dst] = true
+							}
+						}
+					case opsem.StmtAssign:
+						if len(a) == 2 {
+							lh, la := unfoldApps(a[0])
+							if lname, ok := constName(lh); ok && lname == opsem.ExprIdent && len(la) == 2 {
+								if dst, ok := decodeNatTerm(la[0]); ok {
+									bound[dst] = true
+								}
+							}
+						}
+					case opsem.StmtSelect:
+						if len(a) == 1 {
+							for _, arm := range decodeListTerms(a[0]) {
+								ah, aa := unfoldApps(arm)
+								if aname, ok := constName(ah); ok && aname == "Prod.mk" && len(aa) == 4 {
+									ch, ca := unfoldApps(aa[2])
+									if cname, ok := constName(ch); ok && cname == opsem.CommRecv && len(ca) == 2 {
+										if dst, ok := decodeNatTerm(ca[1]); ok {
+											bound[dst] = true
+										}
+									}
+								}
+							}
+						}
 					case opsem.StmtCall:
 						if len(a) == 3 {
+							for _, dt := range decodeListTerms(a[0]) {
+								if dst, ok := decodeNatTerm(dt); ok {
+									bound[dst] = true
+								}
+							}
 							target, ok := decodeNatTerm(a[1])
 							if !ok || target == 0 {
 								t.Errorf("Stmt.call with zero/invalid funcId in %s (sym=%q)", tc.pkg, idToSym[fid])
@@ -837,6 +941,20 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 						}
 					}
 				})
+				// Verify every Expr.ident referenced in this function body is bound.
+				dangling := make(map[int]bool)
+				walkTerm(body, func(tm kernel.Term) {
+					h, a := unfoldApps(tm)
+					if name, ok := constName(h); ok && name == opsem.ExprIdent && len(a) == 2 {
+						if id, ok := decodeNatTerm(a[0]); ok && !bound[id] {
+							dangling[id] = true
+						}
+					}
+				})
+				for id := range dangling {
+					t.Errorf("dangling unbound local Expr.ident(%d) in %s func id=%d (%s); bound=%v",
+						id, tc.pkg, fid, idToSym[fid], bound)
+				}
 			}
 
 			if exprInvalid > 0 {

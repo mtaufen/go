@@ -2464,5 +2464,189 @@ func mkBitsAddRelProof(t *testing.T, env *kernel.Env, bvA, bvB, bvR kernel.Term)
 	return cur
 }
 
+func TestEmbedProgramLocalNameVsSym(t *testing.T) {
+	env := kernel.NewEnv()
+	if err := opsem.Register(env); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	intTy := coreir.Type{Kind: coreir.TypeInt64, Bits: 64, Signed: true}
+	prog := &coreir.Program{
+		PkgPath: "example.com/pkg",
+		PtrSize: 8,
+		Globals: map[string]coreir.Global{
+			"example.com/pkg.g": {Sym: "example.com/pkg.g", Name: "g", Type: intTy},
+		},
+		Funcs: map[string]*coreir.Func{
+			"example.com/pkg.f": {
+				Sym:  "example.com/pkg.f",
+				Name: "f",
+				Params: []coreir.Var{
+					{Name: "n", Type: intTy},
+				},
+				Locals: []coreir.Var{
+					{Name: "tmp", Type: intTy},
+				},
+				Body: []coreir.Stmt{
+					{
+						Kind: coreir.StmtAssign,
+						Lhs:  []coreir.Expr{{Kind: coreir.ExprIdent, Name: "tmp", Sym: "example.com/pkg.tmp", Type: intTy}},
+						Rhs: []coreir.Expr{{
+							Kind: coreir.ExprBinary,
+							Op:   "+",
+							Type: intTy,
+							X:    &coreir.Expr{Kind: coreir.ExprIdent, Name: "n", Sym: "example.com/pkg.n", Type: intTy},
+							Y:    &coreir.Expr{Kind: coreir.ExprIdent, Name: "g", Sym: "example.com/pkg.g", Type: intTy},
+						}},
+					},
+					{
+						Kind: coreir.StmtReturn,
+						Results: []coreir.Expr{
+							{Kind: coreir.ExprIdent, Name: "tmp", Sym: "example.com/pkg.tmp", Type: intTy},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	term, err := opsem.EmbedProgram(env, prog)
+	if err != nil {
+		t.Fatalf("EmbedProgram: %v", err)
+	}
+
+	unfold := func(tm kernel.Term) (string, []kernel.Term) {
+		var args []kernel.Term
+		cur := tm
+		for {
+			app, ok := cur.(kernel.AppTerm)
+			if !ok {
+				break
+			}
+			args = append(args, app.Arg)
+			cur = app.Fn
+		}
+		for i, j := 0, len(args)-1; i < j; i, j = i+1, j-1 {
+			args[i], args[j] = args[j], args[i]
+		}
+		c, ok := cur.(kernel.ConstTerm)
+		if !ok {
+			return "", args
+		}
+		return c.Name, args
+	}
+	natVal := func(tm kernel.Term) (int, bool) {
+		n := 0
+		cur := tm
+		for {
+			if c, ok := cur.(kernel.ConstTerm); ok && c.Name == opsem.NatZero {
+				return n, true
+			}
+			app, ok := cur.(kernel.AppTerm)
+			if !ok {
+				return 0, false
+			}
+			fn, ok := app.Fn.(kernel.ConstTerm)
+			if !ok || fn.Name != opsem.NatSucc {
+				return 0, false
+			}
+			n++
+			cur = app.Arg
+		}
+	}
+	listItems := func(tm kernel.Term) []kernel.Term {
+		var out []kernel.Term
+		cur := tm
+		for {
+			h, a := unfold(cur)
+			if h == "List.cons" && len(a) == 3 {
+				out = append(out, a[1])
+				cur = a[2]
+				continue
+			}
+			return out
+		}
+	}
+	var walk func(kernel.Term, func(kernel.Term))
+	walk = func(tm kernel.Term, fn func(kernel.Term)) {
+		fn(tm)
+		switch x := tm.(type) {
+		case kernel.AppTerm:
+			walk(x.Fn, fn)
+			walk(x.Arg, fn)
+		case kernel.LamTerm:
+			walk(x.Type, fn)
+			walk(x.Body, fn)
+		case kernel.PiTerm:
+			walk(x.Type, fn)
+			walk(x.Body, fn)
+		case kernel.LetTerm:
+			walk(x.Type, fn)
+			walk(x.Val, fn)
+			walk(x.Body, fn)
+		}
+	}
+
+	ph, pa := unfold(term)
+	if ph != opsem.ProgramMk || len(pa) != 3 {
+		t.Fatalf("unexpected program term head=%q args=%d", ph, len(pa))
+	}
+	globals := listItems(pa[1])
+	if len(globals) != 1 {
+		t.Fatalf("expected 1 global, got %d", len(globals))
+	}
+	_, ga := unfold(globals[0])
+	globalID, ok := natVal(ga[0])
+	if !ok {
+		t.Fatalf("bad global ID")
+	}
+
+	funcs := listItems(pa[2])
+	if len(funcs) != 1 {
+		t.Fatalf("expected 1 func, got %d", len(funcs))
+	}
+	_, fa := unfold(funcs[0])
+	params := listItems(fa[1])
+	locals := listItems(fa[2])
+	if len(params) != 1 || len(locals) != 1 {
+		t.Fatalf("expected 1 param & 1 local, got %d & %d", len(params), len(locals))
+	}
+	paramID, _ := natVal(params[0])
+	localID, _ := natVal(locals[0])
+
+	seenIdent := make(map[int]int)
+	seenGlobal := make(map[int]int)
+	walk(fa[4], func(tm kernel.Term) {
+		h, a := unfold(tm)
+		if h == opsem.ExprIdent && len(a) == 2 {
+			if id, ok := natVal(a[0]); ok {
+				seenIdent[id]++
+			}
+		}
+		if h == opsem.ExprGlobal && len(a) == 2 {
+			if id, ok := natVal(a[0]); ok {
+				seenGlobal[id]++
+			}
+		}
+	})
+
+	if seenIdent[paramID] == 0 {
+		t.Fatalf("body never references param ID %d; seenIdent=%v", paramID, seenIdent)
+	}
+	if seenIdent[localID] == 0 {
+		t.Fatalf("body never references local ID %d; seenIdent=%v", localID, seenIdent)
+	}
+	for id := range seenIdent {
+		if id != paramID && id != localID {
+			t.Fatalf("body references unbound local ID %d (param=%d, local=%d, global=%d)", id, paramID, localID, globalID)
+		}
+	}
+	if seenGlobal[globalID] != 1 {
+		t.Fatalf("expected global ID %d referenced once; seenGlobal=%v", globalID, seenGlobal)
+	}
+	if globalID == paramID || globalID == localID {
+		t.Fatalf("global ID %d collided with local ID (param=%d, local=%d)", globalID, paramID, localID)
+	}
+}
+
 
 

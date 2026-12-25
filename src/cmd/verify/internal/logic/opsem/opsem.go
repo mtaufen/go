@@ -5541,6 +5541,20 @@ func (e *embedder) isGlobal(ex *coreir.Expr) bool {
 	return ex.Name != "" && e.globals[ex.Name]
 }
 
+func (e *embedder) identID(ex *coreir.Expr) int {
+	if ex == nil {
+		return 0
+	}
+	if e.isGlobal(ex) {
+		return e.intern(firstNonEmpty(ex.Sym, ex.Name))
+	}
+	return e.intern(firstNonEmpty(ex.Name, ex.Sym))
+}
+
+func (e *embedder) isBlankIdent(ex *coreir.Expr) bool {
+	return ex != nil && ex.Kind == coreir.ExprIdent && ex.Name == "_"
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v != "" {
@@ -5827,11 +5841,10 @@ func (e *embedder) embedExpr(ex *coreir.Expr) kernel.Term {
 	}
 	switch ex.Kind {
 	case coreir.ExprIdent:
-		sym := firstNonEmpty(ex.Sym, ex.Name)
 		if e.isGlobal(ex) {
-			return kApps(kConst(ExprGlobal), kNat(e.intern(sym)), e.embedType(ex.Type))
+			return kApps(kConst(ExprGlobal), kNat(e.identID(ex)), e.embedType(ex.Type))
 		}
-		return kApps(kConst(ExprIdent), kNat(e.intern(sym)), e.embedType(ex.Type))
+		return kApps(kConst(ExprIdent), kNat(e.identID(ex)), e.embedType(ex.Type))
 	case coreir.ExprLit:
 		return kernel.App(kConst(ExprLit), e.embedLit(ex.Lit, ex.Type))
 	case coreir.ExprNil:
@@ -6028,11 +6041,10 @@ func (e *embedder) embedExprANF(ex *coreir.Expr) ([]kernel.Term, kernel.Term) {
 	}
 	switch ex.Kind {
 	case coreir.ExprIdent:
-		sym := firstNonEmpty(ex.Sym, ex.Name)
 		if e.isGlobal(ex) {
-			return prefix, kApps(kConst(ExprGlobal), kNat(e.intern(sym)), e.embedType(ex.Type))
+			return prefix, kApps(kConst(ExprGlobal), kNat(e.identID(ex)), e.embedType(ex.Type))
 		}
-		return prefix, kApps(kConst(ExprIdent), kNat(e.intern(sym)), e.embedType(ex.Type))
+		return prefix, kApps(kConst(ExprIdent), kNat(e.identID(ex)), e.embedType(ex.Type))
 	case coreir.ExprLit:
 		return prefix, kernel.App(kConst(ExprLit), e.embedLit(ex.Lit, ex.Type))
 	case coreir.ExprNil:
@@ -6290,10 +6302,10 @@ func (e *embedder) embedAssignPair(lhs, rhs *coreir.Expr) []kernel.Term {
 	// Direct call returning single value into local variable.
 	if rhs.Kind == coreir.ExprCall && lhs.Kind == coreir.ExprIdent && !e.isGlobal(lhs) {
 		lhsID := func() int {
-			if lhs.Name == "_" && lhs.Sym == "" {
+			if e.isBlankIdent(lhs) {
 				return e.freshDiscardID()
 			}
-			return e.intern(firstNonEmpty(lhs.Sym, lhs.Name))
+			return e.identID(lhs)
 		}
 		if rhs.CallKind == coreir.CallBuiltin && rhs.CalleeSym == "len" && len(rhs.Args) >= 1 {
 			ap, as := e.embedExprANF(&rhs.Args[0])
@@ -6336,7 +6348,7 @@ func (e *embedder) embedAssignPair(lhs, rhs *coreir.Expr) []kernel.Term {
 	}
 	// MakeChan directly into local variable (StepMakeChan matches StmtAssign ident makeChan).
 	if rhs.Kind == coreir.ExprMake && rhs.Type.Kind == coreir.TypeChan && lhs.Kind == coreir.ExprIdent && !e.isGlobal(lhs) {
-		lhsTerm := kApps(kConst(ExprIdent), kNat(e.intern(firstNonEmpty(lhs.Sym, lhs.Name))), e.embedType(lhs.Type))
+		lhsTerm := kApps(kConst(ExprIdent), kNat(e.identID(lhs)), e.embedType(lhs.Type))
 		out = append(out, kApps(kConst(StmtAssign), lhsTerm, e.embedExpr(rhs)))
 		return out
 	}
@@ -6344,13 +6356,13 @@ func (e *embedder) embedAssignPair(lhs, rhs *coreir.Expr) []kernel.Term {
 	if rhs.Kind == coreir.ExprRecv && lhs.Kind == coreir.ExprIdent && !e.isGlobal(lhs) {
 		cp, cs := e.embedExprANF(rhs.X)
 		out = append(out, cp...)
-		lhsTerm := kApps(kConst(ExprIdent), kNat(e.intern(firstNonEmpty(lhs.Sym, lhs.Name))), e.embedType(lhs.Type))
+		lhsTerm := kApps(kConst(ExprIdent), kNat(e.identID(lhs)), e.embedType(lhs.Type))
 		out = append(out, kApps(kConst(StmtAssign), lhsTerm, kernel.App(kConst(ExprRecv), cs)))
 		return out
 	}
 	// Field/index read directly into local variable (StepReadFieldOK / StepReadIndexOK).
 	if lhs.Kind == coreir.ExprIdent && !e.isGlobal(lhs) {
-		lhsTerm := kApps(kConst(ExprIdent), kNat(e.intern(firstNonEmpty(lhs.Sym, lhs.Name))), e.embedType(lhs.Type))
+		lhsTerm := kApps(kConst(ExprIdent), kNat(e.identID(lhs)), e.embedType(lhs.Type))
 		if rhs.Kind == coreir.ExprSelector {
 			bp, bs := e.embedExprANF(rhs.X)
 			out = append(out, bp...)
@@ -6387,15 +6399,14 @@ func (e *embedder) embedAssignPair(lhs, rhs *coreir.Expr) []kernel.Term {
 		out = append(out, kApps(kConst(StmtAssign), kApps(kConst(ExprIndex), bs, is), rs))
 	default:
 		out = append(out, rp...)
-		if lhs.Kind == coreir.ExprIdent && lhs.Name == "_" {
+		if e.isBlankIdent(lhs) {
 			return out
 		}
-		sym := firstNonEmpty(lhs.Sym, lhs.Name)
 		var lhsTerm kernel.Term
 		if e.isGlobal(lhs) {
-			lhsTerm = kApps(kConst(ExprGlobal), kNat(e.intern(sym)), e.embedType(lhs.Type))
+			lhsTerm = kApps(kConst(ExprGlobal), kNat(e.identID(lhs)), e.embedType(lhs.Type))
 		} else {
-			lhsTerm = kApps(kConst(ExprIdent), kNat(e.intern(sym)), e.embedType(lhs.Type))
+			lhsTerm = kApps(kConst(ExprIdent), kNat(e.identID(lhs)), e.embedType(lhs.Type))
 		}
 		out = append(out, kApps(kConst(StmtAssign), lhsTerm, rs))
 	}
@@ -6445,10 +6456,10 @@ func (e *embedder) embedStmt(st coreir.Stmt) kernel.Term {
 				}
 				dsts := make([]kernel.Term, len(st.Lhs))
 				for i := range st.Lhs {
-					if st.Lhs[i].Kind == coreir.ExprIdent && st.Lhs[i].Name == "_" && st.Lhs[i].Sym == "" {
+					if e.isBlankIdent(&st.Lhs[i]) {
 						dsts[i] = kNat(e.freshDiscardID())
 					} else {
-						dsts[i] = kNat(e.intern(firstNonEmpty(st.Lhs[i].Sym, st.Lhs[i].Name)))
+						dsts[i] = kNat(e.identID(&st.Lhs[i]))
 					}
 				}
 				prefix = append(prefix, kApps(kConst(StmtCall), embedList(kConst(NatType), dsts), kNat(e.intern(sym)), embedList(kConst(ExprType), argTerms)))
@@ -6464,10 +6475,10 @@ func (e *embedder) embedStmt(st coreir.Stmt) kernel.Term {
 			cp, cs := e.embedExprANF(rhs.X)
 			prefix = append(prefix, cp...)
 			targetID := func(ex *coreir.Expr) int {
-				if ex.Kind == coreir.ExprIdent && ex.Name == "_" && ex.Sym == "" {
+				if e.isBlankIdent(ex) {
 					return e.freshDiscardID()
 				}
-				return e.intern(firstNonEmpty(ex.Sym, ex.Name))
+				return e.identID(ex)
 			}
 			valDst := targetID(&st.Lhs[0])
 			okDst := targetID(&st.Lhs[1])
@@ -6647,7 +6658,11 @@ func (e *embedder) embedStmt(st coreir.Stmt) kernel.Term {
 				case coreir.StmtAssign:
 					dst := 0
 					if len(cc.Comm.Lhs) > 0 {
-						dst = e.intern(firstNonEmpty(cc.Comm.Lhs[0].Sym, cc.Comm.Lhs[0].Name))
+						if e.isBlankIdent(&cc.Comm.Lhs[0]) {
+							dst = e.freshDiscardID()
+						} else {
+							dst = e.identID(&cc.Comm.Lhs[0])
+						}
 					}
 					var ch *coreir.Expr
 					if len(cc.Comm.Rhs) > 0 && cc.Comm.Rhs[0].Kind == coreir.ExprRecv {
