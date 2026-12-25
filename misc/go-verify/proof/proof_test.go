@@ -130,6 +130,12 @@ func TestNamedBinderBuildersAndShadowing(t *testing.T) {
 	if !reflect.DeepEqual(s2.Var("x"), Var(1)) {
 		t.Fatalf("parent scope mutated: s2.Var(x) = %+v, want Var(1)", s2.Var("x"))
 	}
+	// nil receiver must preserve the first binding (depth: 1).
+	var nilScope *Scope
+	ns := nilScope.Bind("x").Bind("y")
+	if !reflect.DeepEqual(ns.Var("x"), Var(1)) || !reflect.DeepEqual(ns.Var("y"), Var(0)) {
+		t.Fatalf("nil Scope.Bind lookups wrong: x=%+v y=%+v, want Var(1) Var(0)", ns.Var("x"), ns.Var("y"))
+	}
 	func() {
 		defer func() {
 			if r := recover(); r == nil {

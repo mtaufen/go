@@ -190,7 +190,7 @@ func NewScope() *Scope {
 // Bind returns a child scope with name bound as the innermost variable (Var(0)).
 // The receiver scope is not modified.
 func (s *Scope) Bind(name string) *Scope {
-	d := 0
+	d := 1
 	if s != nil {
 		d = s.depth + 1
 	}
