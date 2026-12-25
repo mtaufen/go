@@ -4406,10 +4406,53 @@ func proveAdequacyTheorems(env *kernel.Env,
 	}
 
 	// Build SysStep.rec proof of AdequacyModular!
+	muMapTy := kList(kProd(natTy, kConst(opsem.MutexStateType)))
+	chMapTy := kList(kProd(natTy, kConst(opsem.ChanStateType)))
+	vcMapTy := kList(kProd(natTy, vcTy))
+	accListTy := kList(kConst(opsem.AccessType))
+	valListTy := kList(valTy)
+	mkG := func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term {
+		return kApps(kConst(opsem.GlobalStateMk), h, ms, cs, av, ps, na, obs)
+	}
+	invPendTy := func(I kernel.Term) kernel.Term {
+		return kPi("gh", heapTy, kPi("ms", muMapTy, kPi("cs", chMapTy, kPi("av", vcMapTy,
+			kPi("ps", accListTy, kPi("ps'", accListTy, kPi("na", natTy, kPi("obs", valListTy,
+				kernel.Arrow(
+					kernel.App(kShift(I, 8), mkG(kVar(7), kVar(6), kVar(5), kVar(4), kVar(3), kVar(1), kVar(0))),
+					kernel.App(kShift(I, 8), mkG(kVar(7), kVar(6), kVar(5), kVar(4), kVar(2), kVar(1), kVar(0))),
+				)))))))))
+	}
+	const spawnDRFDef = "CSL.SpawnDRF"
+	spawnDRFBody := kLam("c", sysCfgTy,
+		kApps(kConst(opsem.SysConfigRec, lOne),
+			kLam("_", sysCfgTy, tProp),
+			kLam("st", sysTy,
+				kApps(kConst(opsem.SysStateRec, lOne),
+					kLam("_", sysTy, tProp),
+					kLam("ts", kList(thTy), kLam("g", gTy,
+						kPi("tid", natTy, kPi("s", stmtTy, kPi("l", locTy, kPi("s'", stmtTy, kPi("fid", natTy, kPi("argEs", kList(exprTy),
+							kArrows(
+								kApps(kConst(opsem.ListIn), thTy, mkTh(kVar(5), kVar(4), kVar(3)), kVar(7)),
+								kApps(kConst(opsem.GoMatch), kVar(4), kVar(1), kVar(0), kVar(2)),
+								kNot(kApps(kConst(opsem.HasExprListGlobalRace), kernel.App(kConst(opsem.GlobalPending), kVar(6)), kernel.App(kConst(opsem.LocalVC), kVar(3)), kVar(5), kVar(0))),
+							))))))))),
+					kVar(0))),
+			kConst(opsem.TrueType),
+			kLam("_g", gTy, kConst(opsem.TrueType)),
+			kLam("_pv", valTy, kLam("_g", gTy, kConst(opsem.TrueType))),
+			kVar(0)))
+	if err := env.AddDef(spawnDRFDef, kernel.Arrow(sysCfgTy, tProp), spawnDRFBody, nil); err != nil {
+		return err
+	}
+	spawnDRF := func(c kernel.Term) kernel.Term {
+		return kernel.App(kConst(spawnDRFDef), c)
+	}
 	motive := kLam("p", progTy, kLam("c", sysCfgTy, kLam("c'", sysCfgTy,
 		kLam("_hs", kApps(kConst(opsem.SysStep), kVar(2), kVar(1), kVar(0)),
-			kPi("I", gPredTy, kernel.Arrow(
+			kPi("I", gPredTy, kArrows(
 				cfgSafe(kVar(4), kVar(0), kVar(3)),
+				invPendTy(kVar(0)),
+				spawnDRF(kVar(3)),
 				kApps(kConst(InvHolds), kVar(0), kVar(2)),
 			))),
 	)))
@@ -4425,15 +4468,17 @@ func proveAdequacyTheorems(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			ts := split(v("before"), mkTh(v("tid"), v("s"), v("l")), v("after"))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-				func() kernel.Term {
-					sh := 2
-					hIg := kAndLeft(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					hAll := kAndRight(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
-					hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
-					cNext := kApps(kConst(opsem.ConfigRunning), kShift(v("s'"), sh), kShift(v("l'"), sh), kShift(v("g'"), sh))
-					return useThSafe(kShift(v("p"), sh), kVar(1), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), cNext, hIg, kShift(p(0), sh), hTh)
-				}()))
+				kLam("_hp", invPendTy(kVar(1)),
+					kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+						func() kernel.Term {
+							sh := 4
+							hIg := kAndLeft(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							hAll := kAndRight(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
+							hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
+							cNext := kApps(kConst(opsem.ConfigRunning), kShift(v("s'"), sh), kShift(v("l'"), sh), kShift(v("g'"), sh))
+							return useThSafe(kShift(v("p"), sh), kVar(3), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), cNext, hIg, kShift(p(0), sh), hTh)
+						}()))))
 		}),
 		// 1 SysStepUB
 		lamForall([]bnd{
@@ -4446,14 +4491,16 @@ func proveAdequacyTheorems(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			ts := split(v("before"), mkTh(v("tid"), v("s"), v("l")), v("after"))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-				func() kernel.Term {
-					sh := 2
-					hIg := kAndLeft(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					hAll := kAndRight(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
-					hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
-					return useThSafe(kShift(v("p"), sh), kVar(1), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), kConst(opsem.ConfigUB), hIg, kShift(p(0), sh), hTh)
-				}()))
+				kLam("_hp", invPendTy(kVar(1)),
+					kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+						func() kernel.Term {
+							sh := 4
+							hIg := kAndLeft(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							hAll := kAndRight(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
+							hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
+							return useThSafe(kShift(v("p"), sh), kVar(3), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), kConst(opsem.ConfigUB), hIg, kShift(p(0), sh), hTh)
+						}()))))
 		}),
 		// 2 SysStepRendezvous (g unchanged!)
 		lamForall([]bnd{
@@ -4484,32 +4531,73 @@ func proveAdequacyTheorems(env *kernel.Env,
 			th2 := mkTh(v("t2"), v("s2"), kApps(kConst(opsem.LocalStateMk), v("lh2"), v("ds2"), v("pan2"), v("vc2"), v("fs2")))
 			ts := kCons(thTy, th1, kCons(thTy, th2, v("rest")))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-				kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), kShift(ts, 2), kShift(v("g"), 2)), kVar(0))))
+				kLam("_hp", invPendTy(kVar(1)),
+					kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+						kAndLeft(kernel.App(kVar(3), kShift(v("g"), 4)), allInType(kShift(v("p"), 4), kVar(3), kShift(ts, 4), kShift(v("g"), 4)), kVar(2))))))
 		}),
-		// 3 SysStepSpawn (g unchanged!)
+		// 3 SysStepSpawn (only pending changes ps -> ps'; preserved by hPend!)
 		lamForall([]bnd{
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"newTid", natTy}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", kList(valTy)},
 			{"fn", kConst(opsem.FuncType)}, {"newH", heapTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"fs", frameListTy}, {"g", gTy},
+			{"s", stmtTy}, {"s'", stmtTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
-			parent := mkTh(v("tid"), kApps(kConst(opsem.StmtGo), v("funcId"), v("argEs")), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
+			parent := mkTh(v("tid"), v("s"), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
 			allBefore := split(v("before"), parent, v("after"))
 			return []kernel.Term{
+				kApps(kConst(opsem.GoMatch), v("s"), v("funcId"), v("argEs"), v("s'")),
 				kApps(kConst(opsem.FuncLookupEq), v("p"), v("funcId"), kSome(kConst(opsem.FuncType), v("fn"))),
-				kApps(kConst(opsem.EvalListEq), v("lh"), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("argEs"), kSome(kList(valTy), v("argVs"))),
+				kApps(kConst(opsem.EvalListEq), v("lh"), v("gh"), v("argEs"), kSome(kList(valTy), v("argVs"))),
 				kApps(kConst(opsem.TidInEq), v("newTid"), allBefore, kConst(opsem.BoolFalse)),
 				kApps(kConst(opsem.BindParamsEq), kNil(kProd(natTy, valTy)), kernel.App(kConst(opsem.FuncParams), v("fn")), v("argVs"), v("newH")),
 				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprListGlobalRace), v("ps"), v("vc'"), v("tid"), v("argEs"), v("ps'")),
 				kApps(kConst(opsem.VCTickEq), v("vc'"), v("newTid"), v("childVC")),
 			}
 		}, func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-			parent := mkTh(v("tid"), kApps(kConst(opsem.StmtGo), v("funcId"), v("argEs")), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
+			g := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+			parent := mkTh(v("tid"), v("s"), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
 			ts := split(v("before"), parent, v("after"))
-			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-				kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), kShift(ts, 2), kShift(v("g"), 2)), kVar(0))))
+			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(g, 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(g, 1))),
+				kLam("hp", invPendTy(kVar(1)),
+					kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(g, 3))),
+						func() kernel.Term {
+							sh := 4
+							hIg := kAndLeft(kernel.App(kVar(3), kShift(g, sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(g, sh)), kVar(2))
+							return kApps(kVar(1),
+								kShift(v("gh"), sh), kShift(v("ms"), sh), kShift(v("cs"), sh), kShift(v("av"), sh),
+								kShift(v("ps"), sh), kShift(v("ps'"), sh), kShift(v("na"), sh), kShift(v("obs"), sh),
+								hIg)
+						}()))))
 		}),
-		// 4 SysStepDoneSkip (g unchanged!)
+		// 4 SysStepSpawnRace (ruled out by hSpawnDRF!)
+		lamForall([]bnd{
+			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
+			{"tid", natTy}, {"s", stmtTy}, {"s'", stmtTy}, {"funcId", natTy}, {"argEs", kList(exprTy)},
+			{"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.GoMatch), v("s"), v("funcId"), v("argEs"), v("s'")),
+				kApps(kConst(opsem.HasExprListGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("argEs")),
+			}
+		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
+			th := mkTh(v("tid"), v("s"), v("l"))
+			ts := split(v("before"), th, v("after"))
+			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
+				kLam("_hp", invPendTy(kVar(1)),
+					kLam("hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+						func() kernel.Term {
+							sh := 4
+							return kApps(kVar(0),
+								kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh),
+								kShift(v("s'"), sh), kShift(v("funcId"), sh), kShift(v("argEs"), sh),
+								inSplit(kShift(v("before"), sh), kShift(th, sh), kShift(v("after"), sh)),
+								kShift(p(0), sh), kShift(p(1), sh))
+						}()))))
+		}),
+		// 5 SysStepDoneSkip (g unchanged!)
 		lamForall([]bnd{
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy},
@@ -4517,9 +4605,11 @@ func proveAdequacyTheorems(env *kernel.Env,
 			func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
 				ts := split(v("before"), mkTh(v("tid"), kConst(opsem.StmtSkip), kApps(kConst(opsem.LocalStateMk), v("lh"), kNil(kConst(opsem.DeferFrameType)), kConst(opsem.PanicNone), v("vc"), kNil(frameTy))), v("after"))
 				return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-					kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), kShift(ts, 2), kShift(v("g"), 2)), kVar(0))))
+					kLam("_hp", invPendTy(kVar(1)),
+						kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+							kAndLeft(kernel.App(kVar(3), kShift(v("g"), 4)), allInType(kShift(v("p"), 4), kVar(3), kShift(ts, 4), kShift(v("g"), 4)), kVar(2))))))
 			}),
-		// 5 SysStepDoneReturned
+		// 6 SysStepDoneReturned
 		lamForall([]bnd{
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"s", stmtTy}, {"l", locTy}, {"rv", valTy}, {"g", gTy}, {"g'", gTy},
@@ -4530,17 +4620,19 @@ func proveAdequacyTheorems(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			ts := split(v("before"), mkTh(v("tid"), v("s"), v("l")), v("after"))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-				func() kernel.Term {
-					sh := 2
-					hIg := kAndLeft(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					hAll := kAndRight(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
-					hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
-					cNext := kApps(kConst(opsem.ConfigReturned), kShift(v("rv"), sh), kShift(v("g'"), sh))
-					return useThSafe(kShift(v("p"), sh), kVar(1), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), cNext, hIg, kShift(p(0), sh), hTh)
-				}()))
+				kLam("_hp", invPendTy(kVar(1)),
+					kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+						func() kernel.Term {
+							sh := 4
+							hIg := kAndLeft(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							hAll := kAndRight(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
+							hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
+							cNext := kApps(kConst(opsem.ConfigReturned), kShift(v("rv"), sh), kShift(v("g'"), sh))
+							return useThSafe(kShift(v("p"), sh), kVar(3), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), cNext, hIg, kShift(p(0), sh), hTh)
+						}()))))
 		}),
-		// 6 SysStepPanicked
+		// 7 SysStepPanicked
 		lamForall([]bnd{
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"s", stmtTy}, {"l", locTy}, {"pv", valTy}, {"g", gTy}, {"g'", gTy},
@@ -4551,35 +4643,44 @@ func proveAdequacyTheorems(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			ts := split(v("before"), mkTh(v("tid"), v("s"), v("l")), v("after"))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
-				func() kernel.Term {
-					sh := 2
-					hIg := kAndLeft(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					hAll := kAndRight(kernel.App(kVar(1), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(1), kShift(ts, sh), kShift(v("g"), sh)), kVar(0))
-					th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
-					hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
-					cNext := kApps(kConst(opsem.ConfigPanicked), kShift(v("pv"), sh), kShift(v("g'"), sh))
-					return useThSafe(kShift(v("p"), sh), kVar(1), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), cNext, hIg, kShift(p(0), sh), hTh)
-				}()))
+				kLam("_hp", invPendTy(kVar(1)),
+					kLam("_hsd", spawnDRF(sysRun(kShift(ts, 3), kShift(v("g"), 3))),
+						func() kernel.Term {
+							sh := 4
+							hIg := kAndLeft(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							hAll := kAndRight(kernel.App(kVar(3), kShift(v("g"), sh)), allInType(kShift(v("p"), sh), kVar(3), kShift(ts, sh), kShift(v("g"), sh)), kVar(2))
+							th := mkTh(kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh))
+							hTh := kApps(hAll, th, inSplit(kShift(v("before"), sh), th, kShift(v("after"), sh)))
+							cNext := kApps(kConst(opsem.ConfigPanicked), kShift(v("pv"), sh), kShift(v("g'"), sh))
+							return useThSafe(kShift(v("p"), sh), kVar(3), kShift(v("tid"), sh), kShift(v("s"), sh), kShift(v("l"), sh), kShift(v("g"), sh), cNext, hIg, kShift(p(0), sh), hTh)
+						}()))))
 		}),
-		// 7 SysStepTerminate (g unchanged!)
+		// 8 SysStepTerminate (g unchanged!)
 		lamForall([]bnd{{"p", progTy}, {"g", gTy}},
 			func(_ func(string) kernel.Term) []kernel.Term { return nil },
 			func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
 				ts := kNil(thTy)
 				return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), ts, kShift(v("g"), 1))),
-					kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), ts, kShift(v("g"), 2)), kVar(0))))
+					kLam("_hp", invPendTy(kVar(1)),
+						kLam("_hsd", spawnDRF(sysRun(ts, kShift(v("g"), 3))),
+							kAndLeft(kernel.App(kVar(3), kShift(v("g"), 4)), allInType(kShift(v("p"), 4), kVar(3), ts, kShift(v("g"), 4)), kVar(2))))))
 			}),
 	}
 	modProof := kLam("p", progTy, kLam("I", gPredTy, kLam("ts", kList(thTy), kLam("g", gTy, kLam("c'", sysCfgTy,
 		kLam("hIg", kernel.App(kVar(3), kVar(1)),
 			kLam("hAll", allInType(kVar(5), kVar(4), kVar(3), kVar(2)),
-				kLam("hStep", kApps(kConst(opsem.SysStep), kVar(6), sysRun(kVar(4), kVar(3)), kVar(2)),
-					// 0=hStep, 1=hAll, 2=hIg, 3=c', 4=g, 5=ts, 6=I, 7=p
-					mkSafetyFromInv(kVar(6), kVar(3),
-						kApps(kConst(opsem.SysStep+".rec"),
-							append([]kernel.Term{motive}, append(sysCtors,
-								kVar(7), sysRun(kVar(5), kVar(4)), kVar(3), kVar(0), kVar(6),
-								kAndIntro(kernel.App(kVar(6), kVar(4)), allInType(kVar(7), kVar(6), kVar(5), kVar(4)), kVar(2), kVar(1)))...)...)),
+				kLam("hPend", invPendTy(kVar(5)),
+					kLam("hSpawnDRF", spawnDRF(sysRun(kVar(5), kVar(4))),
+						kLam("hStep", kApps(kConst(opsem.SysStep), kVar(8), sysRun(kVar(6), kVar(5)), kVar(4)),
+							// 0=hStep, 1=hSpawnDRF, 2=hPend, 3=hAll, 4=hIg, 5=c', 6=g, 7=ts, 8=I, 9=p
+							mkSafetyFromInv(kVar(8), kVar(5),
+								kApps(kConst(opsem.SysStep+".rec"),
+									append([]kernel.Term{motive}, append(sysCtors,
+										kVar(9), sysRun(kVar(7), kVar(6)), kVar(5), kVar(0), kVar(8),
+										kAndIntro(kernel.App(kVar(8), kVar(6)), allInType(kVar(9), kVar(8), kVar(7), kVar(6)), kVar(4), kVar(3)),
+										kVar(2), kVar(1))...)...)),
+						),
+					),
 				),
 			),
 		),
@@ -5192,6 +5293,24 @@ func adequacyModularProp() kernel.Term {
 	sysRun := func(ts, g kernel.Term) kernel.Term {
 		return kernel.App(kConst(opsem.SysConfigRunning), kApps(kConst(opsem.SysStateMk), ts, g))
 	}
+	vcTy := kConst(opsem.VClockType)
+	heapTy := kConst(opsem.HeapType)
+	muMapTy := kList(kProd(natTy, kConst(opsem.MutexStateType)))
+	chMapTy := kList(kProd(natTy, kConst(opsem.ChanStateType)))
+	vcMapTy := kList(kProd(natTy, vcTy))
+	accListTy := kList(kConst(opsem.AccessType))
+	valListTy := kList(valTy)
+	mkG := func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term {
+		return kApps(kConst(opsem.GlobalStateMk), h, ms, cs, av, ps, na, obs)
+	}
+	invPendTy := func(I kernel.Term) kernel.Term {
+		return kPi("gh", heapTy, kPi("ms", muMapTy, kPi("cs", chMapTy, kPi("av", vcMapTy,
+			kPi("ps", accListTy, kPi("ps'", accListTy, kPi("na", natTy, kPi("obs", valListTy,
+				kernel.Arrow(
+					kernel.App(kShift(I, 8), mkG(kVar(7), kVar(6), kVar(5), kVar(4), kVar(3), kVar(1), kVar(0))),
+					kernel.App(kShift(I, 8), mkG(kVar(7), kVar(6), kVar(5), kVar(4), kVar(2), kVar(1), kVar(0))),
+				)))))))))
+	}
 	// 0=c', 1=g, 2=ts, 3=I, 4=p
 	return kPi("p", progTy, kPi("I", gPredTy, kPi("ts", kList(thTy), kPi("g", gTy, kPi("c'", sysCfgTy,
 		kArrows(
@@ -5199,6 +5318,8 @@ func adequacyModularProp() kernel.Term {
 			kPi("th", thTy, kernel.Arrow(
 				kApps(kConst(opsem.ListIn), thTy, kVar(0), kVar(3)),
 				thSafe(kVar(5), kVar(4), kVar(2), kVar(0)))),
+			invPendTy(kVar(3)),
+			kernel.App(kConst("CSL.SpawnDRF"), sysRun(kVar(2), kVar(1))),
 			kApps(kConst(opsem.SysStep), kVar(4), sysRun(kVar(2), kVar(1)), kVar(0)),
 			kAnd(
 				kNot(kEq(sysCfgTy, kVar(0), kConst(opsem.SysConfigUB))),

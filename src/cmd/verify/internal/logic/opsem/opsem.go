@@ -709,11 +709,19 @@ const (
 	RecvMatchSeq  = "CoreGo.RecvMatch.seq"
 	RecvMatchSel  = "CoreGo.RecvMatch.select"
 
+	// Contextual spawn match predicate for SysStep.spawn / SysStep.spawnRace.
+	GoMatch        = "CoreGo.GoMatch"
+	GoMatchStmt    = "CoreGo.GoMatch.stmt"
+	GoMatchSeq     = "CoreGo.GoMatch.seq"
+	GoMatchCallRun = "CoreGo.GoMatch.callRun"
+	GoMatchForRun  = "CoreGo.GoMatch.forRun"
+
 	SysStep             = "CoreGo.SysStep"
 	SysStepThread       = "CoreGo.SysStep.thread"
 	SysStepUB           = "CoreGo.SysStep.ub"
 	SysStepRendezvous   = "CoreGo.SysStep.rendezvous"
 	SysStepSpawn        = "CoreGo.SysStep.spawn"
+	SysStepSpawnRace    = "CoreGo.SysStep.spawnRace"
 	SysStepDoneSkip     = "CoreGo.SysStep.doneSkip"
 	SysStepDoneReturned = "CoreGo.SysStep.doneReturned"
 	SysStepPanicked     = "CoreGo.SysStep.panicked"
@@ -5072,6 +5080,34 @@ func registerStepRelations(env *kernel.Env) error {
 		return err
 	}
 
+	// Contextual spawn match predicate for SysStep.spawn / SysStep.spawnRace.
+	if err := env.AddInductive(kernel.InductiveDecl{
+		Name: GoMatch,
+		Type: kArrows(stmtTy, natTy, kList(exprTy), stmtTy, tProp),
+		Ctors: []kernel.CtorDecl{
+			{Name: GoMatchStmt, Type: forall([]bnd{{"fid", natTy}, {"args", kList(exprTy)}}, func(v func(string) kernel.Term) kernel.Term {
+				return kApps(kConst(GoMatch), kApps(kConst(StmtGo), v("fid"), v("args")), v("fid"), v("args"), kConst(StmtSkip))
+			})},
+			{Name: GoMatchSeq, Type: forall([]bnd{{"s1", stmtTy}, {"s1'", stmtTy}, {"s2", stmtTy}, {"fid", natTy}, {"args", kList(exprTy)}}, func(v func(string) kernel.Term) kernel.Term {
+				return arrows([]kernel.Term{
+					kApps(kConst(GoMatch), v("s1"), v("fid"), v("args"), v("s1'")),
+				}, kApps(kConst(GoMatch), kApps(kConst(StmtSeq), v("s1"), v("s2")), v("fid"), v("args"), kApps(kConst(StmtSeq), v("s1'"), v("s2"))))
+			})},
+			{Name: GoMatchCallRun, Type: forall([]bnd{{"dsts", kList(natTy)}, {"b", stmtTy}, {"b'", stmtTy}, {"fid", natTy}, {"args", kList(exprTy)}}, func(v func(string) kernel.Term) kernel.Term {
+				return arrows([]kernel.Term{
+					kApps(kConst(GoMatch), v("b"), v("fid"), v("args"), v("b'")),
+				}, kApps(kConst(GoMatch), kApps(kConst(StmtCallRun), v("dsts"), v("b")), v("fid"), v("args"), kApps(kConst(StmtCallRun), v("dsts"), v("b'"))))
+			})},
+			{Name: GoMatchForRun, Type: forall([]bnd{{"c", kOpt(exprTy)}, {"b", stmtTy}, {"cur", stmtTy}, {"cur'", stmtTy}, {"fid", natTy}, {"args", kList(exprTy)}}, func(v func(string) kernel.Term) kernel.Term {
+				return arrows([]kernel.Term{
+					kApps(kConst(GoMatch), v("cur"), v("fid"), v("args"), v("cur'")),
+				}, kApps(kConst(GoMatch), kApps(kConst(StmtForRun), v("c"), v("b"), v("cur")), v("fid"), v("args"), kApps(kConst(StmtForRun), v("c"), v("b"), v("cur'"))))
+			})},
+		},
+	}); err != nil {
+		return err
+	}
+
 	// CoreGo.SysStep : Program -> SysConfig -> SysConfig -> Prop (Fixes #1, #6b, #10).
 	sysRun := func(ts, g kernel.Term) kernel.Term {
 		return kernel.App(kConst(SysConfigRunning), kApps(kConst(SysStateMk), ts, g))
@@ -5133,28 +5169,49 @@ func registerStepRelations(env *kernel.Env) error {
 				sysRun(kCons(thTy, th1, kCons(thTy, th2, v("rest"))), v("g")),
 				sysRun(kCons(thTy, th1Next, kCons(thTy, th2Next, v("rest"))), v("g"))))
 		})},
-		// Fix #1 & #10: SysStepSpawn resolves funcId in prog, checks fresh newTid,
+		// Fix #1 & #10 (+ Task 13C): SysStepSpawn matches GoMatch contextually, resolves
+		// funcId in prog, checks fresh newTid, checks NoExprListGlobalRace updating ps',
 		// initializes newL with bound args/empty defers/PanicNone/childVC, works for ANY thread!
 		{Name: SysStepSpawn, Type: forall([]bnd{
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"newTid", natTy}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", kList(valTy)},
 			{"fn", funcTy}, {"newH", heapTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"fs", frameListTy}, {"g", gTy},
+			{"s", stmtTy}, {"s'", stmtTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
-			parent := mkTh(v("tid"), kApps(kConst(StmtGo), v("funcId"), v("argEs")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
+			g := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+			gNext := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs"))
+			parent := mkTh(v("tid"), v("s"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
 			allBefore := split(v("before"), parent, v("after"))
-			parentNext := mkTh(v("tid"), kConst(StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")))
+			parentNext := mkTh(v("tid"), v("s'"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")))
 			child := mkTh(v("newTid"), kernel.App(kConst(FuncBody), v("fn")), mkLoc(v("newH"), kNil(deferTy), kConst(PanicNone), v("childVC"), kNil(frameTy)))
 			return arrows([]kernel.Term{
+				kApps(kConst(GoMatch), v("s"), v("funcId"), v("argEs"), v("s'")),
 				kApps(kConst(FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
-				evalLW(v("lh"), kernel.App(kConst(GlobalHeap), v("g")), v("argEs"), kSome(kList(valTy), v("argVs"))),
+				evalLW(v("lh"), v("gh"), v("argEs"), kSome(kList(valTy), v("argVs"))),
 				kApps(kConst(TidInEq), v("newTid"), allBefore, kConst(BoolFalse)),
 				kApps(kConst(BindParamsEq), kNil(kProd(natTy, valTy)), kernel.App(kConst(FuncParams), v("fn")), v("argVs"), v("newH")),
 				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprListGlobalRace), v("ps"), v("vc'"), v("tid"), v("argEs"), v("ps'")),
 				kApps(kConst(VCTickEq), v("vc'"), v("newTid"), v("childVC")),
 			}, kApps(kConst(SysStep), v("p"),
-				sysRun(allBefore, v("g")),
-				sysRun(split(v("before"), parentNext, kCons(thTy, child, v("after"))), v("g"))))
+				sysRun(allBefore, g),
+				sysRun(split(v("before"), parentNext, kCons(thTy, child, v("after"))), gNext)))
+		})},
+		// Task 13C: data race while evaluating go-statement arguments steps to SysConfig.ub.
+		{Name: SysStepSpawnRace, Type: forall([]bnd{
+			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
+			{"tid", natTy}, {"s", stmtTy}, {"s'", stmtTy}, {"funcId", natTy}, {"argEs", kList(exprTy)},
+			{"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			parent := mkTh(v("tid"), v("s"), v("l"))
+			return arrows([]kernel.Term{
+				kApps(kConst(GoMatch), v("s"), v("funcId"), v("argEs"), v("s'")),
+				kApps(kConst(HasExprListGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("argEs")),
+			}, kApps(kConst(SysStep), v("p"),
+				sysRun(split(v("before"), parent, v("after")), v("g")),
+				kConst(SysConfigUB)))
 		})},
 		// Fix #10: SysStepDoneSkip, SysStepDoneReturned, SysStepPanicked work for ANY thread!
 		{Name: SysStepDoneSkip, Type: forall([]bnd{

@@ -1769,8 +1769,62 @@ func kOneSideAgree(trA, trB kernel.Term) kernel.Term {
 	return kernel.Pi("n", natTy, kAnd(noUB, kAnd(noPanic, kAnd(obsMatch, termMatch))))
 }
 
-func kTraceObsAgree(tr1, tr2 kernel.Term) kernel.Term {
-	return kAnd(kOneSideAgree(tr1, tr2), kOneSideAgree(tr2, tr1))
+func kOr(a, b kernel.Term) kernel.Term {
+	return kApps(kernel.Const(opsem.Or), a, b)
+}
+
+func kListPrefix(l1, l2 kernel.Term) kernel.Term {
+	valTy := kernel.Const(opsem.ValType)
+	valListTy := kernel.App(kernel.Const(opsem.ListType), valTy)
+	return kExists(valListTy, kernel.Lam("suf", valListTy,
+		kEq(valListTy,
+			kApps(kernel.Const(opsem.ListAppend), valTy, kShift(l1, 1), kernel.Var(0)),
+			kShift(l2, 1),
+		),
+	))
+}
+
+func kSafetyPrefixAgree(tr1, tr2 kernel.Term) kernel.Term {
+	natTy := kernel.Const(opsem.NatType)
+	sysCfgTy := kernel.Const(opsem.SysConfigType)
+	gTy := kernel.Const(opsem.GlobalStateType)
+	valTy := kernel.Const(opsem.ValType)
+	valListTy := kernel.App(kernel.Const(opsem.ListType), valTy)
+
+	safeTrace := func(tr kernel.Term) kernel.Term {
+		c := kernel.App(kShift(tr, 1), kernel.Var(0))
+		noUB := kNot(kEq(sysCfgTy, c, kernel.Const(opsem.SysConfigUB)))
+		noPanic := kernel.Pi("pv", valTy, kernel.Pi("g", gTy,
+			kNot(kEq(sysCfgTy, kShift(c, 2), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))),
+		))
+		return kernel.Pi("n", natTy, kAnd(noUB, noPanic))
+	}
+
+	prefixCompat := kernel.Pi("n", natTy, kernel.Pi("m", natTy,
+		kOr(
+			kListPrefix(
+				kSysConfigObs(kernel.App(kShift(tr1, 2), kernel.Var(1))),
+				kSysConfigObs(kernel.App(kShift(tr2, 2), kernel.Var(0))),
+			),
+			kListPrefix(
+				kSysConfigObs(kernel.App(kShift(tr2, 2), kernel.Var(0))),
+				kSysConfigObs(kernel.App(kShift(tr1, 2), kernel.Var(1))),
+			),
+		),
+	))
+
+	termAgree := kernel.Pi("n", natTy, kernel.Pi("m", natTy,
+		kernel.Pi("g1", gTy, kernel.Pi("g2", gTy, kArrows(
+			kEq(sysCfgTy, kernel.App(kShift(tr1, 4), kernel.Var(3)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(1))),
+			kEq(sysCfgTy, kernel.App(kShift(tr2, 4), kernel.Var(2)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+			kEq(valListTy,
+				kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(1)),
+				kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0)),
+			),
+		))),
+	))
+
+	return kAnd(safeTrace(tr1), kAnd(safeTrace(tr2), kAnd(prefixCompat, termAgree)))
 }
 
 // buildObligationProp constructs a concrete, hypothesis-free, closed
@@ -1784,11 +1838,11 @@ func kTraceObsAgree(tr1, tr2 kernel.Term) kernel.Term {
 //   - Rung123KSafety (k=2):
 //       ∀ tr1 tr2, ValidInfTrace pTerm tr1 -> ValidInfTrace pTerm tr2 ->
 //         tr1 0 = InitSysConfig pTerm entryId -> tr2 0 = InitSysConfig pTerm entryId ->
-//         kTraceObsAgree tr1 tr2
+//         kSafetyPrefixAgree tr1 tr2
 //   - Rung123KSafety (k>2):
 //       ∀ trs : Nat -> InfTrace,
 //         (∀ i, i < k -> ValidInfTrace pTerm (trs i) ∧ trs i 0 = InitSysConfig pTerm entryId) ->
-//         ∀ i j, i < k -> j < k -> kTraceObsAgree (trs i) (trs j)
+//         ∀ i j, i < k -> j < k -> kSafetyPrefixAgree (trs i) (trs j)
 //   - Rung3Liveness:
 //       ∀ tr, FairInfTrace pTerm fairness (ProgAction pTerm (λ _ _, True)) tr ->
 //         tr 0 = InitSysConfig pTerm entryId ->
@@ -1838,7 +1892,7 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 			concl := kernel.Pi("i", natTy, kernel.Pi("j", natTy, kArrows(
 				kApps(kernel.Const(opsem.NatLt), kernel.Var(1), kTerm),
 				kApps(kernel.Const(opsem.NatLt), kernel.Var(0), kTerm),
-				kTraceObsAgree(
+				kSafetyPrefixAgree(
 					kernel.App(kernel.Var(2), kernel.Var(1)),
 					kernel.App(kernel.Var(2), kernel.Var(0)),
 				),
@@ -1851,7 +1905,7 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
 			kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Const(opsem.NatZero)), initEntry),
 			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
-			kTraceObsAgree(kernel.Var(1), kernel.Var(0)),
+			kSafetyPrefixAgree(kernel.Var(1), kernel.Var(0)),
 		)))
 	case Rung3Liveness:
 		fairCtor := opsem.FairnessNo

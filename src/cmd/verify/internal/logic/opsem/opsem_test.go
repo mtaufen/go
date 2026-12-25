@@ -520,7 +520,8 @@ func TestOpSemEmbedAndStepDeterminism(t *testing.T) {
 		t.Fatalf("select_default_when_none_ready proof failed: %v", err)
 	}
 
-	// (g) Fix #1 & #10: SysStepSpawn resolves funcId, requires fresh newTid, works on non-head thread.
+	// (g) Fix #1 & #10 (+ Task 13C): SysStepSpawn matches GoMatch contextually, resolves
+	// funcId, checks fresh newTid, checks NoExprListGlobalRace, works on non-head thread.
 	emptyGlobal := apps(kernel.Const(opsem.GlobalStateMk), emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(0), emptyObs)
 	emptyLocal := apps(kernel.Const(opsem.LocalStateMk), emptyHeap, emptyDefers, noPanic, emptyVC, emptyFrames)
 	goStmt := apps(kernel.Const(opsem.StmtGo), mkNat(99), mkList(exprTy, e1))
@@ -533,13 +534,21 @@ func TestOpSemEmbedAndStepDeterminism(t *testing.T) {
 	vcChild := mkVC([2]int{1, 1}, [2]int{2, 1})
 	parentAfter := apps(kernel.Const(opsem.ThreadStateMk), mkNat(1), kernel.Const(opsem.StmtSkip), apps(kernel.Const(opsem.LocalStateMk), emptyHeap, emptyDefers, noPanic, vc1Tick, emptyFrames))
 	childTh := apps(kernel.Const(opsem.ThreadStateMk), mkNat(2), recoverStmt, apps(kernel.Const(opsem.LocalStateMk), boundHeap, emptyDefers, noPanic, vcChild, emptyFrames))
+	noRaceE1 := apps(kernel.Const(opsem.NoExprListGlobalRaceCons),
+		emptyAccs, emptyAccs, emptyAccs, vc1Tick, mkNat(1), e1, kernel.App(kernel.Const(opsem.ListNil), exprTy),
+		apps(kernel.Const(opsem.NoExprGlobalRaceLit), emptyAccs, vc1Tick, mkNat(1), apps(kernel.Const(opsem.LitInt), bv1, mkBool(false))),
+		apps(kernel.Const(opsem.NoExprListGlobalRaceNil), emptyAccs, vc1Tick, mkNat(1)),
+	)
 	spawnProp := apps(kernel.Const(opsem.SysStep), pDefer,
 		kernel.App(kernel.Const(opsem.SysConfigRunning), apps(kernel.Const(opsem.SysStateMk), allBefore, emptyGlobal)),
 		kernel.App(kernel.Const(opsem.SysConfigRunning), apps(kernel.Const(opsem.SysStateMk), mkList(thTy, otherTh, parentAfter, childTh), emptyGlobal)),
 	)
 	spawnProof := apps(kernel.Const(opsem.SysStepSpawn),
 		pDefer, beforeList, afterList, mkNat(1), mkNat(2), mkNat(99), mkList(exprTy, e1), mkList(valTy, val1),
-		deferFn, boundHeap, emptyHeap, emptyDefers, noPanic, emptyVC, vc1Tick, vcChild, emptyFrames, emptyGlobal,
+		deferFn, boundHeap, goStmt, kernel.Const(opsem.StmtSkip),
+		emptyHeap, emptyDefers, noPanic, emptyVC, vc1Tick, vcChild, emptyFrames,
+		emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, mkNat(0), emptyObs,
+		apps(kernel.Const(opsem.GoMatchStmt), mkNat(99), mkList(exprTy, e1)),
 		apps(kernel.Const(opsem.FuncLookupEqMk), pDefer, mkNat(99)),
 		apps(kernel.Const(opsem.EvalListEqCons),
 			emptyHeap, emptyHeap, e1, kernel.App(kernel.Const(opsem.ListNil), exprTy), val1, kernel.App(kernel.Const(opsem.ListNil), valTy),
@@ -553,10 +562,98 @@ func TestOpSemEmbedAndStepDeterminism(t *testing.T) {
 			apps(kernel.Const(opsem.HeapWriteEqMk), emptyHeap, mkNat(10), val1),
 		),
 		apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(1)),
+		noRaceE1,
 		apps(kernel.Const(opsem.VCTickEqMk), vc1Tick, mkNat(2)),
 	)
 	if _, err := env.Prove("sys_step_spawn_fresh_nonhead", spawnProp, spawnProof); err != nil {
 		t.Fatalf("SysStepSpawn proof failed: %v", err)
+	}
+
+	// (g2) Task 13C: contextual GoMatch lifts SysStep.spawn through seq, callRun, and forRun.
+	seqGo := apps(kernel.Const(opsem.StmtSeq), goStmt, kernel.Const(opsem.StmtSkip))
+	seqGoAfter := apps(kernel.Const(opsem.StmtSeq), kernel.Const(opsem.StmtSkip), kernel.Const(opsem.StmtSkip))
+	callGo := apps(kernel.Const(opsem.StmtCallRun), kernel.App(kernel.Const(opsem.ListNil), natTy), seqGo)
+	callGoAfter := apps(kernel.Const(opsem.StmtCallRun), kernel.App(kernel.Const(opsem.ListNil), natTy), seqGoAfter)
+	noCond := kernel.App(kernel.Const(opsem.OptionNone), exprTy)
+	forGo := apps(kernel.Const(opsem.StmtForRun), noCond, kernel.Const(opsem.StmtSkip), callGo)
+	forGoAfter := apps(kernel.Const(opsem.StmtForRun), noCond, kernel.Const(opsem.StmtSkip), callGoAfter)
+	mkCtxSpawnTest := func(name string, s, sAfter, goMatchPf kernel.Term) {
+		pTh := apps(kernel.Const(opsem.ThreadStateMk), mkNat(1), s, emptyLocal)
+		pThAfter := apps(kernel.Const(opsem.ThreadStateMk), mkNat(1), sAfter, apps(kernel.Const(opsem.LocalStateMk), emptyHeap, emptyDefers, noPanic, vc1Tick, emptyFrames))
+		beforeAll := mkList(thTy, otherTh, pTh)
+		prop := apps(kernel.Const(opsem.SysStep), pDefer,
+			kernel.App(kernel.Const(opsem.SysConfigRunning), apps(kernel.Const(opsem.SysStateMk), beforeAll, emptyGlobal)),
+			kernel.App(kernel.Const(opsem.SysConfigRunning), apps(kernel.Const(opsem.SysStateMk), mkList(thTy, otherTh, pThAfter, childTh), emptyGlobal)),
+		)
+		pf := apps(kernel.Const(opsem.SysStepSpawn),
+			pDefer, beforeList, afterList, mkNat(1), mkNat(2), mkNat(99), mkList(exprTy, e1), mkList(valTy, val1),
+			deferFn, boundHeap, s, sAfter,
+			emptyHeap, emptyDefers, noPanic, emptyVC, vc1Tick, vcChild, emptyFrames,
+			emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, mkNat(0), emptyObs,
+			goMatchPf,
+			apps(kernel.Const(opsem.FuncLookupEqMk), pDefer, mkNat(99)),
+			apps(kernel.Const(opsem.EvalListEqCons),
+				emptyHeap, emptyHeap, e1, kernel.App(kernel.Const(opsem.ListNil), exprTy), val1, kernel.App(kernel.Const(opsem.ListNil), valTy),
+				apps(kernel.Const(opsem.EvalEqLitInt), emptyHeap, emptyHeap, bv1, mkBool(false)),
+				apps(kernel.Const(opsem.EvalListEqNil), emptyHeap, emptyHeap),
+			),
+			apps(kernel.Const(opsem.TidInEqMk), mkNat(2), beforeAll),
+			apps(kernel.Const(opsem.BindParamsEqCons),
+				emptyHeap, emptyHeap, boundHeap, mkNat(10), kernel.App(kernel.Const(opsem.ListNil), natTy), val1, kernel.App(kernel.Const(opsem.ListNil), valTy),
+				apps(kernel.Const(opsem.BindParamsEqNilL), emptyHeap, kernel.App(kernel.Const(opsem.ListNil), valTy)),
+				apps(kernel.Const(opsem.HeapWriteEqMk), emptyHeap, mkNat(10), val1),
+			),
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(1)),
+			noRaceE1,
+			apps(kernel.Const(opsem.VCTickEqMk), vc1Tick, mkNat(2)),
+		)
+		if _, err := env.Prove(name, prop, pf); err != nil {
+			t.Fatalf("%s failed: %v", name, err)
+		}
+	}
+	goMatchBase := apps(kernel.Const(opsem.GoMatchStmt), mkNat(99), mkList(exprTy, e1))
+	goMatchSeq := apps(kernel.Const(opsem.GoMatchSeq), goStmt, kernel.Const(opsem.StmtSkip), kernel.Const(opsem.StmtSkip), mkNat(99), mkList(exprTy, e1), goMatchBase)
+	goMatchCall := apps(kernel.Const(opsem.GoMatchCallRun), kernel.App(kernel.Const(opsem.ListNil), natTy), seqGo, seqGoAfter, mkNat(99), mkList(exprTy, e1), goMatchSeq)
+	goMatchFor := apps(kernel.Const(opsem.GoMatchForRun), noCond, kernel.Const(opsem.StmtSkip), callGo, callGoAfter, mkNat(99), mkList(exprTy, e1), goMatchCall)
+	mkCtxSpawnTest("sys_step_spawn_seq", seqGo, seqGoAfter, goMatchSeq)
+	mkCtxSpawnTest("sys_step_spawn_call_run", callGo, callGoAfter, goMatchCall)
+	mkCtxSpawnTest("sys_step_spawn_for_run", forGo, forGoAfter, goMatchFor)
+
+	// (g3) Task 13C: SysStep.spawnRace steps to SysConfig.ub on racing go argument.
+	globRaceE := apps(kernel.Const(opsem.ExprGlobal), mkNat(42), u8IRTy)
+	raceGo := apps(kernel.Const(opsem.StmtGo), mkNat(99), mkList(exprTy, globRaceE))
+	raceSeq := apps(kernel.Const(opsem.StmtSeq), raceGo, kernel.Const(opsem.StmtSkip))
+	raceSeqAfter := apps(kernel.Const(opsem.StmtSeq), kernel.Const(opsem.StmtSkip), kernel.Const(opsem.StmtSkip))
+	pendingWrite := mkList(accTy, apps(kernel.Const(opsem.AccessMk), mkNat(0), mkNat(42), kernel.Const(opsem.AccWrite), mkNat(1)))
+	gRacing := apps(kernel.Const(opsem.GlobalStateMk), emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, pendingWrite, mkNat(0), emptyObs)
+	raceParent := apps(kernel.Const(opsem.ThreadStateMk), mkNat(1), raceSeq, emptyLocal)
+	raceRead := apps(kernel.Const(opsem.AccessMk), mkNat(1), mkNat(42), kernel.Const(opsem.AccRead), mkNat(0))
+	hasRacePf := apps(kernel.Const(opsem.HasExprListGlobalRaceHead),
+		pendingWrite, emptyVC, mkNat(1), globRaceE, kernel.App(kernel.Const(opsem.ListNil), exprTy),
+		apps(kernel.Const(opsem.HasExprGlobalRaceGlob),
+			pendingWrite, emptyVC, mkNat(1), mkNat(42), u8IRTy, mkNat(0),
+			apps(kernel.Const(opsem.VCGetEqMk), emptyVC, mkNat(1)),
+			apps(kernel.Const(opsem.HasRaceEqCons),
+				apps(kernel.Const(opsem.AccessMk), mkNat(0), mkNat(42), kernel.Const(opsem.AccWrite), mkNat(1)),
+				emptyAccs, emptyVC, raceRead, mkBool(true), mkBool(false),
+				mkConflictProof(emptyVC, 0, 42, opsem.AccWrite, 1, 1, 42, opsem.AccRead, 0, true, false, 0, true),
+				apps(kernel.Const(opsem.HasRaceEqNil), emptyVC, raceRead),
+			),
+		),
+	)
+	spawnRaceProp := apps(kernel.Const(opsem.SysStep), pDefer,
+		kernel.App(kernel.Const(opsem.SysConfigRunning), apps(kernel.Const(opsem.SysStateMk), mkList(thTy, otherTh, raceParent), gRacing)),
+		kernel.Const(opsem.SysConfigUB),
+	)
+	spawnRacePf := apps(kernel.Const(opsem.SysStepSpawnRace),
+		pDefer, beforeList, afterList, mkNat(1), raceSeq, raceSeqAfter, mkNat(99), mkList(exprTy, globRaceE),
+		emptyLocal, gRacing,
+		apps(kernel.Const(opsem.GoMatchSeq), raceGo, kernel.Const(opsem.StmtSkip), kernel.Const(opsem.StmtSkip), mkNat(99), mkList(exprTy, globRaceE),
+			apps(kernel.Const(opsem.GoMatchStmt), mkNat(99), mkList(exprTy, globRaceE))),
+		hasRacePf,
+	)
+	if _, err := env.Prove("sys_step_spawn_race_ub", spawnRaceProp, spawnRacePf); err != nil {
+		t.Fatalf("SysStepSpawnRace proof failed: %v", err)
 	}
 
 	// (h) Fix #6b: unbuffered channel rendezvous (cap == 0) pairs sender & receiver with HB sync.

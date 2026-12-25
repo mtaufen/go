@@ -1733,17 +1733,346 @@ func TestTask13ReviewRound1Fixes(t *testing.T) {
 			t.Fatalf("UB impl trace must NOT satisfy kOneSideAgree, got: %v", err)
 		}
 
-		// Verify kTraceObsAgree is symmetric and rejects unequal obs (in reverse direction too).
-		symAgree := kTraceObsAgree(trs, tri)
-		if err := env.AddDef("_check_sym_agree", kernel.Prop(), symAgree, nil); err != nil {
-			t.Fatalf("kTraceObsAgree failed kernel type-check: %v", err)
+		// Verify kSafetyPrefixAgree (Task 13C stuttering-safe TINI for Rung123KSafety):
+		//  (a) Prove stuttering [] vs [true] IS accepted.
+		//  (b) Disprove divergent obs [true] vs [false].
+		//  (c) Disprove unequal terminated obs [true] vs [true, false].
+		//  (d) Disprove panic and ub on either trace.
+		falseObs := kApps(kernel.Const(opsem.ListCons), valTy, kernel.App(kernel.Const(opsem.ValBool), kernel.Const(opsem.BoolFalse)), nilVal)
+		twoObs := kApps(kernel.Const(opsem.ListCons), valTy, kernel.App(kernel.Const(opsem.ValBool), kernel.Const(opsem.BoolTrue)), falseObs)
+		mkTerm := func(obs kernel.Term) kernel.Term {
+			return kernel.App(kernel.Const(opsem.SysConfigTerminated), mkG(obs))
 		}
-		disproofSym := kernel.Lam("h", symAgree,
-			kernel.App(disproof, andRight(kOneSideAgree(trs, tri), agree, kernel.Var(0))),
+		mkSafeProof := func(tr, cfg kernel.Term) kernel.Term {
+			noUB := kernel.Lam("h", kEq(sysCfgTy, cfg, kernel.Const(opsem.SysConfigUB)),
+				kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+					sysCfgTy, cfg,
+					kernel.Lam("c", sysCfgTy, kernel.Lam("_", kEq(sysCfgTy, cfg, kernel.Var(0)),
+						kApps(kernel.Const(opsem.SysConfigRec, lOne),
+							kernel.Lam("_", sysCfgTy, kernel.Prop()),
+							kernel.Lam("_", kernel.Const(opsem.SysStateType), kernel.Const(opsem.TrueType)),
+							kernel.Const(opsem.FalseType),
+							kernel.Lam("_", gTy, kernel.Const(opsem.TrueType)),
+							kernel.Lam("_", valTy, kernel.Lam("_", gTy, kernel.Const(opsem.FalseType))),
+							kernel.Var(1),
+						),
+					)),
+					kernel.Const(opsem.TrueIntro),
+					kernel.Const(opsem.SysConfigUB),
+					kernel.Var(0),
+				),
+			)
+			noPan := kernel.Lam("pv", valTy, kernel.Lam("g", gTy,
+				kernel.Lam("h", kEq(sysCfgTy, cfg, kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0))),
+					kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+						sysCfgTy, cfg,
+						kernel.Lam("c", sysCfgTy, kernel.Lam("_", kEq(sysCfgTy, cfg, kernel.Var(0)),
+							kApps(kernel.Const(opsem.SysConfigRec, lOne),
+								kernel.Lam("_", sysCfgTy, kernel.Prop()),
+								kernel.Lam("_", kernel.Const(opsem.SysStateType), kernel.Const(opsem.TrueType)),
+								kernel.Const(opsem.FalseType),
+								kernel.Lam("_", gTy, kernel.Const(opsem.TrueType)),
+								kernel.Lam("_", valTy, kernel.Lam("_", gTy, kernel.Const(opsem.FalseType))),
+								kernel.Var(1),
+							),
+						)),
+						kernel.Const(opsem.TrueIntro),
+						kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(2), kernel.Var(1)),
+						kernel.Var(0),
+					),
+				),
+			))
+			noUBTy := kNot(kEq(sysCfgTy, cfg, kernel.Const(opsem.SysConfigUB)))
+			noPanTy := kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, cfg, kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0))))))
+			_ = tr
+			return kernel.Lam("_n", natTy, kApps(kernel.Const(opsem.AndIntro), noUBTy, noPanTy, noUB, noPan))
+		}
+		mkSafeTy := func(tr kernel.Term) kernel.Term {
+			c := kernel.App(kShift(tr, 1), kernel.Var(0))
+			return kernel.Pi("n", natTy, kAnd(
+				kNot(kEq(sysCfgTy, c, kernel.Const(opsem.SysConfigUB))),
+				kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, kShift(c, 2), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))))),
+			))
+		}
+		mkPrefTy := func(tr1, tr2 kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kernel.Pi("m", natTy, kOr(
+				kListPrefix(kSysConfigObs(kernel.App(kShift(tr1, 2), kernel.Var(1))), kSysConfigObs(kernel.App(kShift(tr2, 2), kernel.Var(0)))),
+				kListPrefix(kSysConfigObs(kernel.App(kShift(tr2, 2), kernel.Var(0))), kSysConfigObs(kernel.App(kShift(tr1, 2), kernel.Var(1)))),
+			)))
+		}
+		mkTermAgreeTy := func(tr1, tr2 kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kernel.Pi("m", natTy, kernel.Pi("g1", gTy, kernel.Pi("g2", gTy, kArrows(
+				kEq(sysCfgTy, kernel.App(kShift(tr1, 4), kernel.Var(3)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(1))),
+				kEq(sysCfgTy, kernel.App(kShift(tr2, 4), kernel.Var(2)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+				kEq(valListTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(1)), kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+			)))))
+		}
+		// Helper discriminating Val.bool true vs Val.bool false.
+		valBoolDisc := kernel.Lam("v", valTy,
+			kApps(kernel.Const(opsem.ValRec, lOne),
+				kernel.Lam("_", valTy, kernel.Prop()),
+				kernel.Const(opsem.FalseType),
+				kernel.Lam("b", kernel.Const(opsem.BoolType),
+					kApps(kernel.Const(opsem.BoolRec, lOne),
+						kernel.Lam("_", kernel.Const(opsem.BoolType), kernel.Prop()),
+						kernel.Const(opsem.FalseType),
+						kernel.Const(opsem.TrueType),
+						kernel.Var(0),
+					),
+				),
+				kernel.Lam("_", kernel.Const(opsem.BitVecType), kernel.Lam("_", kernel.Const(opsem.BoolType), kernel.Const(opsem.FalseType))),
+				kernel.Lam("_", natTy, kernel.Const(opsem.FalseType)),
+				kernel.Lam("_", natTy, kernel.Const(opsem.FalseType)),
+				kernel.Const(opsem.FalseType),
+				kernel.Lam("_", natTy, kernel.Const(opsem.FalseType)),
+				kernel.Lam("_", natTy, kernel.Const(opsem.FalseType)),
+				kernel.Lam("_", natTy, kernel.Const(opsem.FalseType)),
+				kernel.Var(0),
+			),
 		)
-		if _, err := env.Prove("_disprove_sym_ksafety", kernel.Arrow(symAgree, kernel.Const(opsem.FalseType)), disproofSym); err != nil {
-			t.Fatalf("kTraceObsAgree must reject asymmetric observation mismatch, got: %v", err)
+		listHeadIsTrue := kernel.Lam("xs", valListTy,
+			kApps(kernel.Const(opsem.ListRec, lOne),
+				valTy,
+				kernel.Lam("_", valListTy, kernel.Prop()),
+				kernel.Const(opsem.FalseType),
+				kernel.Lam("h", valTy, kernel.Lam("_t", valListTy, kernel.Lam("_ih", kernel.Prop(), kernel.App(valBoolDisc, kernel.Var(2))))),
+				kernel.Var(0),
+			),
+		)
+		listTailIsNil := kernel.Lam("xs", valListTy,
+			kApps(kernel.Const(opsem.ListRec, lOne),
+				valTy,
+				kernel.Lam("_", valListTy, kernel.Prop()),
+				kernel.Const(opsem.TrueType),
+				kernel.Lam("_h", valTy, kernel.Lam("t", valListTy, kernel.Lam("_ih", kernel.Prop(),
+					kApps(kernel.Const(opsem.ListRec, lOne),
+						valTy,
+						kernel.Lam("_", valListTy, kernel.Prop()),
+						kernel.Const(opsem.TrueType),
+						kernel.Lam("_", valTy, kernel.Lam("_", valListTy, kernel.Lam("_", kernel.Prop(), kernel.Const(opsem.FalseType)))),
+						kernel.Var(1),
+					),
+				))),
+				kernel.Var(0),
+			),
+		)
+
+		// (a) Stuttering [] vs [true] MUST satisfy kSafetyPrefixAgree!
+		stutterAgree := kSafetyPrefixAgree(trs, tri)
+		s1 := mkSafeTy(trs)
+		s2 := mkSafeTy(tri)
+		pT := mkPrefTy(trs, tri)
+		tT := mkTermAgreeTy(trs, tri)
+		prefPf := kernel.Lam("_n", natTy, kernel.Lam("_m", natTy,
+			kApps(kernel.Const(opsem.OrInl),
+				kListPrefix(nilVal, oneObs),
+				kListPrefix(oneObs, nilVal),
+				kApps(kernel.Const(opsem.ExistsMk, lOne),
+					valListTy,
+					kernel.Lam("suf", valListTy, kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, nilVal, kernel.Var(0)), oneObs)),
+					oneObs,
+					kApps(kernel.Const("Eq.refl", lOne), valListTy, oneObs),
+				),
+			),
+		))
+		termPf := kernel.Lam("_n", natTy, kernel.Lam("_m", natTy, kernel.Lam("g1", gTy, kernel.Lam("g2", gTy,
+			kernel.Lam("h1", kEq(sysCfgTy, mkRun(nilVal), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(1))),
+				kernel.Lam("_h2", kEq(sysCfgTy, mkRun(oneObs), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(1))),
+					kApps(kernel.Const("False.rec", kernel.Zero()),
+						kernel.Lam("_", kernel.Const(opsem.FalseType),
+							kEq(valListTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(4)), kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(3))),
+						),
+						kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+							sysCfgTy, mkRun(nilVal),
+							kernel.Lam("c", sysCfgTy, kernel.Lam("_", kEq(sysCfgTy, mkRun(nilVal), kernel.Var(0)),
+								kApps(kernel.Const(opsem.SysConfigRec, lOne),
+									kernel.Lam("_", sysCfgTy, kernel.Prop()),
+									kernel.Lam("_", kernel.Const(opsem.SysStateType), kernel.Const(opsem.TrueType)),
+									kernel.Const(opsem.FalseType),
+									kernel.Lam("_", gTy, kernel.Const(opsem.FalseType)),
+									kernel.Lam("_", valTy, kernel.Lam("_", gTy, kernel.Const(opsem.FalseType))),
+									kernel.Var(1),
+								),
+							)),
+							kernel.Const(opsem.TrueIntro),
+							kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(3)),
+							kernel.Var(1),
+						),
+					),
+				),
+			),
+		))))
+		stutterProof := kApps(kernel.Const(opsem.AndIntro), s1, kAnd(s2, kAnd(pT, tT)),
+			mkSafeProof(trs, mkRun(nilVal)),
+			kApps(kernel.Const(opsem.AndIntro), s2, kAnd(pT, tT),
+				mkSafeProof(tri, mkRun(oneObs)),
+				kApps(kernel.Const(opsem.AndIntro), pT, tT, prefPf, termPf),
+			),
+		)
+		if _, err := env.Prove("_prove_stutter_ksafety", stutterAgree, stutterProof); err != nil {
+			t.Fatalf("stuttering [] vs [true] MUST satisfy kSafetyPrefixAgree, got: %v", err)
 		}
+
+		// (b) Divergent obs [true] vs [false] MUST NOT satisfy kSafetyPrefixAgree!
+		trFalse := kernel.Lam("_", natTy, mkRun(falseObs))
+		divAgree := kSafetyPrefixAgree(tri, trFalse)
+		divNoHead := func(lhs, rhs, discPf kernel.Term) kernel.Term {
+			return kApps(kernel.Const(opsem.ExistsRec, lOne),
+				valListTy,
+				kernel.Lam("suf", valListTy, kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, lhs, kernel.Var(0)), rhs)),
+				kernel.Lam("_", kListPrefix(lhs, rhs), kernel.Const(opsem.FalseType)),
+				kernel.Lam("suf", valListTy, kernel.Lam("heq", kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, lhs, kernel.Var(0)), rhs),
+					kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+						valListTy,
+						kApps(kernel.Const(opsem.ListAppend), valTy, lhs, kernel.Var(1)),
+						kernel.Lam("xs", valListTy, kernel.Lam("_", kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, lhs, kernel.Var(2)), kernel.Var(0)), kernel.App(listHeadIsTrue, kernel.Var(1)))),
+						discPf,
+						rhs,
+						kernel.Var(0),
+					),
+				)),
+				kernel.Var(0),
+			)
+		}
+		divS1 := mkSafeTy(tri)
+		divS2 := mkSafeTy(trFalse)
+		divPT := mkPrefTy(tri, trFalse)
+		divTT := mkTermAgreeTy(tri, trFalse)
+		divPref := kernel.Lam("h", divAgree,
+			kernel.App(
+				kernel.App(
+					andLeft(divPT, divTT, andRight(divS2, kAnd(divPT, divTT), andRight(divS1, kAnd(divS2, kAnd(divPT, divTT)), kernel.Var(0)))),
+					kernel.Const(opsem.NatZero),
+				),
+				kernel.Const(opsem.NatZero),
+			),
+		)
+		divDisproof := kernel.Lam("h", divAgree,
+			kApps(kernel.Const(opsem.OrRec),
+				kListPrefix(oneObs, falseObs),
+				kListPrefix(falseObs, oneObs),
+				kernel.Lam("_", kOr(kListPrefix(oneObs, falseObs), kListPrefix(falseObs, oneObs)), kernel.Const(opsem.FalseType)),
+				kernel.Lam("_hl", kListPrefix(oneObs, falseObs),
+					divNoHead(oneObs, falseObs, kernel.Const(opsem.TrueIntro)),
+				),
+				kernel.Lam("_hr", kListPrefix(falseObs, oneObs),
+					kApps(kernel.Const(opsem.ExistsRec, lOne),
+						valListTy,
+						kernel.Lam("suf", valListTy, kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(0)), oneObs)),
+						kernel.Lam("_", kListPrefix(falseObs, oneObs), kernel.Const(opsem.FalseType)),
+						kernel.Lam("suf", valListTy, kernel.Lam("heq", kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(0)), oneObs),
+							kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+								valListTy,
+								oneObs,
+								kernel.Lam("xs", valListTy, kernel.Lam("_", kEq(valListTy, oneObs, kernel.Var(0)), kernel.App(listHeadIsTrue, kernel.Var(1)))),
+								kernel.Const(opsem.TrueIntro),
+								kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(1)),
+								// symmetric rewrite: flip heq via Eq.rec
+								kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+									valListTy,
+									kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(1)),
+									kernel.Lam("y", valListTy, kernel.Lam("_", kEq(valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(2)), kernel.Var(0)),
+										kEq(valListTy, kernel.Var(1), kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(3))))),
+									kApps(kernel.Const("Eq.refl", lOne), valListTy, kApps(kernel.Const(opsem.ListAppend), valTy, falseObs, kernel.Var(1))),
+									oneObs,
+									kernel.Var(0),
+								),
+							),
+						)),
+						kernel.Var(0),
+					),
+				),
+				kernel.App(divPref, kernel.Var(0)),
+			),
+		)
+		if _, err := env.Prove("_disprove_div_ksafety", kernel.Arrow(divAgree, kernel.Const(opsem.FalseType)), divDisproof); err != nil {
+			t.Fatalf("divergent [true] vs [false] must NOT satisfy kSafetyPrefixAgree, got: %v", err)
+		}
+
+		// (c) Unequal terminated obs [true] vs [true, false] MUST NOT satisfy kSafetyPrefixAgree!
+		trTerm1 := kernel.Lam("_", natTy, mkTerm(oneObs))
+		trTerm2 := kernel.Lam("_", natTy, mkTerm(twoObs))
+		termAgree := kSafetyPrefixAgree(trTerm1, trTerm2)
+		tS1 := mkSafeTy(trTerm1)
+		tS2 := mkSafeTy(trTerm2)
+		tPT := mkPrefTy(trTerm1, trTerm2)
+		tTT := mkTermAgreeTy(trTerm1, trTerm2)
+		termDisproof := kernel.Lam("h", termAgree,
+			kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+				valListTy, oneObs,
+				kernel.Lam("xs", valListTy, kernel.Lam("_", kEq(valListTy, oneObs, kernel.Var(0)), kernel.App(listTailIsNil, kernel.Var(1)))),
+				kernel.Const(opsem.TrueIntro),
+				twoObs,
+				kApps(
+					andRight(tPT, tTT, andRight(tS2, kAnd(tPT, tTT), andRight(tS1, kAnd(tS2, kAnd(tPT, tTT)), kernel.Var(0)))),
+					kernel.Const(opsem.NatZero),
+					kernel.Const(opsem.NatZero),
+					mkG(oneObs),
+					mkG(twoObs),
+					kApps(kernel.Const("Eq.refl", lOne), sysCfgTy, mkTerm(oneObs)),
+					kApps(kernel.Const("Eq.refl", lOne), sysCfgTy, mkTerm(twoObs)),
+				),
+			),
+		)
+		if _, err := env.Prove("_disprove_term_mismatch_ksafety", kernel.Arrow(termAgree, kernel.Const(opsem.FalseType)), termDisproof); err != nil {
+			t.Fatalf("unequal terminated [true] vs [true, false] must NOT satisfy kSafetyPrefixAgree, got: %v", err)
+		}
+
+		// (d) Panic and UB on EITHER trace MUST NOT satisfy kSafetyPrefixAgree!
+		disprovePanic1 := func(name string, t1, t2 kernel.Term, isSecond bool) {
+			ag := kSafetyPrefixAgree(t1, t2)
+			sa1 := mkSafeTy(t1)
+			sa2 := mkSafeTy(t2)
+			pa := mkPrefTy(t1, t2)
+			ta := mkTermAgreeTy(t1, t2)
+			var pickSafe kernel.Term
+			if !isSecond {
+				pickSafe = andLeft(sa1, kAnd(sa2, kAnd(pa, ta)), kernel.Var(0))
+			} else {
+				pickSafe = andLeft(sa2, kAnd(pa, ta), andRight(sa1, kAnd(sa2, kAnd(pa, ta)), kernel.Var(0)))
+			}
+			pNoUBTy := kNot(kEq(sysCfgTy, panicCfg, kernel.Const(opsem.SysConfigUB)))
+			pNoPanTy := kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, panicCfg, kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0))))))
+			pf := kernel.Lam("h", ag,
+				kApps(
+					andRight(pNoUBTy, pNoPanTy, kernel.App(pickSafe, kernel.Const(opsem.NatZero))),
+					kernel.App(kernel.Const(opsem.ValBool), kernel.Const(opsem.BoolFalse)),
+					mkG(nilVal),
+					kApps(kernel.Const("Eq.refl", lOne), sysCfgTy, panicCfg),
+				),
+			)
+			if _, err := env.Prove(name, kernel.Arrow(ag, kernel.Const(opsem.FalseType)), pf); err != nil {
+				t.Fatalf("%s: panicking trace must NOT satisfy kSafetyPrefixAgree, got: %v", name, err)
+			}
+		}
+		disproveUB1 := func(name string, t1, t2 kernel.Term, isSecond bool) {
+			ag := kSafetyPrefixAgree(t1, t2)
+			sa1 := mkSafeTy(t1)
+			sa2 := mkSafeTy(t2)
+			pa := mkPrefTy(t1, t2)
+			ta := mkTermAgreeTy(t1, t2)
+			var pickSafe kernel.Term
+			if !isSecond {
+				pickSafe = andLeft(sa1, kAnd(sa2, kAnd(pa, ta)), kernel.Var(0))
+			} else {
+				pickSafe = andLeft(sa2, kAnd(pa, ta), andRight(sa1, kAnd(sa2, kAnd(pa, ta)), kernel.Var(0)))
+			}
+			uNoUBTy := kNot(kEq(sysCfgTy, kernel.Const(opsem.SysConfigUB), kernel.Const(opsem.SysConfigUB)))
+			uNoPanTy := kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, kernel.Const(opsem.SysConfigUB), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0))))))
+			pf := kernel.Lam("h", ag,
+				kernel.App(
+					andLeft(uNoUBTy, uNoPanTy, kernel.App(pickSafe, kernel.Const(opsem.NatZero))),
+					kApps(kernel.Const("Eq.refl", lOne), sysCfgTy, kernel.Const(opsem.SysConfigUB)),
+				),
+			)
+			if _, err := env.Prove(name, kernel.Arrow(ag, kernel.Const(opsem.FalseType)), pf); err != nil {
+				t.Fatalf("%s: UB trace must NOT satisfy kSafetyPrefixAgree, got: %v", name, err)
+			}
+		}
+		disprovePanic1("_disprove_panic_tr1_ksafety", triPanic, trs, false)
+		disprovePanic1("_disprove_panic_tr2_ksafety", trs, triPanic, true)
+		disproveUB1("_disprove_ub_tr1_ksafety", triUB, trs, false)
+		disproveUB1("_disprove_ub_tr2_ksafety", trs, triUB, true)
 	})
 
 	// 3. Rung3Liveness Sequential defaults to WeakFair; explicit Concurrent(NoFairness) stays NoFairness.
