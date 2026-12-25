@@ -16,8 +16,11 @@ import (
 	"strings"
 	"testing"
 
+	"cmd/internal/verifyir"
+	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/elab"
 	"cmd/verify/internal/kernel"
+	"cmd/verify/internal/logic/opsem"
 	"cmd/verify/internal/tcb"
 )
 
@@ -521,6 +524,351 @@ func main() {
 			sumWithout := sha256File(t, binWithout)
 			if sumWith != sumWithout {
 				t.Fatalf("production binary SHA-256 mismatch for %s:\n  with verify/proof files: %s\n  production only:         %s", tc.pkg, sumWith, sumWithout)
+			}
+		})
+	}
+}
+
+func unfoldApps(t kernel.Term) (kernel.Term, []kernel.Term) {
+	var args []kernel.Term
+	cur := t
+	for {
+		app, ok := cur.(kernel.AppTerm)
+		if !ok {
+			break
+		}
+		args = append(args, app.Arg)
+		cur = app.Fn
+	}
+	slices.Reverse(args)
+	return cur, args
+}
+
+func constName(t kernel.Term) (string, bool) {
+	c, ok := t.(kernel.ConstTerm)
+	if !ok {
+		return "", false
+	}
+	return c.Name, true
+}
+
+func decodeNatTerm(t kernel.Term) (int, bool) {
+	n := 0
+	cur := t
+	for {
+		if name, ok := constName(cur); ok && name == opsem.NatZero {
+			return n, true
+		}
+		if app, ok := cur.(kernel.AppTerm); ok {
+			if fn, ok := constName(app.Fn); ok && fn == opsem.NatSucc {
+				n++
+				cur = app.Arg
+				continue
+			}
+		}
+		return 0, false
+	}
+}
+
+func decodeListTerms(t kernel.Term) []kernel.Term {
+	var out []kernel.Term
+	cur := t
+	for {
+		head, args := unfoldApps(cur)
+		if name, ok := constName(head); ok && name == "List.cons" && len(args) == 3 {
+			out = append(out, args[1])
+			cur = args[2]
+			continue
+		}
+		return out
+	}
+}
+
+func walkTerm(t kernel.Term, fn func(kernel.Term)) {
+	fn(t)
+	switch tm := t.(type) {
+	case kernel.AppTerm:
+		walkTerm(tm.Fn, fn)
+		walkTerm(tm.Arg, fn)
+	case kernel.LamTerm:
+		walkTerm(tm.Type, fn)
+		walkTerm(tm.Body, fn)
+	case kernel.PiTerm:
+		walkTerm(tm.Type, fn)
+		walkTerm(tm.Body, fn)
+	case kernel.LetTerm:
+		walkTerm(tm.Type, fn)
+		walkTerm(tm.Val, fn)
+		walkTerm(tm.Body, fn)
+	}
+}
+
+func extractVerifyCfg(t *testing.T, output string) []byte {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "{") && strings.Contains(line, `"VIRPath"`) {
+			if idx := strings.LastIndex(line, "}EOF"); idx >= 0 {
+				line = line[:idx+1]
+			}
+			return []byte(line)
+		}
+	}
+	t.Fatalf("could not find verify.cfg JSON in go verify -x output:\n%s", output)
+	return nil
+}
+
+func repoVerifyTool(t *testing.T, goBin string) string {
+	t.Helper()
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(goBin), ".."))
+	cand := filepath.Join(repoRoot, "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH, "verify")
+	if _, err := os.Stat(cand); err == nil {
+		return cand
+	}
+	t.Fatalf("cannot locate cmd/verify tool at %s", cand)
+	return ""
+}
+
+func TestAcceptanceFaithfulness(t *testing.T) {
+	goBin := repoGoBin(t)
+	verifyBin := repoVerifyTool(t, goBin)
+	root := acceptanceRoot(t)
+
+	cases := []struct {
+		pkg           string
+		requireFuncs  []string
+		requireCalls  []string
+		requireGo     bool
+		checkClosures bool
+	}{
+		{
+			pkg:           "ringbuf",
+			requireFuncs:  []string{"NewRingBuf", "Push", "Pop", "Len", "Cap"},
+			requireCalls:  []string{"NewRingBuf", "Push", "Pop", "Len", "Cap"},
+			requireGo:     true,
+			checkClosures: true,
+		},
+		{
+			pkg:          "tenant",
+			requireFuncs: []string{"NewStore", "HandleRequest"},
+			requireCalls: []string{"NewStore", "HandleRequest"},
+		},
+		{
+			pkg:          "pipeline",
+			requireFuncs: []string{"RunPipeline"},
+			requireCalls: []string{"RunPipeline"},
+			requireGo:    true,
+		},
+		{
+			pkg:          "kvmap",
+			requireFuncs: []string{"RunImplScenario", "RunModelScenario"},
+			requireCalls: []string{"RunImplScenario", "RunModelScenario"},
+		},
+	}
+
+	forbiddenConsts := []string{
+		opsem.BinOpOther,
+		opsem.UnOpOther,
+		opsem.AtomicOther,
+		opsem.ExprOther,
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.pkg, func(t *testing.T) {
+			pkgDir := filepath.Join(root, tc.pkg)
+			out, err := runGo(t, pkgDir, goBin, nil, "verify", "-a", "-work", "-x", "-mode=check", ".")
+			if err != nil {
+				t.Fatalf("go verify -a -work -x -mode=check failed for %s: %v\n%s", tc.pkg, err, out)
+			}
+			for _, line := range strings.Split(string(out), "\n") {
+				if workDir, ok := strings.CutPrefix(strings.TrimSpace(line), "WORK="); ok && workDir != "" {
+					t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+					break
+				}
+			}
+			cfgBytes := extractVerifyCfg(t, string(out))
+			var vcfg Config
+			if err := json.Unmarshal(cfgBytes, &vcfg); err != nil {
+				t.Fatalf("unmarshal verify.cfg: %v\n%s", err, cfgBytes)
+			}
+			if vcfg.VIRPath == "" {
+				t.Fatalf("empty VIRPath in verify.cfg: %s", cfgBytes)
+			}
+
+			tmpDir := t.TempDir()
+			cfgPath := filepath.Join(tmpDir, "verify.cfg")
+			infoPath := filepath.Join(tmpDir, "target-info.json")
+			if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+				t.Fatalf("write cfg: %v", err)
+			}
+			if emitOut, err := exec.Command(verifyBin, "-emit-target-info="+infoPath, cfgPath).CombinedOutput(); err != nil {
+				t.Fatalf("verify -emit-target-info failed: %v\n%s", err, emitOut)
+			}
+
+			certBytes, err := os.ReadFile(infoPath)
+			if err != nil {
+				t.Fatalf("read target-info: %v", err)
+			}
+			cert, err := kernel.DecodeCert(certBytes)
+			if err != nil {
+				t.Fatalf("DecodeCert target-info: %v", err)
+			}
+
+			var targetProg kernel.Term
+			foundProg := false
+			for _, d := range cert.Decls {
+				if d.Name == "__target_program" {
+					targetProg = d.Val
+					foundProg = true
+					break
+				}
+			}
+			if !foundProg {
+				t.Fatalf("target-info missing __target_program declaration")
+			}
+
+			// Load symbol table via the same lowering + elaboration pipeline for readable diagnostics.
+			virPkg, err := verifyir.Read(vcfg.VIRPath)
+			if err != nil {
+				t.Fatalf("verifyir.Read(%s): %v", vcfg.VIRPath, err)
+			}
+			irProg, err := coreir.Lower(virPkg)
+			if err != nil {
+				t.Fatalf("coreir.Lower: %v", err)
+			}
+			embProg, specs, err := elab.ElaborateProgram(irProg, nil)
+			if err != nil {
+				t.Fatalf("elab.ElaborateProgram: %v", err)
+			}
+			idToSym := make(map[int]string, len(embProg.FuncIDs))
+			for name, id := range embProg.FuncIDs {
+				idToSym[id] = name
+			}
+
+			// 1. Forbidden "other" constants must never appear anywhere in __target_program.
+			forbiddenHits := make(map[string]int)
+			walkTerm(targetProg, func(tm kernel.Term) {
+				if name, ok := constName(tm); ok && slices.Contains(forbiddenConsts, name) {
+					forbiddenHits[name]++
+				}
+			})
+			for name, cnt := range forbiddenHits {
+				t.Errorf("forbidden constant %s appeared %d times in %s", name, cnt, tc.pkg)
+			}
+
+			// 2. Inspect CoreGo.Program.mk functions and all Stmt.call / Stmt.go targets.
+			progHead, progArgs := unfoldApps(targetProg)
+			if name, ok := constName(progHead); !ok || name != opsem.ProgramMk || len(progArgs) != 3 {
+				t.Fatalf("unexpected __target_program head: %v (args=%d)", progHead, len(progArgs))
+			}
+			funcTerms := decodeListTerms(progArgs[2])
+			progFuncs := make(map[int]kernel.Term, len(funcTerms))
+			for _, ft := range funcTerms {
+				fh, fa := unfoldApps(ft)
+				if name, ok := constName(fh); !ok || name != opsem.FuncMk || len(fa) != 5 {
+					continue
+				}
+				if id, ok := decodeNatTerm(fa[0]); ok {
+					progFuncs[id] = fa[4] // body
+				}
+			}
+
+			calledIDs := make(map[int]int)
+			goIDs := make(map[int]int)
+			closureCallsPopOrPush := false
+			funcCalls := make(map[int][]int)
+
+			for fid, body := range progFuncs {
+				walkTerm(body, func(tm kernel.Term) {
+					h, a := unfoldApps(tm)
+					name, ok := constName(h)
+					if !ok {
+						return
+					}
+					switch name {
+					case opsem.StmtCall:
+						if len(a) == 3 {
+							if target, ok := decodeNatTerm(a[1]); ok {
+								calledIDs[target]++
+								funcCalls[fid] = append(funcCalls[fid], target)
+								symName := idToSym[fid]
+								targetName := idToSym[target]
+								if strings.Contains(symName, ".func") && (strings.HasSuffix(targetName, ".Pop") || strings.HasSuffix(targetName, ".Push")) {
+									closureCallsPopOrPush = true
+								}
+							}
+						}
+					case opsem.StmtGo:
+						if len(a) == 2 {
+							target, ok := decodeNatTerm(a[0])
+							if !ok || target == 0 {
+								t.Errorf("Stmt.go with zero/invalid funcId in %s (sym=%q)", tc.pkg, idToSym[fid])
+								return
+							}
+							goIDs[target]++
+							funcCalls[fid] = append(funcCalls[fid], target)
+							if _, exists := progFuncs[target]; !exists {
+								t.Errorf("Stmt.go targets missing funcId %d (%q) from %q", target, idToSym[target], idToSym[fid])
+							}
+						}
+					}
+				})
+			}
+
+			matchSym := func(short string) (int, string, bool) {
+				for id := range progFuncs {
+					sym := idToSym[id]
+					if strings.HasSuffix(sym, "."+short) || sym == short {
+						return id, sym, true
+					}
+				}
+				return 0, "", false
+			}
+
+			for _, req := range tc.requireFuncs {
+				id, sym, ok := matchSym(req)
+				if !ok {
+					t.Errorf("missing required function %q in CoreGo.Program for %s", req, tc.pkg)
+					continue
+				}
+				t.Logf("func %s -> id=%d (%s)", req, id, sym)
+			}
+
+			for _, req := range tc.requireCalls {
+				id, sym, ok := matchSym(req)
+				if !ok {
+					t.Errorf("cannot check call to missing function %q in %s", req, tc.pkg)
+					continue
+				}
+				total := calledIDs[id] + goIDs[id]
+				if total == 0 {
+					t.Errorf("required function %q (id=%d, %s) is never called or launched in %s", req, id, sym, tc.pkg)
+				} else {
+					t.Logf("calls to %s (id=%d): call=%d go=%d", req, id, calledIDs[id], goIDs[id])
+				}
+			}
+
+			if tc.requireGo && len(goIDs) == 0 {
+				t.Errorf("expected at least one non-zero Stmt.go in %s", tc.pkg)
+			}
+			if tc.checkClosures && !closureCallsPopOrPush {
+				t.Errorf("expected ringbuf closure to call Push or Pop")
+			}
+
+			// Verify entry funcs for kvmap actually call RunImplScenario / RunModelScenario.
+			if tc.pkg == "kvmap" {
+				for _, s := range specs {
+					implID, _, _ := matchSym("RunImplScenario")
+					modelID, _, _ := matchSym("RunModelScenario")
+					if !slices.Contains(funcCalls[s.EntryFuncID], implID) {
+						t.Errorf("kvmap entry func %d (%s) does not call RunImplScenario (%d); calls=%v",
+							s.EntryFuncID, idToSym[s.EntryFuncID], implID, funcCalls[s.EntryFuncID])
+					}
+					if !slices.Contains(funcCalls[s.ModelEntryFuncID], modelID) {
+						t.Errorf("kvmap model entry func %d (%s) does not call RunModelScenario (%d); calls=%v",
+							s.ModelEntryFuncID, idToSym[s.ModelEntryFuncID], modelID, funcCalls[s.ModelEntryFuncID])
+					}
+				}
 			}
 		})
 	}

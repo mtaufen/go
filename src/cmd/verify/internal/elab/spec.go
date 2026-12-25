@@ -95,6 +95,7 @@ type EmbeddedProgram struct {
 	Term          kernel.Term
 	EntryFuncIDs  map[string]int
 	ModelEntryIDs map[string]int
+	FuncIDs       map[string]int
 }
 
 // ToSpecMeta projects s into tcb.SpecMeta for manifest construction.
@@ -344,6 +345,7 @@ func ElaborateProgram(prog *coreir.Program, depVSums map[string]*tcb.VSum) (*Emb
 		Term:          pTerm,
 		EntryFuncIDs:  make(map[string]int, len(pending)),
 		ModelEntryIDs: make(map[string]int, len(pending)),
+		FuncIDs:       funcIDs,
 	}
 	obligations := make([]SpecObligation, 0, len(pending))
 	for _, p := range pending {
@@ -1110,6 +1112,9 @@ func rewriteWorkloadStmt(prog *coreir.Program, st coreir.Stmt, specClosureSet, k
 					},
 				}, true
 			case "Observe":
+				if len(args) == 1 && args[0].Kind == coreir.ExprCompLit && args[0].Op == "SLICELIT" {
+					args = args[0].Args
+				}
 				rwArgs := make([]coreir.Expr, len(args))
 				for i := range args {
 					rwArgs[i] = rewriteWorkloadExpr(prog, args[i], specClosureSet, keepClosures)
@@ -1563,16 +1568,16 @@ func extractFuncSymID(fnTerm kernel.Term) (int, bool) {
 	return decodeNatTerm(args[0])
 }
 
-func isOptionNoneTerm(t kernel.Term) bool {
+func isListNilTerm(t kernel.Term) bool {
 	head, args := unpackApps(t)
 	hc, ok := head.(kernel.ConstTerm)
-	return ok && hc.Name == opsem.OptionNone && len(args) == 1
+	return ok && hc.Name == opsem.ListNil && len(args) == 1
 }
 
 func rewriteStmtMarkers(t kernel.Term, assertID, observeID int) kernel.Term {
 	head, args := unpackApps(t)
 	if hc, ok := head.(kernel.ConstTerm); ok && hc.Name == opsem.StmtCall && len(args) == 3 {
-		if isOptionNoneTerm(args[0]) {
+		if isListNilTerm(args[0]) {
 			if fid, ok := decodeNatTerm(args[1]); ok {
 				if fid == assertID {
 					if es, ok := unpackList(args[2]); ok && len(es) >= 1 {
