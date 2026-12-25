@@ -6,6 +6,7 @@ package kernel
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -184,8 +185,9 @@ func toWireLevel(l Level) (wireLevel, error) {
 }
 
 const (
-	maxCertBytes = 16 << 20 // 16 MiB raw certificate size cap
-	maxCertDepth = 256      // maximum nesting depth for wire levels and terms
+	maxCertBytes        = 16 << 20 // 16 MiB wire certificate size cap
+	maxDecodedCertBytes = 64 << 20 // 64 MiB decompressed JSON certificate size cap
+	maxCertDepth        = 256      // maximum nesting depth for wire levels and terms
 )
 
 func fromWireLevel(w wireLevel, depth int) (Level, error) {
@@ -506,11 +508,36 @@ func EncodeCert(c Certificate) ([]byte, error) {
 	return json.Marshal(wc)
 }
 
-// DecodeCert strictly decodes a Certificate encoded by EncodeCert, rejecting
-// unknown fields, trailing bytes, and malformed level/term encodings.
+// DecodeCert strictly decodes a Certificate encoded by EncodeCert (plain JSON
+// or a single deterministic gzip member), rejecting unknown fields, trailing
+// bytes, oversized payloads, and malformed level/term encodings.
 func DecodeCert(b []byte) (Certificate, error) {
 	if len(b) > maxCertBytes {
 		return Certificate{}, fmt.Errorf("decode certificate: size %d exceeds maximum %d bytes", len(b), maxCertBytes)
+	}
+	if len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b {
+		r := bytes.NewReader(b)
+		gz, err := gzip.NewReader(r)
+		if err != nil {
+			return Certificate{}, fmt.Errorf("decode certificate: gzip: %w", err)
+		}
+		gz.Multistream(false)
+		decoded, err := io.ReadAll(io.LimitReader(gz, maxDecodedCertBytes+1))
+		if err != nil {
+			_ = gz.Close()
+			return Certificate{}, fmt.Errorf("decode certificate: gzip read: %w", err)
+		}
+		if len(decoded) > maxDecodedCertBytes {
+			_ = gz.Close()
+			return Certificate{}, fmt.Errorf("decode certificate: decompressed certificate exceeds maximum %d bytes", maxDecodedCertBytes)
+		}
+		if err := gz.Close(); err != nil {
+			return Certificate{}, fmt.Errorf("decode certificate: gzip close: %w", err)
+		}
+		if r.Len() > 0 {
+			return Certificate{}, fmt.Errorf("decode certificate: trailing data after gzip stream")
+		}
+		b = decoded
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()

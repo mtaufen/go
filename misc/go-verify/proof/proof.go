@@ -4,7 +4,9 @@
 package proof
 
 import (
+	"bytes"
 	"cmp"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 const certDraftVersion = 1
@@ -292,10 +295,25 @@ func (b *Builder) EmitCert(path string) error {
 		if cert.KernelHash == "" {
 			return fmt.Errorf("proof: cannot emit kernel certificate without kernel_hash (set VERIFY_KERNEL_HASH or call SetKernelHash)")
 		}
-		data, err = json.Marshal(cert)
+		raw, err := json.Marshal(cert)
 		if err != nil {
 			return err
 		}
+		var buf bytes.Buffer
+		gz, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+		if err != nil {
+			return err
+		}
+		gz.Header.ModTime = time.Time{}
+		gz.Header.OS = 255 // unknown OS for cross-platform determinism
+		if _, err := gz.Write(raw); err != nil {
+			_ = gz.Close()
+			return err
+		}
+		if err := gz.Close(); err != nil {
+			return err
+		}
+		data = buf.Bytes()
 	} else {
 		invs := make([]invariantEntry, len(b.invariants))
 		copy(invs, b.invariants)

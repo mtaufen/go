@@ -2,7 +2,11 @@ package proof
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -211,5 +215,78 @@ func TestEntryFuncIDHelpers(t *testing.T) {
 	}
 	if _, err := b.EntryFuncID("Missing"); err == nil {
 		t.Fatal("expected error for missing EntryFuncID")
+	}
+}
+
+func TestEmitCertDeterministicGzipAndLoadTargetInfo(t *testing.T) {
+	dir := t.TempDir()
+	b := NewBuilder("example.com/demo")
+	b.SetKernelHash("deadbeef")
+	prop := Arrow(Const("Prop"), Const("Prop"))
+	pf := Fun("p", Const("Prop"), func(p Term) Term { return p })
+	b.AddTheorem("id_prop", prop, pf)
+
+	p1 := filepath.Join(dir, "c1.vcert")
+	p2 := filepath.Join(dir, "c2.vcert")
+	if err := b.EmitCert(p1); err != nil {
+		t.Fatalf("EmitCert(1) failed: %v", err)
+	}
+	if err := b.EmitCert(p2); err != nil {
+		t.Fatalf("EmitCert(2) failed: %v", err)
+	}
+	b1, err := os.ReadFile(p1)
+	if err != nil {
+		t.Fatalf("ReadFile(1) failed: %v", err)
+	}
+	b2, err := os.ReadFile(p2)
+	if err != nil {
+		t.Fatalf("ReadFile(2) failed: %v", err)
+	}
+	if len(b1) < 2 || b1[0] != 0x1f || b1[1] != 0x8b {
+		t.Fatalf("EmitCert did not produce gzip header")
+	}
+	if !bytes.Equal(b1, b2) {
+		t.Fatalf("EmitCert gzip output is not deterministic")
+	}
+
+	// Verify gzip decompresses to valid strict JSON Certificate.
+	gzr, err := gzip.NewReader(bytes.NewReader(b1))
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	raw, err := io.ReadAll(gzr)
+	if err != nil {
+		t.Fatalf("gzip read failed: %v", err)
+	}
+	if err := gzr.Close(); err != nil {
+		t.Fatalf("gzip close failed: %v", err)
+	}
+	var cert Certificate
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cert); err != nil {
+		t.Fatalf("decode cert JSON failed: %v", err)
+	}
+	if cert.KernelHash != "deadbeef" || len(cert.Theorems) != 1 || cert.Theorems[0].Name != "id_prop" {
+		t.Fatalf("unexpected decoded cert: %+v", cert)
+	}
+
+	// Verify loadTargetInfo accepts both gzipped and plain JSON.
+	t.Setenv("VERIFY_TARGET_INFO", p1)
+	tiGZ, err := loadTargetInfo()
+	if err != nil {
+		t.Fatalf("loadTargetInfo(gzip) failed: %v", err)
+	}
+	plain := filepath.Join(dir, "plain.json")
+	if err := os.WriteFile(plain, raw, 0o644); err != nil {
+		t.Fatalf("WriteFile(plain) failed: %v", err)
+	}
+	t.Setenv("VERIFY_TARGET_INFO", plain)
+	tiPlain, err := loadTargetInfo()
+	if err != nil {
+		t.Fatalf("loadTargetInfo(plain) failed: %v", err)
+	}
+	if !reflect.DeepEqual(tiGZ, tiPlain) {
+		t.Fatalf("loadTargetInfo mismatch between gzip and plain JSON")
 	}
 }

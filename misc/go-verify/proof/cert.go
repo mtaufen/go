@@ -2,6 +2,7 @@ package proof
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -385,6 +386,31 @@ func loadTargetInfo() (Certificate, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Certificate{}, fmt.Errorf("proof: read VERIFY_TARGET_INFO %s: %w", path, err)
+	}
+	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+		const maxDecodedBytes = 64 << 20
+		r := bytes.NewReader(data)
+		gz, err := gzip.NewReader(r)
+		if err != nil {
+			return Certificate{}, fmt.Errorf("proof: decompress VERIFY_TARGET_INFO %s: %w", path, err)
+		}
+		gz.Multistream(false)
+		decoded, err := io.ReadAll(io.LimitReader(gz, maxDecodedBytes+1))
+		if err != nil {
+			_ = gz.Close()
+			return Certificate{}, fmt.Errorf("proof: decompress VERIFY_TARGET_INFO %s: %w", path, err)
+		}
+		if len(decoded) > maxDecodedBytes {
+			_ = gz.Close()
+			return Certificate{}, fmt.Errorf("proof: decompressed VERIFY_TARGET_INFO %s exceeds maximum %d bytes", path, maxDecodedBytes)
+		}
+		if err := gz.Close(); err != nil {
+			return Certificate{}, fmt.Errorf("proof: close gzip VERIFY_TARGET_INFO %s: %w", path, err)
+		}
+		if r.Len() > 0 {
+			return Certificate{}, fmt.Errorf("proof: trailing data after gzip stream in VERIFY_TARGET_INFO %s", path)
+		}
+		data = decoded
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()

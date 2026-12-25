@@ -6,6 +6,7 @@ package kernel
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -1216,6 +1217,71 @@ func TestDecodeCertRejectsOversizedAndOverNested(t *testing.T) {
 	oversized := make([]byte, maxCertBytes+1)
 	if _, err := DecodeCert(oversized); err == nil {
 		t.Fatalf("DecodeCert accepted oversized payload (%d bytes > %d)", len(oversized), maxCertBytes)
+	}
+}
+
+func TestDecodeCertGzipRoundTripAndBounds(t *testing.T) {
+	// 1. Valid gzipped certificate round-trips through DecodeCert and VerifyCert.
+	env := NewEnv()
+	cert := Certificate{
+		Version:    CertVersion,
+		KernelHash: KernelHash(),
+		Theorems: []TheoremCert{{
+			Name:  "id_prop",
+			Prop:  Pi("p", Prop(), Arrow(Var(0), Var(0))),
+			Proof: Lam("p", Prop(), Lam("h", Var(0), Var(0))),
+		}},
+	}
+	raw, err := EncodeCert(cert)
+	if err != nil {
+		t.Fatalf("EncodeCert failed: %v", err)
+	}
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	if _, err := gzw.Write(raw); err != nil {
+		t.Fatalf("gzip write failed: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close failed: %v", err)
+	}
+	decoded, err := DecodeCert(gzBuf.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeCert(gzip) failed: %v", err)
+	}
+	thms, err := VerifyCert(env, decoded)
+	if err != nil {
+		t.Fatalf("VerifyCert(gzip) failed: %v", err)
+	}
+	if len(thms) != 1 || thms[0].Name() != "id_prop" {
+		t.Fatalf("unexpected theorems: %v", thms)
+	}
+
+	// 2. Trailing garbage after a valid gzip member must be rejected.
+	withTrailing := append(slices.Clone(gzBuf.Bytes()), 0x00)
+	if _, err := DecodeCert(withTrailing); err == nil {
+		t.Fatalf("DecodeCert accepted trailing bytes after gzip stream")
+	}
+
+	// 3. Gzip decompression bomb exceeding maxDecodedCertBytes must be rejected.
+	var bomb bytes.Buffer
+	bw, err := gzip.NewWriterLevel(&bomb, gzip.BestCompression)
+	if err != nil {
+		t.Fatalf("gzip.NewWriterLevel failed: %v", err)
+	}
+	chunk := bytes.Repeat([]byte(" "), 1<<20) // 1 MiB of spaces compresses to ~1 KiB
+	for i := 0; i < (maxDecodedCertBytes>>20)+1; i++ {
+		if _, err := bw.Write(chunk); err != nil {
+			t.Fatalf("bomb write failed: %v", err)
+		}
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("bomb close failed: %v", err)
+	}
+	if len(bomb.Bytes()) > maxCertBytes {
+		t.Fatalf("test bomb unexpectedly exceeded wire cap: %d", len(bomb.Bytes()))
+	}
+	if _, err := DecodeCert(bomb.Bytes()); err == nil {
+		t.Fatalf("DecodeCert accepted gzip decompression bomb (> %d bytes)", maxDecodedCertBytes)
 	}
 }
 
