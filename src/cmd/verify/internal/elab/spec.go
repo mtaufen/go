@@ -1857,18 +1857,25 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 	sysCfgTy := kernel.Const(opsem.SysConfigType)
 	gTy := kernel.Const(opsem.GlobalStateType)
 	valTy := kernel.Const(opsem.ValType)
+	progTy := kernel.Const(opsem.ProgramType)
 
-	initEntry := kApps(kernel.Const(opsem.InitSysConfig), pTerm, kNatLit(ob.EntryFuncID))
-	initModel := kApps(kernel.Const(opsem.InitSysConfig), pTerm, kNatLit(ob.ModelEntryFuncID))
+	entryIDTerm := kNatLit(ob.EntryFuncID)
+	modelIDTerm := kNatLit(ob.ModelEntryFuncID)
+	initWith := func(p, id kernel.Term) kernel.Term {
+		return kApps(kernel.Const(opsem.InitSysConfig), p, id)
+	}
 
-	// Note: pTerm, initEntry, and initModel are closed terms, so no de Bruijn
-	// shifting is required for them under binders.
+	// Bind pTerm once via LetTerm so kernel IsSort(prop) type-checks the embedded
+	// CoreGo.Program AST a single time instead of once per reference, and .vcert
+	// certificates avoid 2x-4x duplication of Program.mk inside theorem props.
+	var body kernel.Term
 	switch ob.Class {
 	case Rung123Safety:
-		// Outer binder: 0=tr
-		return kernel.Pi("tr", infTrTy, kArrows(
-			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+		// Under [p, tr]: p=1, tr=0 (kernel.Arrow auto-shifts subsequent args).
+		p1 := kernel.Var(1)
+		body = kernel.Pi("tr", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), p1, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initWith(p1, entryIDTerm)),
 			kernel.Pi("n", natTy, kAnd(
 				kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
 				kernel.Pi("pv", valTy, kernel.Pi("g", gTy,
@@ -1880,15 +1887,16 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 		if kTraces > 2 {
 			kTerm := kNatLit(kTraces)
 			trsTy := kernel.Arrow(natTy, infTrTy)
-			// Outer binder: 0=trs
+			// Under [p, trs, i]: p=2, trs=1, i=0.
+			p2 := kernel.Var(2)
 			hyp := kernel.Pi("i", natTy, kernel.Arrow(
 				kApps(kernel.Const(opsem.NatLt), kernel.Var(0), kTerm),
 				kAnd(
-					kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.App(kernel.Var(1), kernel.Var(0))),
-					kEq(sysCfgTy, kernel.App(kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.NatZero)), initEntry),
+					kApps(kernel.Const(opsem.ValidInfTrace), p2, kernel.App(kernel.Var(1), kernel.Var(0))),
+					kEq(sysCfgTy, kernel.App(kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.NatZero)), initWith(p2, entryIDTerm)),
 				),
 			))
-			// Under trs, i, j: trs=2, i=1, j=0
+			// Under [p, trs, i, j]: trs=2, i=1, j=0.
 			concl := kernel.Pi("i", natTy, kernel.Pi("j", natTy, kArrows(
 				kApps(kernel.Const(opsem.NatLt), kernel.Var(1), kTerm),
 				kApps(kernel.Const(opsem.NatLt), kernel.Var(0), kTerm),
@@ -1897,16 +1905,19 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 					kernel.App(kernel.Var(2), kernel.Var(0)),
 				),
 			)))
-			return kernel.Pi("trs", trsTy, kernel.Arrow(hyp, concl))
+			body = kernel.Pi("trs", trsTy, kernel.Arrow(hyp, concl))
+		} else {
+			// Under [p, tr1, tr2]: p=2, tr1=1, tr2=0.
+			p2 := kernel.Var(2)
+			initEntry := initWith(p2, entryIDTerm)
+			body = kernel.Pi("tr1", infTrTy, kernel.Pi("tr2", infTrTy, kArrows(
+				kApps(kernel.Const(opsem.ValidInfTrace), p2, kernel.Var(1)),
+				kApps(kernel.Const(opsem.ValidInfTrace), p2, kernel.Var(0)),
+				kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Const(opsem.NatZero)), initEntry),
+				kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+				kSafetyPrefixAgree(kernel.Var(1), kernel.Var(0)),
+			)))
 		}
-		// Outer binders: 1=tr1, 0=tr2
-		return kernel.Pi("tr1", infTrTy, kernel.Pi("tr2", infTrTy, kArrows(
-			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(1)),
-			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-			kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Const(opsem.NatZero)), initEntry),
-			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
-			kSafetyPrefixAgree(kernel.Var(1), kernel.Var(0)),
-		)))
 	case Rung3Liveness:
 		fairCtor := opsem.FairnessNo
 		switch ob.Fairness {
@@ -1916,11 +1927,12 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 			fairCtor = opsem.FairnessStrong
 		}
 		anyAction := kernel.Lam("_", sysCfgTy, kernel.Lam("_", sysCfgTy, kernel.Const(opsem.TrueType)))
-		progStepAct := kApps(kernel.Const(live.ProgAction), pTerm, anyAction)
-		// Outer binder: 0=tr
-		return kernel.Pi("tr", infTrTy, kArrows(
-			kApps(kernel.Const(opsem.FairInfTrace), pTerm, kernel.Const(fairCtor), progStepAct, kernel.Var(0)),
-			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+		// Under [p, tr]: p=1, tr=0.
+		p1 := kernel.Var(1)
+		progStepAct := kApps(kernel.Const(live.ProgAction), p1, anyAction)
+		body = kernel.Pi("tr", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.FairInfTrace), p1, kernel.Const(fairCtor), progStepAct, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initWith(p1, entryIDTerm)),
 			kExists(natTy, kernel.Lam("n", natTy,
 				kExists(gTy, kernel.Lam("g", gTy,
 					kEq(sysCfgTy, kernel.App(kernel.Var(2), kernel.Var(1)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
@@ -1928,22 +1940,26 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 			)),
 		))
 	case Rung3HyperRefines:
-		// Outer binder: 0=tri
-		return kernel.Pi("tri", infTrTy, kArrows(
-			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+		// Under [p, tri]: p=1, tri=0; under [p, tri, trs]: p=2, tri=1, trs=0.
+		p1 := kernel.Var(1)
+		p2 := kernel.Var(2)
+		body = kernel.Pi("tri", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), p1, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initWith(p1, entryIDTerm)),
 			kExists(infTrTy, kernel.Lam("trs", infTrTy, kAnd(
-				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+				kApps(kernel.Const(opsem.ValidInfTrace), p2, kernel.Var(0)),
 				kAnd(
-					kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initModel),
+					kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initWith(p2, modelIDTerm)),
 					kOneSideAgree(kernel.Var(1), kernel.Var(0)),
 				),
 			))),
 		))
 	default:
-		return kernel.Pi("tr", infTrTy, kArrows(
-			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+		// Under [p, tr]: p=1, tr=0.
+		p1 := kernel.Var(1)
+		body = kernel.Pi("tr", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), p1, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initWith(p1, entryIDTerm)),
 			kernel.Pi("n", natTy, kAnd(
 				kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
 				kernel.Pi("pv", valTy, kernel.Pi("g", gTy,
@@ -1952,6 +1968,7 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 			)),
 		))
 	}
+	return kernel.Let("p", progTy, pTerm, body)
 }
 
 func isVerifyPkgPath(sym string) bool {
