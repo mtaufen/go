@@ -1257,10 +1257,11 @@ func TestOpSemConcreteAssertObserveAndInit(t *testing.T) {
 	lhX1 := mkList(heapEntryTy, mkPair(natTy, valTy, mkNat(5), val1))
 	lhP1 := mkList(heapEntryTy, mkPair(natTy, valTy, mkNat(10), val1))
 	vc0T2 := mkVC([2]int{0, 2})
+	vc0T3 := mkVC([2]int{0, 3})
 
 	locX0 := mkLoc(lhX0, emptyDefers, noPanic, vc0T1, emptyFrames)
-	locX1 := mkLoc(lhX1, emptyDefers, noPanic, vc0T2, emptyFrames)
-	frameX0 := apps(kernel.Const(opsem.CallFrameMk), someNat(5), lhX0, emptyDefers)
+	locX1 := mkLoc(lhX1, emptyDefers, noPanic, vc0T3, emptyFrames)
+	frameX0 := apps(kernel.Const(opsem.CallFrameMk), someNat(5), lhX0, emptyDefers, noPanic)
 	locCallee := mkLoc(lhP1, emptyDefers, noPanic, vc0T2, mkList(frameTy, frameX0))
 	callRunBody := apps(kernel.Const(opsem.StmtCallRun), someNat(5), retParam)
 	callRunRet := apps(kernel.Const(opsem.StmtCallRun), someNat(5), kernel.App(kernel.Const(opsem.StmtReturnRun), someExpr(apps(kernel.Const(opsem.ExprIdent), mkNat(10), u8IRTy))))
@@ -1388,7 +1389,10 @@ func TestOpSemConcreteAssertObserveAndInit(t *testing.T) {
 				apps(kernel.Const(opsem.CanSeqLeftEqMk), callRunRet),
 				apps(kernel.Const(opsem.StepCallRunReturn),
 					progSeq, mkNat(0), someNat(5), apps(kernel.Const(opsem.ExprIdent), mkNat(10), u8IRTy), val1,
-					lhP1, lhX0, lhX1, emptyDefers, emptyFrames, vc0T2, g0,
+					lhP1, lhX0, lhX1, emptyDefers, noPanic, vc0T2, vc0T3, emptyFrames,
+					emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, mkNat(0), emptyObs,
+					apps(kernel.Const(opsem.VCTickEqMk), vc0T2, mkNat(0)),
+					apps(kernel.Const(opsem.NoExprGlobalRaceIdent), emptyAccs, vc0T3, mkNat(0), mkNat(10), u8IRTy),
 					apps(kernel.Const(opsem.EvalEqIdent), lhP1, emptyHeap, mkNat(10), u8IRTy),
 					apps(kernel.Const(opsem.WriteOptLocalEqMk), lhX0, someNat(5), val1),
 				),
@@ -1433,7 +1437,7 @@ func TestOpSemConcreteAssertObserveAndInit(t *testing.T) {
 	sF3 := mkSys(emptyThs, g0)
 	if _, err := env.Prove("seq_step_done_skip",
 		apps(kernel.Const(opsem.SysStep), progSeq, sF2, sF3),
-		apps(kernel.Const(opsem.SysStepDoneSkip), progSeq, emptyThs, emptyThs, mkNat(0), lhX1, vc0T2, g0),
+		apps(kernel.Const(opsem.SysStepDoneSkip), progSeq, emptyThs, emptyThs, mkNat(0), lhX1, vc0T3, g0),
 	); err != nil {
 		t.Fatalf("seq step done skip failed: %v", err)
 	}
@@ -1451,4 +1455,231 @@ func TestOpSemConcreteAssertObserveAndInit(t *testing.T) {
 	_ = noneExpr
 	_ = stmtTy
 }
+
+func TestOpSemSoundnessRound1Fixes(t *testing.T) {
+	env := kernel.NewEnv()
+	if err := opsem.Register(env); err != nil {
+		t.Fatalf("opsem.Register failed: %v", err)
+	}
+
+	natTy := kernel.Const(opsem.NatType)
+	boolTy := kernel.Const(opsem.BoolType)
+	valTy := kernel.Const(opsem.ValType)
+	exprTy := kernel.Const(opsem.ExprType)
+	deferTy := kernel.Const(opsem.DeferFrameType)
+	frameTy := kernel.Const(opsem.CallFrameType)
+	accTy := kernel.Const(opsem.AccessType)
+	muEntryTy := apps(kernel.Const(opsem.ProdType), natTy, kernel.Const(opsem.MutexStateType))
+	chEntryTy := apps(kernel.Const(opsem.ProdType), natTy, kernel.Const(opsem.ChanStateType))
+	vcMapEntryTy := apps(kernel.Const(opsem.ProdType), natTy, kernel.Const(opsem.VClockType))
+	heapEntryTy := apps(kernel.Const(opsem.ProdType), natTy, valTy)
+	funcTy := kernel.Const(opsem.FuncType)
+	globalTy := kernel.Const(opsem.GlobalType)
+	u8IRTy := apps(kernel.Const(opsem.TypeInt), kernel.Const(opsem.BitWidthW8), mkBool(false))
+
+	emptyHeap := kernel.App(kernel.Const(opsem.ListNil), heapEntryTy)
+	emptyDefers := kernel.App(kernel.Const(opsem.ListNil), deferTy)
+	emptyFrames := kernel.App(kernel.Const(opsem.ListNil), frameTy)
+	emptyMutexes := kernel.App(kernel.Const(opsem.ListNil), muEntryTy)
+	emptyChans := kernel.App(kernel.Const(opsem.ListNil), chEntryTy)
+	emptyAtomicVC := kernel.App(kernel.Const(opsem.ListNil), vcMapEntryTy)
+	emptyAccs := kernel.App(kernel.Const(opsem.ListNil), accTy)
+	emptyObs := kernel.App(kernel.Const(opsem.ListNil), valTy)
+	emptyVC := mkVC()
+	noPanic := kernel.Const(opsem.PanicNone)
+	noneNat := kernel.App(kernel.Const(opsem.OptionNone), natTy)
+	someNat := func(n int) kernel.Term { return mkOptSome(natTy, mkNat(n)) }
+	someExpr := func(e kernel.Term) kernel.Term { return mkOptSome(exprTy, e) }
+
+	mkLoc := func(lh, ds, pan, vc, fs kernel.Term) kernel.Term {
+		return apps(kernel.Const(opsem.LocalStateMk), lh, ds, pan, vc, fs)
+	}
+	mkG := func(gh, ms, cs, av, ps, na, obs kernel.Term) kernel.Term {
+		return apps(kernel.Const(opsem.GlobalStateMk), gh, ms, cs, av, ps, na, obs)
+	}
+	mkConflictProof := func(vc kernel.Term, t1, a1 int, k1 string, tm1 int, t2, a2 int, k2 string, tm2 int, sameA, sameT bool, seen int, lt bool) kernel.Term {
+		return apps(kernel.Const(opsem.ConflictEqMk),
+			vc, mkNat(t1), mkNat(a1), kernel.Const(k1), mkNat(tm1), mkNat(t2), mkNat(a2), kernel.Const(k2), mkNat(tm2),
+			mkBool(sameA), mkBool(sameT), mkNat(seen), mkBool(lt),
+			apps(kernel.Const(opsem.NatBeqEqMk), mkNat(a1), mkNat(a2)),
+			apps(kernel.Const(opsem.NatBeqEqMk), mkNat(t1), mkNat(t2)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc, mkNat(t1)),
+			apps(kernel.Const(opsem.NatLtbEqMk), mkNat(seen), mkNat(tm1)),
+		)
+	}
+
+	bv1 := mkBV8(1)
+	val1 := apps(kernel.Const(opsem.ValInt), bv1, mkBool(false))
+	e1 := kernel.App(kernel.Const(opsem.ExprLit), apps(kernel.Const(opsem.LitInt), bv1, mkBool(false)))
+	gExpr := apps(kernel.Const(opsem.ExprGlobal), mkNat(0), u8IRTy)
+
+	// Pending plain write by thread 0 at addr 0, time 1 -> races with thread 1 reading addr 0 at time 0 (seen 0 < 1).
+	acc0Wr := apps(kernel.Const(opsem.AccessMk), mkNat(0), mkNat(0), kernel.Const(opsem.AccWrite), mkNat(1))
+	acc1Rd0 := apps(kernel.Const(opsem.AccessMk), mkNat(1), mkNat(0), kernel.Const(opsem.AccRead), mkNat(0))
+	pendingWr := mkList(accTy, acc0Wr)
+	gPending := mkG(emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, pendingWr, mkNat(1), emptyObs)
+	locT1 := mkLoc(emptyHeap, emptyDefers, noPanic, emptyVC, emptyFrames)
+	mkRaceGlob0 := func() kernel.Term {
+		return apps(kernel.Const(opsem.HasExprGlobalRaceGlob),
+			pendingWr, emptyVC, mkNat(1), mkNat(0), u8IRTy, mkNat(0),
+			apps(kernel.Const(opsem.VCGetEqMk), emptyVC, mkNat(1)),
+			apps(kernel.Const(opsem.HasRaceEqCons),
+				acc0Wr, kernel.App(kernel.Const(opsem.ListNil), accTy), emptyVC, acc1Rd0, mkBool(true), mkBool(false),
+				mkConflictProof(emptyVC, 0, 0, opsem.AccWrite, 1, 1, 0, opsem.AccRead, 0, true, false, 0, true),
+				apps(kernel.Const(opsem.HasRaceEqNil), emptyVC, acc1Rd0)))
+	}
+
+	pEmpty := apps(kernel.Const(opsem.ProgramMk), mkNat(8), mkList(globalTy), mkList(funcTy))
+
+	// 1. Critical fix: racing global in base / idxE of field/index ops steps to ConfigUB.
+	if _, err := env.Prove("read_field_base_race_ub",
+		apps(kernel.Const(opsem.Step), pEmpty, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning),
+				apps(kernel.Const(opsem.StmtAssign), apps(kernel.Const(opsem.ExprIdent), mkNat(9), u8IRTy), apps(kernel.Const(opsem.ExprSelector), gExpr, mkNat(0))),
+				locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepReadFieldBaseRace),
+			pEmpty, mkNat(1), mkNat(9), u8IRTy, gExpr, mkNat(0), locT1, gPending,
+			mkRaceGlob0())); err != nil {
+		t.Fatalf("StepReadFieldBaseRace proof failed: %v", err)
+	}
+	if _, err := env.Prove("write_field_base_race_ub",
+		apps(kernel.Const(opsem.Step), pEmpty, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning),
+				apps(kernel.Const(opsem.StmtAssign), apps(kernel.Const(opsem.ExprSelector), gExpr, mkNat(0)), e1),
+				locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepWriteFieldBaseRace),
+			pEmpty, mkNat(1), gExpr, mkNat(0), e1, locT1, gPending,
+			mkRaceGlob0())); err != nil {
+		t.Fatalf("StepWriteFieldBaseRace proof failed: %v", err)
+	}
+	if _, err := env.Prove("read_index_idx_race_ub",
+		apps(kernel.Const(opsem.Step), pEmpty, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning),
+				apps(kernel.Const(opsem.StmtAssign), apps(kernel.Const(opsem.ExprIdent), mkNat(9), u8IRTy), apps(kernel.Const(opsem.ExprIndex), e1, gExpr)),
+				locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepReadIndexIdxRace),
+			pEmpty, mkNat(1), mkNat(9), u8IRTy, e1, gExpr, locT1, gPending,
+			mkRaceGlob0())); err != nil {
+		t.Fatalf("StepReadIndexIdxRace proof failed: %v", err)
+	}
+	if _, err := env.Prove("write_index_idx_race_ub",
+		apps(kernel.Const(opsem.Step), pEmpty, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning),
+				apps(kernel.Const(opsem.StmtAssign), apps(kernel.Const(opsem.ExprIndex), e1, gExpr), e1),
+				locT1, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepWriteIndexIdxRace),
+			pEmpty, mkNat(1), e1, gExpr, e1, locT1, gPending,
+			mkRaceGlob0())); err != nil {
+		t.Fatalf("StepWriteIndexIdxRace proof failed: %v", err)
+	}
+
+	// 2. Important fix: returning a racing global from StmtCallRun steps to ConfigUB.
+	savedFrame := apps(kernel.Const(opsem.CallFrameMk), someNat(5), emptyHeap, emptyDefers, noPanic)
+	locCalleeRace := mkLoc(emptyHeap, emptyDefers, noPanic, emptyVC, mkList(frameTy, savedFrame))
+	if _, err := env.Prove("call_run_return_race_ub",
+		apps(kernel.Const(opsem.Step), pEmpty, mkNat(1),
+			apps(kernel.Const(opsem.ConfigRunning),
+				apps(kernel.Const(opsem.StmtCallRun), someNat(5), kernel.App(kernel.Const(opsem.StmtReturnRun), someExpr(gExpr))),
+				locCalleeRace, gPending),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepCallRunReturnRace),
+			pEmpty, mkNat(1), someNat(5), gExpr,
+			emptyHeap, emptyHeap, emptyDefers, noPanic, emptyVC, emptyFrames, gPending,
+			mkRaceGlob0())); err != nil {
+		t.Fatalf("StepCallRunReturnRace proof failed: %v", err)
+	}
+
+	// 3. Important fix: active PanicState survives a nested StmtCall inside a defer.
+	failVal := kernel.Const(opsem.AssertFailedVal)
+	panActive := kernel.App(kernel.Const(opsem.PanicSome), failVal)
+	g0 := mkG(emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(0), emptyObs)
+	retOne := kernel.App(kernel.Const(opsem.StmtReturn), someExpr(e1))
+	fnRetOne := apps(kernel.Const(opsem.FuncMk), mkNat(2), mkList(natTy), mkList(natTy), mkBool(false), retOne)
+	obsParam := kernel.App(kernel.Const(opsem.StmtObserve), mkList(exprTy, apps(kernel.Const(opsem.ExprIdent), mkNat(10), u8IRTy)))
+	fnDefer := apps(kernel.Const(opsem.FuncMk), mkNat(3), mkList(natTy, mkNat(10)), mkList(natTy), mkBool(false), obsParam)
+	pCalls := apps(kernel.Const(opsem.ProgramMk), mkNat(8), mkList(globalTy), mkList(funcTy, fnRetOne, fnDefer))
+
+	vc0T1 := mkVC([2]int{0, 1})
+	vc0T2 := mkVC([2]int{0, 2})
+	locInDeferPan := mkLoc(emptyHeap, emptyDefers, panActive, emptyVC, emptyFrames)
+	frameWithPan := apps(kernel.Const(opsem.CallFrameMk), someNat(5), emptyHeap, emptyDefers, panActive)
+	locCalleeInDefer := mkLoc(emptyHeap, emptyDefers, noPanic, vc0T1, mkList(frameTy, frameWithPan))
+	lhX1 := mkList(heapEntryTy, mkPair(natTy, valTy, mkNat(5), val1))
+	locRestoredPan := mkLoc(lhX1, emptyDefers, panActive, vc0T2, emptyFrames)
+
+	if _, err := env.Prove("nested_call_saves_panic_state",
+		apps(kernel.Const(opsem.Step), pCalls, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCall), someNat(5), mkNat(2), mkList(exprTy)), locInDeferPan, g0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCallRun), someNat(5), retOne), locCalleeInDefer, g0)),
+		apps(kernel.Const(opsem.StepCall),
+			pCalls, mkNat(0), someNat(5), mkNat(2), mkList(exprTy), mkList(valTy), fnRetOne,
+			emptyHeap, emptyHeap, emptyDefers, panActive, emptyVC, vc0T1, emptyFrames,
+			emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, mkNat(0), emptyObs,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprListGlobalRaceNil), emptyAccs, vc0T1, mkNat(0)),
+			apps(kernel.Const(opsem.FuncLookupEqMk), pCalls, mkNat(2)),
+			apps(kernel.Const(opsem.EvalListEqNil), emptyHeap, emptyHeap),
+			apps(kernel.Const(opsem.BindParamsEqNilL), emptyHeap, mkList(valTy)),
+		)); err != nil {
+		t.Fatalf("StepCall saving PanicState failed: %v", err)
+	}
+	if _, err := env.Prove("nested_call_return_restores_panic_state",
+		apps(kernel.Const(opsem.Step), pCalls, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCallRun), someNat(5), kernel.App(kernel.Const(opsem.StmtReturnRun), someExpr(e1))), locCalleeInDefer, g0),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip), locRestoredPan, g0)),
+		apps(kernel.Const(opsem.StepCallRunReturn),
+			pCalls, mkNat(0), someNat(5), e1, val1,
+			emptyHeap, emptyHeap, lhX1, emptyDefers, panActive, vc0T1, vc0T2, emptyFrames,
+			emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, mkNat(0), emptyObs,
+			apps(kernel.Const(opsem.VCTickEqMk), vc0T1, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceLit), emptyAccs, vc0T2, mkNat(0), apps(kernel.Const(opsem.LitInt), bv1, mkBool(false))),
+			apps(kernel.Const(opsem.EvalEqLitInt), emptyHeap, emptyHeap, bv1, mkBool(false)),
+			apps(kernel.Const(opsem.WriteOptLocalEqMk), emptyHeap, someNat(5), val1),
+		)); err != nil {
+		t.Fatalf("StepCallRunReturn restoring PanicState failed: %v", err)
+	}
+
+	// 4. Important fix: callee with pending defer falling off end runs defer before popping frame.
+	deferFrame := apps(kernel.Const(opsem.DeferFrameMk), mkNat(3), mkList(valTy, val1))
+	lhP1 := mkList(heapEntryTy, mkPair(natTy, valTy, mkNat(10), val1))
+	frameSkipPan := apps(kernel.Const(opsem.CallFrameMk), noneNat, emptyHeap, emptyDefers, panActive)
+	locCalleeDefer := mkLoc(emptyHeap, mkList(deferTy, deferFrame), noPanic, vc0T1, mkList(frameTy, frameSkipPan))
+	locCalleeDeferRun := mkLoc(lhP1, emptyDefers, noPanic, vc0T1, mkList(frameTy, frameSkipPan))
+	if _, err := env.Prove("call_run_skip_runs_defer",
+		apps(kernel.Const(opsem.Step), pCalls, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCallRun), noneNat, kernel.Const(opsem.StmtSkip)), locCalleeDefer, g0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCallRun), noneNat, obsParam), locCalleeDeferRun, g0)),
+		apps(kernel.Const(opsem.StepCallRunSkipDefer),
+			pCalls, mkNat(0), noneNat, mkNat(3), mkList(valTy, val1), fnDefer, emptyDefers,
+			emptyHeap, lhP1, vc0T1, mkList(frameTy, frameSkipPan), g0,
+			apps(kernel.Const(opsem.FuncLookupEqMk), pCalls, mkNat(3)),
+			apps(kernel.Const(opsem.BindParamsEqCons),
+				emptyHeap, emptyHeap, lhP1, mkNat(10), mkList(natTy), val1, mkList(valTy),
+				apps(kernel.Const(opsem.BindParamsEqNilL), emptyHeap, mkList(valTy)),
+				apps(kernel.Const(opsem.HeapWriteEqMk), emptyHeap, mkNat(10), val1),
+			),
+		)); err != nil {
+		t.Fatalf("StepCallRunSkipDefer proof failed: %v", err)
+	}
+	// After the defer finishes (StmtSkip with empty defers), StepCallRunSkip pops the frame and restores panActive.
+	locCalleeAfterDefer := mkLoc(lhP1, emptyDefers, noPanic, vc0T1, mkList(frameTy, frameSkipPan))
+	locCallerRestored := mkLoc(emptyHeap, emptyDefers, panActive, vc0T1, emptyFrames)
+	if _, err := env.Prove("call_run_skip_restores_panic",
+		apps(kernel.Const(opsem.Step), pCalls, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCallRun), noneNat, kernel.Const(opsem.StmtSkip)), locCalleeAfterDefer, g0),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip), locCallerRestored, g0)),
+		apps(kernel.Const(opsem.StepCallRunSkip),
+			pCalls, mkNat(0), noneNat, lhP1, emptyHeap, emptyDefers, panActive, emptyFrames, vc0T1, g0,
+		)); err != nil {
+		t.Fatalf("StepCallRunSkip restoring PanicState failed: %v", err)
+	}
+
+	assertOnlyFoundationAxioms(t, env, env.Axioms())
+	_ = boolTy
+}
+
 
