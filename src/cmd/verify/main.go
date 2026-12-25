@@ -192,7 +192,7 @@ func main() {
 			}
 		}
 
-		allSpecs, err := elab.ElaborateSpecs(prog, depVSums)
+		embProg, allSpecs, err := elab.ElaborateProgram(prog, depVSums)
 		if err != nil {
 			emitFailure(cfg, err)
 		}
@@ -203,16 +203,19 @@ func main() {
 			specs = append(specs, s)
 		}
 		if *emitTargetInfo != "" {
-			pTerm, err := elab.EmbedTargetProgram(prog)
-			if err != nil {
-				emitFailure(cfg, fmt.Errorf("embed target program %s: %w", cfg.PkgPath, err))
+			natTerm := func(n int) kernel.Term {
+				t := kernel.Const(opsem.NatZero)
+				for range n {
+					t = kernel.App(kernel.Const(opsem.NatSucc), t)
+				}
+				return t
 			}
-			decls := make([]kernel.Decl, 0, 1+len(specs))
+			decls := make([]kernel.Decl, 0, 1+3*len(specs))
 			decls = append(decls, kernel.Decl{
 				Kind: kernel.DeclDef,
 				Name: "__target_program",
 				Type: kernel.Const(opsem.ProgramType),
-				Val:  pTerm,
+				Val:  embProg.Term,
 			})
 			for _, s := range specs {
 				decls = append(decls, kernel.Decl{
@@ -221,6 +224,20 @@ func main() {
 					Type: kernel.Prop(),
 					Val:  s.Prop,
 				})
+				decls = append(decls, kernel.Decl{
+					Kind: kernel.DeclDef,
+					Name: "__entry_func_id:" + s.Name,
+					Type: kernel.Const(opsem.NatType),
+					Val:  natTerm(s.EntryFuncID),
+				})
+				if s.ModelEntryFuncID > 0 {
+					decls = append(decls, kernel.Decl{
+						Kind: kernel.DeclDef,
+						Name: "__model_entry_func_id:" + s.Name,
+						Type: kernel.Const(opsem.NatType),
+						Val:  natTerm(s.ModelEntryFuncID),
+					})
+				}
 			}
 			envCert := kernel.Certificate{
 				Version:    kernel.CertVersion,

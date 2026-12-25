@@ -183,3 +183,33 @@ func TestNamedBinderBuildersAndShadowing(t *testing.T) {
 		t.Fatalf("JSON round-trip mismatch:\n got: %+v\nwant: %+v", rt, cert)
 	}
 }
+
+func TestEntryFuncIDHelpers(t *testing.T) {
+	peano := func(n int) *Term {
+		cur := Const("Nat.zero")
+		for range n {
+			cur = App(Const("Nat.succ"), cur)
+		}
+		return &cur
+	}
+	b := NewBuilder("example.com/demo")
+	b.targetInfo = &Certificate{
+		Version:    CertVersion,
+		KernelHash: "abc",
+		Decls: []Decl{
+			{Kind: DeclDef, Name: EntryFuncIDDeclPrefix + "VerifyRefines", Val: peano(7)},
+			{Kind: DeclDef, Name: ModelEntryFuncIDDeclPrefix + "VerifyRefines", Val: peano(12)},
+		},
+	}
+	id, err := b.EntryFuncID("VerifyRefines")
+	if err != nil || id != 7 {
+		t.Fatalf("EntryFuncID = (%d, %v), want (7, nil)", id, err)
+	}
+	mid, err := b.ModelEntryFuncID("VerifyRefines")
+	if err != nil || mid != 12 {
+		t.Fatalf("ModelEntryFuncID = (%d, %v), want (12, nil)", mid, err)
+	}
+	if _, err := b.EntryFuncID("Missing"); err == nil {
+		t.Fatal("expected error for missing EntryFuncID")
+	}
+}

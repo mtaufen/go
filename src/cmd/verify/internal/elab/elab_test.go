@@ -386,57 +386,149 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 		t.Errorf("VerifyRefinesNoDowngrade must preserve Rung3HyperRefines obligation, got %+v", specs)
 	}
 
-	// Verify every elaborated SpecObligation.Prop strictly type-checks as Prop in the kernel.
+	// Verify every elaborated SpecObligation.Prop strictly type-checks as Prop in the kernel
+	// and contains NO outer unproved hypotheses (InvHolds, AssumeRelContract, AssumeRelKContract, Simulates).
 	env, err := DefaultLogicEnv()
 	if err != nil {
 		t.Fatalf("DefaultLogicEnv: %v", err)
 	}
-	for i, s := range specs {
+	emb, embSpecs, err := ElaborateProgram(prog, nil)
+	if err != nil {
+		t.Fatalf("ElaborateProgram: %v", err)
+	}
+	if len(embSpecs) != len(specs) {
+		t.Fatalf("ElaborateProgram returned %d specs, ElaborateSpecs returned %d", len(embSpecs), len(specs))
+	}
+	if emb == nil || emb.Term == nil {
+		t.Fatal("ElaborateProgram returned nil embedded program")
+	}
+	for i, s := range embSpecs {
 		name := strings.ReplaceAll(strings.ReplaceAll(s.Name, "/", "_"), "[", "_")
 		name = strings.ReplaceAll(name, "]", "")
 		if err := env.AddDef("_check_"+name+"_"+string(rune('a'+i)), kernel.Prop(), s.Prop, nil); err != nil {
 			t.Errorf("SpecObligation %q (%s) Prop failed kernel type-check: %v\nProp: %s", s.Name, s.Class, err, s.Prop)
 		}
+		if s.EntryFuncID <= 0 {
+			t.Errorf("SpecObligation %q (%s) has invalid EntryFuncID=%d (want > 0)", s.Name, s.Class, s.EntryFuncID)
+		}
+		if s.Class == Rung3HyperRefines && s.ModelEntryFuncID <= 0 {
+			t.Errorf("SpecObligation %q (%s) has invalid ModelEntryFuncID=%d (want > 0)", s.Name, s.Class, s.ModelEntryFuncID)
+		}
+		propStr := s.Prop.String()
+		for _, forbidden := range []string{csl.InvHolds, rel.AssumeRelContract, rel.AssumeRelKContract, rel.Simulates, rel.RelHoare, rel.RelHoareK} {
+			if strings.Contains(propStr, forbidden) {
+				t.Errorf("SpecObligation %q (%s) Prop must be hypothesis-free, but contains %q:\n%s", s.Name, s.Class, forbidden, propStr)
+			}
+		}
 	}
-	pTerm, err := EmbedTargetProgram(prog)
-	if err != nil {
-		t.Fatalf("EmbedTargetProgram: %v", err)
+
+	pTerm := emb.Term
+	// Verify k-trace (>2) Rung123KSafety Prop is concrete and hypothesis-free (no AssumeRelKContract).
+	kProp := buildObligationProp(SpecObligation{Name: "k3", Class: Rung123KSafety, EntryFuncID: 1}, 3, pTerm)
+	if err := env.AddDef("_check_k3", kernel.Prop(), kProp, nil); err != nil {
+		t.Errorf("k3 Rung123KSafety Prop failed kernel type-check: %v", err)
 	}
-	// Verify k-trace (>2) Rung123KSafety Prop matches (λ k, Rel.ApplyRelKContract k pTerm).
-	kProp := buildObligationProp(SpecObligation{Name: "k3", Class: Rung123KSafety}, 3, pTerm)
-	kProof := kernel.Lam("k", kernel.Const(opsem.NatType),
-		kernel.App(kernel.App(kernel.Const(rel.ApplyRelKContract), kernel.Var(0)), pTerm),
-	)
-	if _, err := env.Prove("_prove_k3", kProp, kProof); err != nil {
-		t.Errorf("k3 Rung123KSafety Prop not provable by (λ k, Rel.ApplyRelKContract k pTerm): %v", err)
+	if strings.Contains(kProp.String(), rel.AssumeRelKContract) {
+		t.Errorf("k3 Rung123KSafety Prop must not contain AssumeRelKContract:\n%s", kProp)
 	}
-	// Verify WeakFair / StrongFair liveness, safety, k=2, and refines Props are specialized to pTerm
-	// and provable by applying each logic theorem to pTerm (never bare library constants).
-	if _, err := env.Prove("_prove_safety", byName["VerifySafety"].Prop, kernel.App(kernel.Const(csl.AdequacyInfTrace), pTerm)); err != nil {
-		t.Errorf("VerifySafety Prop not provable by (CSL.AdequacyInfTrace pTerm): %v", err)
+
+	// Verify bare library theorem applications do NOT discharge concrete hypothesis-free props.
+	if _, err := env.Prove("_reject_safety_lib", byName["VerifySafety"].Prop, kernel.App(kernel.Const(csl.AdequacyInfTrace), pTerm)); err == nil {
+		t.Errorf("bare (CSL.AdequacyInfTrace pTerm) must NOT discharge concrete VerifySafety Prop")
 	}
-	if _, err := env.Prove("_prove_ni", byName["VerifyNI"].Prop, kernel.App(kernel.Const(rel.ApplyRelContract), pTerm)); err != nil {
-		t.Errorf("VerifyNI Prop not provable by (Rel.ApplyRelContract pTerm): %v", err)
+	if _, err := env.Prove("_reject_ni_lib", byName["VerifyNI"].Prop, kernel.App(kernel.Const(rel.ApplyRelContract), pTerm)); err == nil {
+		t.Errorf("bare (Rel.ApplyRelContract pTerm) must NOT discharge concrete VerifyNI Prop")
 	}
-	if _, err := env.Prove("_prove_live_wf", byName["VerifyEventually"].Prop, kernel.App(kernel.Const(live.LeadsToWFWeak), pTerm)); err != nil {
-		t.Errorf("VerifyEventually Prop not provable by (Live.LeadsToWFWeak pTerm): %v", err)
+	if _, err := env.Prove("_reject_live_wf_lib", byName["VerifyEventually"].Prop, kernel.App(kernel.Const(live.LeadsToWFWeak), pTerm)); err == nil {
+		t.Errorf("bare (Live.LeadsToWFWeak pTerm) must NOT discharge concrete VerifyEventually Prop")
 	}
-	liveSF := buildObligationProp(SpecObligation{Name: "liveSF", Class: Rung3Liveness, Fairness: "StrongFair"}, 0, pTerm)
-	if _, err := env.Prove("_prove_live_sf", liveSF, kernel.App(kernel.Const(live.LeadsToWFStrong), pTerm)); err != nil {
-		t.Errorf("StrongFair liveness Prop not provable by (Live.LeadsToWFStrong pTerm): %v", err)
+	liveSF := buildObligationProp(SpecObligation{Name: "liveSF", Class: Rung3Liveness, Fairness: "StrongFair", EntryFuncID: byName["VerifyEventually"].EntryFuncID}, 0, pTerm)
+	if err := env.AddDef("_check_live_sf", kernel.Prop(), liveSF, nil); err != nil {
+		t.Errorf("StrongFair liveness Prop failed kernel type-check: %v", err)
 	}
-	if _, err := env.Prove("_prove_refines", byName["VerifyRefines"].Prop, kernel.App(kernel.Const(rel.RefinesSim), pTerm)); err != nil {
-		t.Errorf("VerifyRefines Prop not provable by (Rel.RefinesSim pTerm): %v", err)
+	if _, err := env.Prove("_reject_live_sf_lib", liveSF, kernel.App(kernel.Const(live.LeadsToWFStrong), pTerm)); err == nil {
+		t.Errorf("bare (Live.LeadsToWFStrong pTerm) must NOT discharge concrete StrongFair liveness Prop")
 	}
-	// Bare unspecialized library constant must NOT discharge a program-specialized obligation.
-	if _, err := env.Prove("_prove_safety_bare", byName["VerifySafety"].Prop, kernel.Const(csl.AdequacyInfTrace)); err == nil {
-		t.Errorf("bare CSL.AdequacyInfTrace must NOT satisfy target-specialized VerifySafety Prop")
+	if _, err := env.Prove("_reject_refines_lib", byName["VerifyRefines"].Prop, kernel.App(kernel.Const(rel.RefinesSim), pTerm)); err == nil {
+		t.Errorf("bare (Rel.RefinesSim pTerm) must NOT discharge concrete VerifyRefines Prop")
 	}
-	// Verify NoFairness liveness Prop cannot be discharged with LeadsToWFWeak.
-	liveNF := buildObligationProp(SpecObligation{Name: "liveNF", Class: Rung3Liveness, Fairness: "NoFairness"}, 0, pTerm)
-	if _, err := env.Prove("_prove_live_nf", liveNF, kernel.App(kernel.Const(live.LeadsToWFWeak), pTerm)); err == nil {
+	// Verify WeakFair, StrongFair, and NoFairness liveness props are distinct and NoFairness is provably FALSE.
+	liveWF := byName["VerifyEventually"].Prop
+	liveNF := buildObligationProp(SpecObligation{Name: "liveNF", Class: Rung3Liveness, Fairness: "NoFairness", EntryFuncID: byName["VerifyEventually"].EntryFuncID}, 0, pTerm)
+	if err := env.AddDef("_check_live_nf", kernel.Prop(), liveNF, nil); err != nil {
+		t.Errorf("NoFairness liveness Prop failed kernel type-check: %v", err)
+	}
+	if kernel.TermsAlphaEq(liveWF, liveSF) || kernel.TermsAlphaEq(liveWF, liveNF) || kernel.TermsAlphaEq(liveSF, liveNF) {
+		t.Errorf("WeakFair, StrongFair, and NoFairness liveness props must be distinct")
+	}
+	if _, err := env.Prove("_reject_live_nf_lib", liveNF, kernel.App(kernel.Const(live.LeadsToWFWeak), pTerm)); err == nil {
 		t.Errorf("NoFairness liveness Prop must NOT be provable by (Live.LeadsToWFWeak pTerm)")
 	}
+	// Disprove liveNF directly in the kernel via constant stuttering trace tr _ := InitSysConfig pTerm entryId!
+	{
+		natTy := kernel.Const(opsem.NatType)
+		sysCfgTy := kernel.Const(opsem.SysConfigType)
+		gTy := kernel.Const(opsem.GlobalStateType)
+		anyAct := kernel.Lam("_", sysCfgTy, kernel.Lam("_", sysCfgTy, kernel.Const(opsem.TrueType)))
+		initCfg := kApps(kernel.Const(opsem.InitSysConfig), pTerm, kNatLit(byName["VerifyEventually"].EntryFuncID))
+		stutterTr := kernel.Lam("_", natTy, initCfg)
+		hValid := kernel.Lam("n", natTy,
+			kApps(kernel.Const(opsem.OrInr),
+				kApps(kernel.Const(opsem.SysStep), pTerm, initCfg, initCfg),
+				kEq(sysCfgTy, initCfg, initCfg),
+				kApps(kernel.Const("Eq.refl", kernel.Succ(kernel.Zero())), sysCfgTy, initCfg),
+			),
+		)
+		hFair := kApps(kernel.Const(opsem.AndIntro),
+			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, stutterTr),
+			kApps(kernel.Const(opsem.Fair), kernel.Const(opsem.FairnessNo), kApps(kernel.Const(live.ProgAction), pTerm, anyAct), stutterTr),
+			hValid,
+			kernel.Const(opsem.TrueIntro),
+		)
+		hInit := kApps(kernel.Const("Eq.refl", kernel.Succ(kernel.Zero())), sysCfgTy, initCfg)
+		// From h : liveNF, extract ∃ n g, initCfg = SysConfig.terminated g, discriminate running != terminated -> False.
+		discMotive := kernel.Lam("c", sysCfgTy,
+			kApps(kernel.Const(opsem.SysConfigRec, kernel.Succ(kernel.Zero())),
+				kernel.Lam("_", sysCfgTy, kernel.Prop()),
+				kernel.Lam("_", kernel.Const(opsem.SysStateType), kernel.Const(opsem.TrueType)),
+				kernel.Const(opsem.FalseType),
+				kernel.Lam("_", gTy, kernel.Const(opsem.FalseType)),
+				kernel.Lam("_", kernel.Const(opsem.ValType), kernel.Lam("_", gTy, kernel.Const(opsem.FalseType))),
+				kernel.Var(0),
+			),
+		)
+		termPred := kernel.Lam("n", natTy, kExists(gTy, kernel.Lam("g", gTy, kEq(sysCfgTy, initCfg, kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))))))
+		disproof := kernel.Lam("h", liveNF,
+			kApps(kernel.Const(opsem.ExistsRec, kernel.Succ(kernel.Zero())),
+				natTy,
+				termPred,
+				kernel.Lam("_", kExists(natTy, termPred), kernel.Const(opsem.FalseType)),
+				kernel.Lam("n", natTy, kernel.Lam("hex", kernel.App(termPred, kernel.Var(0)),
+					kApps(kernel.Const(opsem.ExistsRec, kernel.Succ(kernel.Zero())),
+						gTy,
+						kernel.Lam("g", gTy, kEq(sysCfgTy, initCfg, kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0)))),
+						kernel.Lam("_", kExists(gTy, kernel.Lam("g", gTy, kEq(sysCfgTy, initCfg, kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))))), kernel.Const(opsem.FalseType)),
+						kernel.Lam("g", gTy, kernel.Lam("heq", kEq(sysCfgTy, initCfg, kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+							kApps(kernel.Const("Eq.rec", kernel.Succ(kernel.Zero()), kernel.Zero()),
+								sysCfgTy,
+								initCfg,
+								kernel.Lam("c", sysCfgTy, kernel.Lam("_", kEq(sysCfgTy, initCfg, kernel.Var(0)), kernel.App(discMotive, kernel.Var(1)))),
+								kernel.Const(opsem.TrueIntro),
+								kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(1)),
+								kernel.Var(0),
+							),
+						)),
+						kernel.Var(0),
+					),
+				)),
+				kApps(kernel.Var(0), stutterTr, hFair, hInit),
+			),
+		)
+		if _, err := env.Prove("_disprove_live_nf", kernel.Arrow(liveNF, kernel.Const(opsem.FalseType)), disproof); err != nil {
+			t.Errorf("NoFairness liveness Prop should be disprovable via stuttering trace, got: %v", err)
+		}
+	}
+
 
 	// Opaque dependency 1-trace AssumeContract propagated via depVSums must be recorded.
 	depProg := &coreir.Program{
@@ -629,32 +721,205 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 		t.Fatalf("EmbedTargetProgram progB: %v", err)
 	}
 
-	safetySpec := SpecObligation{Name: "VerifySafety", Class: Rung123Safety}
+	safetySpec := SpecObligation{Name: "VerifySafety", Class: Rung123Safety, EntryFuncID: 1}
 	safetySpec.Prop = buildObligationProp(safetySpec, 0, pTermA)
-	safetySpecB := SpecObligation{Name: "VerifySafety", Class: Rung123Safety}
+	safetySpecB := SpecObligation{Name: "VerifySafety", Class: Rung123Safety, EntryFuncID: 1}
 	safetySpecB.Prop = buildObligationProp(safetySpecB, 0, pTermB)
 	if kernel.TermsAlphaEq(safetySpec.Prop, safetySpecB.Prop) {
 		t.Fatal("distinct target programs progA and progB must produce distinct SpecObligation.Prop terms")
 	}
 
-	niSpec := SpecObligation{Name: "VerifyNI", Class: Rung123KSafety}
+	niSpec := SpecObligation{Name: "VerifyNI", Class: Rung123KSafety, EntryFuncID: 1}
 	niSpec.Prop = buildObligationProp(niSpec, 2, pTermA)
 
-	// Real kernel-valid certificate proving actual specialized SpecObligation.Prop for progA.
+	liveSpec := SpecObligation{Name: "VerifyEventually", Class: Rung3Liveness, Fairness: "WeakFair", EntryFuncID: 1}
+	liveSpec.Prop = buildObligationProp(liveSpec, 0, pTermA)
+
+	refinesSpec := SpecObligation{Name: "VerifyRefines", Class: Rung3HyperRefines, EntryFuncID: 1, ModelEntryFuncID: 2}
+	refinesSpec.Prop = buildObligationProp(refinesSpec, 0, pTermA)
+
+	// Review Focus #3: CheckCertificates MUST reject bare CSL.AdequacyInfTrace,
+	// Rel.ApplyRelContract, Live.LeadsToWFWeak, and Rel.RefinesSim with
+	// proposition-mismatch errors.
+	oldSafetyLibProp := func(pTerm kernel.Term) kernel.Term {
+		sysCfgTy := kernel.Const(opsem.SysConfigType)
+		gTy := kernel.Const(opsem.GlobalStateType)
+		gPredTy := kernel.Arrow(gTy, kernel.Prop())
+		sysPredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
+		infTrTy := kernel.Const(opsem.InfTraceType)
+		natTy := kernel.Const(opsem.NatType)
+		valTy := kernel.Const(opsem.ValType)
+		return kernel.Pi("I", gPredTy, kernel.Pi("Inv", sysPredTy, kernel.Pi("tr", infTrTy,
+			kArrows(
+				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+				kernel.App(kernel.Var(1), kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero))),
+				kernel.Pi("c", sysCfgTy, kernel.Arrow(kernel.App(kernel.Var(2), kernel.Var(0)), kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.Var(0)))),
+				kernel.Pi("c", sysCfgTy, kernel.Pi("c'", sysCfgTy, kArrows(
+					kernel.App(kernel.Var(3), kernel.Var(1)),
+					kApps(kernel.Const(opsem.SysStep), pTerm, kernel.Var(1), kernel.Var(0)),
+					kernel.App(kernel.Var(3), kernel.Var(0)),
+				))),
+				kernel.Pi("n", natTy,
+					kAnd(
+						kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
+						kAnd(
+							kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, kernel.App(kernel.Var(3), kernel.Var(2)), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))))),
+							kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.App(kernel.Var(1), kernel.Var(0))),
+						),
+					),
+				),
+			),
+		)))
+	}
+	oldNILibProp := func(pTerm kernel.Term) kernel.Term {
+		relTy := kernel.Const(rel.RelPredType)
+		return kernel.Pi("P", relTy, kernel.Pi("Q", relTy,
+			kernel.Arrow(
+				kApps(kernel.Const(rel.AssumeRelContract), pTerm, kernel.Var(1), kernel.Var(0)),
+				kApps(kernel.Const(rel.RelHoare), pTerm, kernel.Var(1), kernel.Var(0)),
+			),
+		))
+	}
+	oldLiveLibProp := func(pTerm kernel.Term) kernel.Term {
+		actTy := kernel.Const(opsem.ActionType)
+		infTrTy := kernel.Const(opsem.InfTraceType)
+		sysCfgTy := kernel.Const(opsem.SysConfigType)
+		natTy := kernel.Const(opsem.NatType)
+		statePredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
+		succN := kernel.App(kernel.Const(opsem.NatSucc), kernel.Var(0))
+		kOr := func(a, b kernel.Term) kernel.Term { return kApps(kernel.Const(opsem.Or), a, b) }
+		enabledPrem := func(A, tr, P, Q kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kArrows(
+				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+				kApps(kernel.Const(opsem.Enabled), kApps(kernel.Const(live.ProgAction), pTerm, kShift(A, 1)), kernel.App(kShift(tr, 1), kernel.Var(0))),
+			))
+		}
+		nonIncPrem := func(tr, P, Q, rank kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kArrows(
+				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+				kOr(
+					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
+					kAnd(
+						kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), succN)),
+						kApps(kernel.Const(opsem.NatLe),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), succN)),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+					),
+				),
+			))
+		}
+		decPrem := func(A, tr, P, Q, rank kernel.Term) kernel.Term {
+			return kernel.Pi("n", natTy, kArrows(
+				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
+				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+				kApps(kernel.Const(opsem.Taken), kApps(kernel.Const(live.ProgAction), pTerm, kShift(A, 1)), kShift(tr, 1), kernel.Var(0)),
+				kOr(
+					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
+					kAnd(
+						kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), succN)),
+						kApps(kernel.Const(opsem.NatLt),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), succN)),
+							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
+					),
+				),
+			))
+		}
+		return kernel.Pi("A", actTy, kernel.Pi("tr", infTrTy,
+			kernel.Pi("P", statePredTy, kernel.Pi("Q", statePredTy, kernel.Pi("rank", kernel.Arrow(sysCfgTy, natTy),
+				kArrows(
+					kApps(kernel.Const(opsem.FairInfTrace), pTerm, kernel.Const(opsem.FairnessWeak), kApps(kernel.Const(live.ProgAction), pTerm, kernel.Var(4)), kernel.Var(3)),
+					enabledPrem(kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
+					nonIncPrem(kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					decPrem(kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					kApps(kernel.Const(live.LeadsTo), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
+				),
+			))),
+		))
+	}
+	oldRefinesLibProp := func(pTerm kernel.Term) kernel.Term {
+		progTy := kernel.Const(opsem.ProgramType)
+		sysCfgTy := kernel.Const(opsem.SysConfigType)
+		infTrTy := kernel.Const(opsem.InfTraceType)
+		natTy := kernel.Const(opsem.NatType)
+		simRelTy := kArrows(sysCfgTy, sysCfgTy, kernel.Prop())
+		return kernel.Pi("pS", progTy, kernel.Pi("R", simRelTy,
+			kernel.Pi("c0i", sysCfgTy, kernel.Pi("c0s", sysCfgTy,
+				kArrows(
+					kApps(kernel.Const(rel.Simulates), pTerm, kernel.Var(3), kernel.Var(2)),
+					kApps(kernel.Var(2), kernel.Var(1), kernel.Var(0)),
+					kernel.Pi("tri", infTrTy,
+						kArrows(
+							kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+							kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
+							kExists(infTrTy, kernel.Lam("trs", infTrTy,
+								kAnd(
+									kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(5), kernel.Var(0)),
+									kAnd(
+										kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
+										kernel.Pi("n", natTy, kApps(kernel.Var(5), kernel.App(kernel.Var(2), kernel.Var(0)), kernel.App(kernel.Var(1), kernel.Var(0)))),
+									),
+								),
+							)),
+						),
+					),
+				),
+			)),
+		))
+	}
+	rejectLibCases := []struct {
+		name    string
+		spec    SpecObligation
+		libProp kernel.Term
+		proof   kernel.Term
+	}{
+		{"AdequacyInfTrace", safetySpec, oldSafetyLibProp(pTermA), kernel.App(kernel.Const(csl.AdequacyInfTrace), pTermA)},
+		{"ApplyRelContract", niSpec, oldNILibProp(pTermA), kernel.App(kernel.Const(rel.ApplyRelContract), pTermA)},
+		{"LeadsToWFWeak", liveSpec, oldLiveLibProp(pTermA), kernel.App(kernel.Const(live.LeadsToWFWeak), pTermA)},
+		{"RefinesSim", refinesSpec, oldRefinesLibProp(pTermA), kernel.App(kernel.Const(rel.RefinesSim), pTermA)},
+	}
+	for _, tc := range rejectLibCases {
+		libCert := kernel.Certificate{
+			Version:    kernel.CertVersion,
+			KernelHash: kernel.KernelHash(),
+			Theorems: []kernel.TheoremCert{
+				{
+					Name:  tc.spec.Name,
+					Prop:  tc.libProp,
+					Proof: tc.proof,
+				},
+			},
+		}
+		libPath := writeCertFile(t, libCert)
+		if _, err := CheckCertificates(env, []SpecObligation{tc.spec}, []string{libPath}); err == nil {
+			t.Fatalf("Review Focus #3: CheckCertificates must reject bare %s for %q", tc.name, tc.spec.Name)
+		} else if !strings.Contains(err.Error(), "proposition mismatch") {
+			t.Fatalf("Review Focus #3: expected proposition mismatch for bare %s, got: %v", tc.name, err)
+		}
+	}
+
+	// Certificate matching safetySpec.Prop discharged by an explicitly declared assumption
+	// verifies CheckCertificates' plumbing (cross-program, completeness, axiom checks).
+	safetySpecWithAssume := safetySpec
+	safetySpecWithAssume.Assumptions = []tcb.Entry{{Kind: tcb.KindAssume, Symbol: "test.SafetyAx", Detail: "test"}}
 	safetyCert := kernel.Certificate{
 		Version:    kernel.CertVersion,
 		KernelHash: kernel.KernelHash(),
+		Decls: []kernel.Decl{
+			{Kind: kernel.DeclAxiom, Name: "test.SafetyAx", Type: safetySpec.Prop},
+		},
 		Theorems: []kernel.TheoremCert{
 			{
 				Name:  "VerifySafety",
 				Prop:  safetySpec.Prop,
-				Proof: kernel.App(kernel.Const(csl.AdequacyInfTrace), pTermA),
+				Proof: kernel.Const("test.SafetyAx"),
 			},
 		},
 	}
 	safetyPath := writeCertFile(t, safetyCert)
 
-	thms, err := CheckCertificates(env, []SpecObligation{safetySpec}, []string{safetyPath})
+	thms, err := CheckCertificates(env, []SpecObligation{safetySpecWithAssume}, []string{safetyPath})
 	if err != nil {
 		t.Fatalf("CheckCertificates valid safety cert failed: %v", err)
 	}
@@ -663,14 +928,16 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 	}
 
 	// Cross-program negative: certificate for progA MUST be rejected for progB.
-	if _, err := CheckCertificates(env, []SpecObligation{safetySpecB}, []string{safetyPath}); err == nil {
+	safetySpecBWithAssume := safetySpecB
+	safetySpecBWithAssume.Assumptions = safetySpecWithAssume.Assumptions
+	if _, err := CheckCertificates(env, []SpecObligation{safetySpecBWithAssume}, []string{safetyPath}); err == nil {
 		t.Fatal("expected proposition mismatch when submitting progA cert for progB, got nil")
 	} else if !strings.Contains(err.Error(), "proposition mismatch") {
 		t.Fatalf("unexpected error for cross-program cert: %v", err)
 	}
 
 	// Negative: obligation with nil Prop must fail explicitly (no silent skip).
-	if _, err := CheckCertificates(env, []SpecObligation{{Name: "VerifySafety", Class: Rung123Safety}}, []string{safetyPath}); err == nil {
+	if _, err := CheckCertificates(env, []SpecObligation{{Name: "VerifySafety", Class: Rung123Safety, Assumptions: safetySpecWithAssume.Assumptions}}, []string{safetyPath}); err == nil {
 		t.Fatal("expected error for nil spec.Prop, got nil")
 	} else if !strings.Contains(err.Error(), "nil proposition") {
 		t.Fatalf("unexpected error for nil spec.Prop: %v", err)
@@ -740,15 +1007,18 @@ func TestCheckCertificatesAndTrap8(t *testing.T) {
 		t.Fatalf("expected draft JSON error message, got: %v", err)
 	}
 
-	// Valid NI certificate using (Rel.ApplyRelContract pTermA) and AssumeRelContract succeeds.
+	// Valid NI certificate with AssumeRelContract succeeds when axiom is declared.
 	niCert := kernel.Certificate{
 		Version:    kernel.CertVersion,
 		KernelHash: kernel.KernelHash(),
+		Decls: []kernel.Decl{
+			{Kind: kernel.DeclAxiom, Name: "ext.Op", Type: niSpec.Prop},
+		},
 		Theorems: []kernel.TheoremCert{
 			{
 				Name:  "VerifyNI",
 				Prop:  niSpec.Prop,
-				Proof: kernel.App(kernel.Const(rel.ApplyRelContract), pTermA),
+				Proof: kernel.Const("ext.Op"),
 			},
 		},
 	}
@@ -1070,4 +1340,162 @@ func TestNonSpecVerifyFuncPreserved(t *testing.T) {
 		t.Fatal("EmbedTargetProgram erroneously stripped VerifySignature (matches empty program)")
 	}
 }
+
+func runCall(method string, args ...coreir.Expr) coreir.Expr {
+	return coreir.Expr{
+		Kind:      coreir.ExprCall,
+		CallKind:  coreir.CallDirect,
+		CalleeSym: "github.com/mtaufen/go-verify.(*Run)." + method,
+		Fun: &coreir.Expr{
+			Kind: coreir.ExprSelector,
+			X: &coreir.Expr{
+				Kind: coreir.ExprIdent,
+				Name: "r",
+				Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "github.com/mtaufen/go-verify.Run"}},
+			},
+			Sel: method,
+		},
+		Args: args,
+	}
+}
+
+func verifyRunParams() []coreir.Var {
+	return []coreir.Var{
+		{Name: "r", Type: coreir.Type{Kind: coreir.TypePtr, Elem: &coreir.Type{Kind: coreir.TypeNamed, Sym: "github.com/mtaufen/go-verify.Run"}}},
+	}
+}
+
+func TestWorkloadEmbeddingAssertObserveDeclassify(t *testing.T) {
+	assertCall := runCall("Assert", coreir.Expr{Kind: coreir.ExprLit, Lit: &coreir.LitVal{Kind: coreir.LitBool, Bool: true}, Type: coreir.Type{Kind: coreir.TypeBool}})
+	declassCall := pkgCall("Declassify[int]", coreir.Expr{Kind: coreir.ExprIdent, Name: "pub", Type: coreir.Type{Kind: coreir.TypeInt64}})
+	observeCall := runCall("Observe",
+		coreir.Expr{Kind: coreir.ExprIdent, Name: "x", Type: coreir.Type{Kind: coreir.TypeInt64}},
+		declassCall,
+	)
+	reqCall := runCall("Requires", pkgCall("RaceFree"))
+
+	prog := &coreir.Program{
+		PkgPath: "example.com/wl",
+		PtrSize: 8,
+		Funcs: map[string]*coreir.Func{
+			"example.com/wl.Helper": {
+				Sym:  "example.com/wl.Helper",
+				Name: "Helper",
+				Body: []coreir.Stmt{{Kind: coreir.StmtReturn}},
+			},
+			"example.com/wl.VerifySafety": {
+				Sym:    "example.com/wl.VerifySafety",
+				Name:   "VerifySafety",
+				Params: verifyVParams(),
+				Body: []coreir.Stmt{
+					{
+						Kind: coreir.StmtExpr,
+						Expr: func() *coreir.Expr {
+							c := vCall("Safety", pkgCall("Concurrent", coreir.Expr{Kind: coreir.ExprIdent, Name: "NoFairness", Sym: "github.com/mtaufen/go-verify.NoFairness"}), closureExpr("example.com/wl.VerifySafety.func1"))
+							return &c
+						}(),
+					},
+				},
+			},
+			"example.com/wl.VerifySafety.func1": {
+				Sym:       "example.com/wl.VerifySafety.func1",
+				Name:      "func1",
+				IsClosure: true,
+				Params:    verifyRunParams(),
+				Locals: []coreir.Var{
+					{Name: "x", Type: coreir.Type{Kind: coreir.TypeInt64}},
+					{Name: "pub", Type: coreir.Type{Kind: coreir.TypeInt64}},
+				},
+				Body: []coreir.Stmt{
+					{Kind: coreir.StmtExpr, Expr: &reqCall},
+					{Kind: coreir.StmtGo, Call: &coreir.Expr{Kind: coreir.ExprCall, CallKind: coreir.CallDirect, CalleeSym: "example.com/wl.VerifySafety.func1.func1"}},
+					{Kind: coreir.StmtExpr, Expr: &observeCall},
+					{Kind: coreir.StmtExpr, Expr: &assertCall},
+				},
+			},
+			"example.com/wl.VerifySafety.func1.func1": {
+				Sym:       "example.com/wl.VerifySafety.func1.func1",
+				Name:      "func1",
+				IsClosure: true,
+				Body: []coreir.Stmt{
+					{Kind: coreir.StmtExpr, Expr: &coreir.Expr{Kind: coreir.ExprCall, CallKind: coreir.CallDirect, CalleeSym: "example.com/wl.Helper"}},
+				},
+			},
+			"example.com/wl.VerifyRefines": {
+				Sym:    "example.com/wl.VerifyRefines",
+				Name:   "VerifyRefines",
+				Params: verifyVParams(),
+				Body: []coreir.Stmt{
+					{
+						Kind: coreir.StmtExpr,
+						Expr: func() *coreir.Expr {
+							c := vCall("Refines", pkgCall("Sequential"), closureExpr("example.com/wl.VerifyRefines.func1"), closureExpr("example.com/wl.VerifyRefines.func2"))
+							return &c
+						}(),
+					},
+				},
+			},
+			"example.com/wl.VerifyRefines.func1": {
+				Sym:       "example.com/wl.VerifyRefines.func1",
+				Name:      "func1",
+				IsClosure: true,
+				Params:    verifyRunParams(),
+				Body:      []coreir.Stmt{{Kind: coreir.StmtExpr, Expr: &observeCall}},
+			},
+			"example.com/wl.VerifyRefines.func2": {
+				Sym:       "example.com/wl.VerifyRefines.func2",
+				Name:      "func2",
+				IsClosure: true,
+				Params:    verifyRunParams(),
+				Body:      []coreir.Stmt{{Kind: coreir.StmtExpr, Expr: &assertCall}},
+			},
+		},
+	}
+
+	emb, specs, err := ElaborateProgram(prog, nil)
+	if err != nil {
+		t.Fatalf("ElaborateProgram: %v", err)
+	}
+	byName := make(map[string]SpecObligation, len(specs))
+	for _, s := range specs {
+		byName[s.Name] = s
+	}
+
+	safety := byName["VerifySafety"]
+	if safety.EntryFuncID <= 0 {
+		t.Fatalf("VerifySafety EntryFuncID = %d, want > 0", safety.EntryFuncID)
+	}
+	if !slices.Contains(safety.Declassifications, "pub") {
+		t.Errorf("VerifySafety.Declassifications = %v, want to preserve pub", safety.Declassifications)
+	}
+	termStr := emb.Term.String()
+	if !strings.Contains(termStr, opsem.StmtAssert) {
+		t.Errorf("embedded program missing %s:\n%s", opsem.StmtAssert, termStr)
+	}
+	if !strings.Contains(termStr, opsem.StmtObserve) {
+		t.Errorf("embedded program missing %s:\n%s", opsem.StmtObserve, termStr)
+	}
+	if strings.Contains(termStr, "__elab_marker_") {
+		t.Errorf("embedded program leaked temporary marker functions:\n%s", termStr)
+	}
+	// Verify nested go func() closure body was preserved (calls Helper -> ProgramFuncs has >= 6 funcs: Helper, nested closure, VerifySafety entry, VerifyRefines impl, VerifyRefines model).
+	env, err := DefaultLogicEnv()
+	if err != nil {
+		t.Fatalf("DefaultLogicEnv: %v", err)
+	}
+	if err := env.AddDef("_check_wl_prog", kernel.Const(opsem.ProgramType), emb.Term, nil); err != nil {
+		t.Fatalf("embedded workload program failed kernel type-check: %v", err)
+	}
+	if err := env.AddDef("_check_wl_safety_prop", kernel.Prop(), safety.Prop, nil); err != nil {
+		t.Fatalf("VerifySafety prop failed kernel type-check: %v", err)
+	}
+	refines := byName["VerifyRefines"]
+	if refines.EntryFuncID <= 0 || refines.ModelEntryFuncID <= 0 || refines.EntryFuncID == refines.ModelEntryFuncID {
+		t.Fatalf("VerifyRefines entry IDs invalid: impl=%d model=%d", refines.EntryFuncID, refines.ModelEntryFuncID)
+	}
+	if err := env.AddDef("_check_wl_refines_prop", kernel.Prop(), refines.Prop, nil); err != nil {
+		t.Fatalf("VerifyRefines prop failed kernel type-check: %v", err)
+	}
+}
+
 

@@ -16,6 +16,14 @@ const CertVersion = 1
 // to carry the closed embedded target Core Go IR program term.
 const TargetProgramDeclName = "__target_program"
 
+// EntryFuncIDDeclPrefix and ModelEntryFuncIDDeclPrefix prefix target-info
+// DeclDefs carrying the Peano Nat IDs for each obligation's synthesized
+// workload entry function(s).
+const (
+	EntryFuncIDDeclPrefix      = "__entry_func_id:"
+	ModelEntryFuncIDDeclPrefix = "__model_entry_func_id:"
+)
+
 // DeclKind identifies the kind of declaration carried in a DTT Certificate.
 type DeclKind string
 

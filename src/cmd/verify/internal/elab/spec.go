@@ -18,10 +18,8 @@ import (
 
 	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/kernel"
-	"cmd/verify/internal/logic/csl"
 	"cmd/verify/internal/logic/live"
 	"cmd/verify/internal/logic/opsem"
-	"cmd/verify/internal/logic/rel"
 	"cmd/verify/internal/tcb"
 )
 
@@ -82,10 +80,21 @@ type SpecObligation struct {
 	Class             RungClass
 	Fairness          string
 	Prop              kernel.Term
+	EntryFuncID       int
+	ModelEntryFuncID  int
 	Declassifications []string
 	Assumptions       []tcb.Entry
 	RefModels         []tcb.Entry
 	Anchors           []coreir.AnchorKey
+}
+
+// EmbeddedProgram holds the closed CoreGo.Program term containing both target
+// production functions and synthesized VerifyXxx workload entry functions,
+// along with per-obligation entry function IDs.
+type EmbeddedProgram struct {
+	Term          kernel.Term
+	EntryFuncIDs  map[string]int
+	ModelEntryIDs map[string]int
 }
 
 // ToSpecMeta projects s into tcb.SpecMeta for manifest construction.
@@ -197,8 +206,19 @@ func (c *specCollector) addAnchor(a coreir.AnchorKey) {
 // functions/closures they call in prog, returning deterministic SpecObligations.
 // No Go code is generated or executed.
 func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]SpecObligation, error) {
+	_, specs, err := ElaborateProgram(prog, depVSums)
+	return specs, err
+}
+
+// ElaborateProgram statically unfolds all VerifyXxx functions, synthesizes
+// workload entry functions (lowering r.Assert -> StmtAssert, r.Observe ->
+// StmtObserve, unwrapping verify.Declassify while preserving Declassifications,
+// stripping r.Requires and compile-time spec annotations), embeds both target
+// production code and workload entries into a closed CoreGo.Program term, and
+// returns concrete hypothesis-free SpecObligations bound to their entryFuncIds.
+func ElaborateProgram(prog *coreir.Program, depVSums map[string]*tcb.VSum) (*EmbeddedProgram, []SpecObligation, error) {
 	if prog == nil {
-		return nil, fmt.Errorf("elab: nil coreir program")
+		return nil, nil, fmt.Errorf("elab: nil coreir program")
 	}
 
 	contracts := make(map[string]tcb.ContractSummary)
@@ -223,12 +243,23 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 	}
 	slices.Sort(funcKeys)
 
-	pTerm, err := EmbedTargetProgram(prog)
-	if err != nil {
-		return nil, fmt.Errorf("elab: embed target program %s: %w", prog.PkgPath, err)
+	type pendingObligation struct {
+		sc            *specCollector
+		kTraces       int
+		implEntrySym  string
+		modelEntrySym string
 	}
 
-	var obligations []SpecObligation
+	entryFuncs := make(map[string]*coreir.Func)
+	keepClosures := make(map[string]bool)
+	var pending []pendingObligation
+
+	specClosureSet := collectSpecClosureSet(prog)
+	prefix := prog.PkgPath
+	if prefix != "" {
+		prefix += "."
+	}
+
 	for _, k := range funcKeys {
 		fn := prog.Funcs[k]
 		if !isVerifySpecFunc(fn) {
@@ -244,7 +275,13 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 			if sc.class == "" {
 				sc.class = Rung123Safety
 			}
-			obligations = append(obligations, sc.finalize(pTerm))
+			entrySym := prefix + "__verify_entry_" + sanitizeEntryName(fn.Name)
+			entryFuncs[entrySym] = synthesizeWorkloadFunc(prog, entrySym, "", specClosureSet, keepClosures)
+			pending = append(pending, pendingObligation{
+				sc:           sc,
+				kTraces:      sc.kTraces,
+				implEntrySym: entrySym,
+			})
 			continue
 		}
 
@@ -262,11 +299,49 @@ func ElaborateSpecs(prog *coreir.Program, depVSums map[string]*tcb.VSum) ([]Spec
 			if sc.class == "" {
 				sc.class = Rung123Safety
 			}
-			obligations = append(obligations, sc.finalize(pTerm))
+
+			implSym, modelSym := extractWorkloadSyms(prog, tc.method, tc.call, tc.bindings)
+			entrySym := prefix + "__verify_entry_" + sanitizeEntryName(name)
+			entryFuncs[entrySym] = synthesizeWorkloadFunc(prog, entrySym, implSym, specClosureSet, keepClosures)
+
+			var modelEntrySym string
+			if sc.class == Rung3HyperRefines || tc.method == "Refines" {
+				modelEntrySym = prefix + "__verify_model_" + sanitizeEntryName(name)
+				entryFuncs[modelEntrySym] = synthesizeWorkloadFunc(prog, modelEntrySym, modelSym, specClosureSet, keepClosures)
+			}
+
+			pending = append(pending, pendingObligation{
+				sc:            sc,
+				kTraces:       sc.kTraces,
+				implEntrySym:  entrySym,
+				modelEntrySym: modelEntrySym,
+			})
 		}
 	}
 
-	return obligations, nil
+	pTerm, funcIDs, err := embedWithWorkloads(prog, entryFuncs, specClosureSet, keepClosures)
+	if err != nil {
+		return nil, nil, fmt.Errorf("elab: embed target program %s: %w", prog.PkgPath, err)
+	}
+
+	emb := &EmbeddedProgram{
+		Term:          pTerm,
+		EntryFuncIDs:  make(map[string]int, len(pending)),
+		ModelEntryIDs: make(map[string]int, len(pending)),
+	}
+	obligations := make([]SpecObligation, 0, len(pending))
+	for _, p := range pending {
+		entryID := funcIDs[p.implEntrySym]
+		modelID := 0
+		if p.modelEntrySym != "" {
+			modelID = funcIDs[p.modelEntrySym]
+			emb.ModelEntryIDs[p.sc.obName] = modelID
+		}
+		emb.EntryFuncIDs[p.sc.obName] = entryID
+		obligations = append(obligations, p.sc.finalize(pTerm, entryID, modelID))
+	}
+
+	return emb, obligations, nil
 }
 
 type propCall struct {
@@ -792,7 +867,568 @@ func EmbedTargetProgram(prog *coreir.Program) (kernel.Term, error) {
 	return opsem.EmbedProgram(env, target)
 }
 
-func (c *specCollector) finalize(pTerm kernel.Term) SpecObligation {
+const (
+	synthAssertSym  = "__elab_marker_assert__"
+	synthObserveSym = "__elab_marker_observe__"
+)
+
+func sanitizeEntryName(name string) string {
+	r := strings.NewReplacer("/", "_", "[", "_", "]", "_", ".", "_")
+	return r.Replace(name)
+}
+
+func collectSpecClosureSet(prog *coreir.Program) map[string]bool {
+	var verifyPrefixes []string
+	for _, fn := range prog.Funcs {
+		if isVerifySpecFunc(fn) && fn.Sym != "" {
+			verifyPrefixes = append(verifyPrefixes, fn.Sym+".")
+		}
+	}
+	out := make(map[string]bool)
+	for k, fn := range prog.Funcs {
+		if fn == nil || !fn.IsClosure {
+			continue
+		}
+		for _, pref := range verifyPrefixes {
+			if strings.HasPrefix(fn.Sym, pref) {
+				out[k] = true
+				out[fn.Sym] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+func extractWorkloadExprSym(ex coreir.Expr, bindings map[string]coreir.Expr) string {
+	ex = resolveExprBinding(ex, bindings)
+	switch ex.Kind {
+	case coreir.ExprClosure:
+		return ex.FuncSym
+	case coreir.ExprIdent:
+		if ex.Sym != "" {
+			return ex.Sym
+		}
+		return ex.Name
+	default:
+		return ""
+	}
+}
+
+func extractWorkloadSyms(prog *coreir.Program, method string, call *coreir.Expr, bindings map[string]coreir.Expr) (implSym, modelSym string) {
+	if call == nil {
+		return "", ""
+	}
+	args := call.Args
+	if len(args) > 0 && ((call.Fun != nil && call.Fun.Op == "METHEXPR") || isVerifyVReceiver(&args[0])) {
+		args = args[1:]
+	}
+	switch method {
+	case "ForAllK":
+		if len(args) >= 3 {
+			implSym = extractWorkloadExprSym(args[2], bindings)
+		}
+	case "Refines":
+		if len(args) >= 2 {
+			implSym = extractWorkloadExprSym(args[1], bindings)
+		}
+		if len(args) >= 3 {
+			modelSym = extractWorkloadExprSym(args[2], bindings)
+		}
+	default:
+		if len(args) >= 2 {
+			implSym = extractWorkloadExprSym(args[1], bindings)
+		}
+	}
+	if implSym != "" && lookupLocalFunc(prog, implSym) != nil {
+		implSym = lookupLocalFunc(prog, implSym).Sym
+	}
+	if modelSym != "" && lookupLocalFunc(prog, modelSym) != nil {
+		modelSym = lookupLocalFunc(prog, modelSym).Sym
+	}
+	return implSym, modelSym
+}
+
+func isVerifyRunNamedType(t coreir.Type) bool {
+	return t.Kind == coreir.TypeNamed && (strings.HasSuffix(t.Sym, "go-verify.Run") || t.Sym == "verify.Run")
+}
+
+func isVerifyRunType(t coreir.Type) bool {
+	if t.Kind == coreir.TypePtr && t.Elem != nil {
+		t = *t.Elem
+	}
+	return isVerifyRunNamedType(t)
+}
+
+func isVerifyRunReceiver(rx *coreir.Expr) bool {
+	if rx == nil {
+		return false
+	}
+	return isVerifyRunType(rx.Type)
+}
+
+func verifyRunMethod(ex *coreir.Expr) (string, bool) {
+	if ex == nil || ex.Kind != coreir.ExprCall {
+		return "", false
+	}
+	if isVerifyPkgPath(ex.CalleeSym) && (strings.Contains(ex.CalleeSym, "(*Run).") || strings.Contains(ex.CalleeSym, ".Run.")) {
+		if idx := strings.LastIndexByte(ex.CalleeSym, '.'); idx >= 0 {
+			return ex.CalleeSym[idx+1:], true
+		}
+	}
+	if ex.Fun != nil && ex.Fun.Kind == coreir.ExprSelector && isVerifyRunReceiver(ex.Fun.X) {
+		switch ex.Fun.Sel {
+		case "Assert", "Observe", "Requires":
+			return ex.Fun.Sel, true
+		}
+	}
+	return "", false
+}
+
+func stripRunReceiverArgs(call *coreir.Expr) []coreir.Expr {
+	args := call.Args
+	if len(args) > 0 && ((call.Fun != nil && call.Fun.Op == "METHEXPR") || isVerifyRunReceiver(&args[0])) {
+		args = args[1:]
+	}
+	return args
+}
+
+func isSpecAnnotationCall(ex *coreir.Expr) bool {
+	if ex == nil || ex.Kind != coreir.ExprCall {
+		return false
+	}
+	if _, ok := verifyVMethod(ex); ok {
+		return true
+	}
+	if _, ok := proofAnchorFunc(ex.CalleeSym); ok {
+		return true
+	}
+	if name, ok := verifyPkgFunc(ex.CalleeSym); ok {
+		switch name {
+		case "Assume", "AssumeContract", "AssumeRelContract", "RefModel",
+			"Sequential", "Concurrent", "Crashable", "Atomic", "AdversarialNet", "CostTracked",
+			"Always", "Eventually", "LeadsTo", "RaceFree", "NeverPanics":
+			return true
+		}
+	}
+	return false
+}
+
+func synthesizeWorkloadFunc(prog *coreir.Program, entrySym, srcSym string, specClosureSet, keepClosures map[string]bool) *coreir.Func {
+	out := &coreir.Func{
+		Sym:  entrySym,
+		Name: entrySym,
+	}
+	src := lookupLocalFunc(prog, srcSym)
+	if src == nil {
+		return out
+	}
+	for _, p := range src.Params {
+		if isVerifyRunType(p.Type) {
+			continue
+		}
+		out.Params = append(out.Params, p)
+	}
+	out.Locals = slices.Clone(src.Locals)
+	out.ClosureVars = slices.Clone(src.ClosureVars)
+	out.HasDefer = src.HasDefer
+	out.Body = rewriteWorkloadStmts(prog, src.Body, specClosureSet, keepClosures)
+	return out
+}
+
+func markReferencedClosure(prog *coreir.Program, sym string, specClosureSet, keepClosures map[string]bool) {
+	if sym == "" || keepClosures[sym] {
+		return
+	}
+	if specClosureSet[sym] {
+		keepClosures[sym] = true
+		if fn := lookupLocalFunc(prog, sym); fn != nil {
+			_ = rewriteWorkloadStmts(prog, fn.Body, specClosureSet, keepClosures)
+		}
+	}
+}
+
+func rewriteWorkloadStmts(prog *coreir.Program, stmts []coreir.Stmt, specClosureSet, keepClosures map[string]bool) []coreir.Stmt {
+	if len(stmts) == 0 {
+		return nil
+	}
+	out := make([]coreir.Stmt, 0, len(stmts))
+	for _, st := range stmts {
+		if rw, keep := rewriteWorkloadStmt(prog, st, specClosureSet, keepClosures); keep {
+			out = append(out, rw)
+		}
+	}
+	return out
+}
+
+func rewriteWorkloadStmt(prog *coreir.Program, st coreir.Stmt, specClosureSet, keepClosures map[string]bool) (coreir.Stmt, bool) {
+	if st.Kind == coreir.StmtExpr && st.Expr != nil {
+		if m, ok := verifyRunMethod(st.Expr); ok {
+			args := stripRunReceiverArgs(st.Expr)
+			switch m {
+			case "Requires":
+				return coreir.Stmt{}, false
+			case "Assert":
+				if len(args) == 0 {
+					return coreir.Stmt{}, false
+				}
+				cond := rewriteWorkloadExpr(prog, args[0], specClosureSet, keepClosures)
+				return coreir.Stmt{
+					Kind: coreir.StmtExpr,
+					Expr: &coreir.Expr{
+						Kind:      coreir.ExprCall,
+						CallKind:  coreir.CallDirect,
+						CalleeSym: synthAssertSym,
+						Args:      []coreir.Expr{cond},
+					},
+				}, true
+			case "Observe":
+				rwArgs := make([]coreir.Expr, len(args))
+				for i := range args {
+					rwArgs[i] = rewriteWorkloadExpr(prog, args[i], specClosureSet, keepClosures)
+				}
+				return coreir.Stmt{
+					Kind: coreir.StmtExpr,
+					Expr: &coreir.Expr{
+						Kind:      coreir.ExprCall,
+						CallKind:  coreir.CallDirect,
+						CalleeSym: synthObserveSym,
+						Args:      rwArgs,
+					},
+				}, true
+			}
+		}
+		if isSpecAnnotationCall(st.Expr) {
+			return coreir.Stmt{}, false
+		}
+	}
+
+	out := st
+	out.Expr = rewriteWorkloadExprPtr(prog, st.Expr, specClosureSet, keepClosures)
+	out.Value = rewriteWorkloadExprPtr(prog, st.Value, specClosureSet, keepClosures)
+	out.Cond = rewriteWorkloadExprPtr(prog, st.Cond, specClosureSet, keepClosures)
+	out.Call = rewriteWorkloadExprPtr(prog, st.Call, specClosureSet, keepClosures)
+	out.Target = rewriteWorkloadExprPtr(prog, st.Target, specClosureSet, keepClosures)
+	out.Key = rewriteWorkloadExprPtr(prog, st.Key, specClosureSet, keepClosures)
+	out.X = rewriteWorkloadExprPtr(prog, st.X, specClosureSet, keepClosures)
+	out.Chan = rewriteWorkloadExprPtr(prog, st.Chan, specClosureSet, keepClosures)
+	if len(st.Lhs) > 0 {
+		out.Lhs = make([]coreir.Expr, len(st.Lhs))
+		for i := range st.Lhs {
+			out.Lhs[i] = rewriteWorkloadExpr(prog, st.Lhs[i], specClosureSet, keepClosures)
+		}
+	}
+	if len(st.Rhs) > 0 {
+		out.Rhs = make([]coreir.Expr, len(st.Rhs))
+		for i := range st.Rhs {
+			out.Rhs[i] = rewriteWorkloadExpr(prog, st.Rhs[i], specClosureSet, keepClosures)
+		}
+	}
+	if len(st.Results) > 0 {
+		out.Results = make([]coreir.Expr, len(st.Results))
+		for i := range st.Results {
+			out.Results[i] = rewriteWorkloadExpr(prog, st.Results[i], specClosureSet, keepClosures)
+		}
+	}
+	out.Init = rewriteWorkloadStmts(prog, st.Init, specClosureSet, keepClosures)
+	out.Body = rewriteWorkloadStmts(prog, st.Body, specClosureSet, keepClosures)
+	out.Else = rewriteWorkloadStmts(prog, st.Else, specClosureSet, keepClosures)
+	if st.Post != nil {
+		if post, keep := rewriteWorkloadStmt(prog, *st.Post, specClosureSet, keepClosures); keep {
+			out.Post = &post
+		} else {
+			out.Post = nil
+		}
+	}
+	if len(st.Cases) > 0 {
+		out.Cases = make([]coreir.CaseClause, len(st.Cases))
+		for i, cc := range st.Cases {
+			rwList := make([]coreir.Expr, len(cc.List))
+			for j := range cc.List {
+				rwList[j] = rewriteWorkloadExpr(prog, cc.List[j], specClosureSet, keepClosures)
+			}
+			out.Cases[i] = coreir.CaseClause{
+				List: rwList,
+				Var:  cc.Var,
+				Body: rewriteWorkloadStmts(prog, cc.Body, specClosureSet, keepClosures),
+			}
+		}
+	}
+	if len(st.CommCases) > 0 {
+		out.CommCases = make([]coreir.CommClause, len(st.CommCases))
+		for i, cc := range st.CommCases {
+			var rwComm *coreir.Stmt
+			if cc.Comm != nil {
+				if rc, keep := rewriteWorkloadStmt(prog, *cc.Comm, specClosureSet, keepClosures); keep {
+					rwComm = &rc
+				}
+			}
+			out.CommCases[i] = coreir.CommClause{
+				Comm: rwComm,
+				Body: rewriteWorkloadStmts(prog, cc.Body, specClosureSet, keepClosures),
+			}
+		}
+	}
+	return out, true
+}
+
+func rewriteWorkloadExprPtr(prog *coreir.Program, ex *coreir.Expr, specClosureSet, keepClosures map[string]bool) *coreir.Expr {
+	if ex == nil {
+		return nil
+	}
+	rw := rewriteWorkloadExpr(prog, *ex, specClosureSet, keepClosures)
+	return &rw
+}
+
+func rewriteWorkloadExpr(prog *coreir.Program, ex coreir.Expr, specClosureSet, keepClosures map[string]bool) coreir.Expr {
+	if ex.Kind == coreir.ExprCall {
+		if name, ok := verifyPkgFunc(ex.CalleeSym); ok && name == "Declassify" && len(ex.Args) >= 1 {
+			return rewriteWorkloadExpr(prog, ex.Args[len(ex.Args)-1], specClosureSet, keepClosures)
+		}
+		markReferencedClosure(prog, ex.CalleeSym, specClosureSet, keepClosures)
+	}
+	if ex.Kind == coreir.ExprClosure && ex.FuncSym != "" {
+		markReferencedClosure(prog, ex.FuncSym, specClosureSet, keepClosures)
+	}
+
+	out := ex
+	out.Init = rewriteWorkloadStmts(prog, ex.Init, specClosureSet, keepClosures)
+	out.X = rewriteWorkloadExprPtr(prog, ex.X, specClosureSet, keepClosures)
+	out.Y = rewriteWorkloadExprPtr(prog, ex.Y, specClosureSet, keepClosures)
+	out.Fun = rewriteWorkloadExprPtr(prog, ex.Fun, specClosureSet, keepClosures)
+	out.Index = rewriteWorkloadExprPtr(prog, ex.Index, specClosureSet, keepClosures)
+	out.Low = rewriteWorkloadExprPtr(prog, ex.Low, specClosureSet, keepClosures)
+	out.High = rewriteWorkloadExprPtr(prog, ex.High, specClosureSet, keepClosures)
+	out.Max = rewriteWorkloadExprPtr(prog, ex.Max, specClosureSet, keepClosures)
+	out.Key = rewriteWorkloadExprPtr(prog, ex.Key, specClosureSet, keepClosures)
+	out.Value = rewriteWorkloadExprPtr(prog, ex.Value, specClosureSet, keepClosures)
+	out.Len = rewriteWorkloadExprPtr(prog, ex.Len, specClosureSet, keepClosures)
+	out.Cap = rewriteWorkloadExprPtr(prog, ex.Cap, specClosureSet, keepClosures)
+	if len(ex.Args) > 0 {
+		out.Args = make([]coreir.Expr, len(ex.Args))
+		for i := range ex.Args {
+			out.Args[i] = rewriteWorkloadExpr(prog, ex.Args[i], specClosureSet, keepClosures)
+		}
+	}
+	return out
+}
+
+func embedWithWorkloads(prog *coreir.Program, entryFuncs map[string]*coreir.Func, specClosureSet, keepClosures map[string]bool) (kernel.Term, map[string]int, error) {
+	env, err := opsemEmbedEnv()
+	if err != nil {
+		return nil, nil, fmt.Errorf("elab: register opsem for embedding: %w", err)
+	}
+
+	targetFuncs := make(map[string]*coreir.Func, len(prog.Funcs)+len(entryFuncs)+2)
+	for k, fn := range prog.Funcs {
+		if fn == nil {
+			continue
+		}
+		if isVerifySpecFunc(fn) {
+			continue
+		}
+		if specClosureSet[k] || specClosureSet[fn.Sym] {
+			if !keepClosures[k] && !keepClosures[fn.Sym] {
+				continue
+			}
+			// Clone and rewrite retained spec closures (e.g. go func() inside a workload).
+			cloned := *fn
+			cloned.Body = rewriteWorkloadStmts(prog, fn.Body, specClosureSet, keepClosures)
+			targetFuncs[k] = &cloned
+			continue
+		}
+		targetFuncs[k] = fn
+	}
+	for sym, fn := range entryFuncs {
+		targetFuncs[sym] = fn
+	}
+	targetFuncs[synthAssertSym] = &coreir.Func{Sym: synthAssertSym, Name: synthAssertSym}
+	targetFuncs[synthObserveSym] = &coreir.Func{Sym: synthObserveSym, Name: synthObserveSym}
+
+	filteredGlobals := make(map[string]coreir.Global, len(prog.Globals))
+	for k, g := range prog.Globals {
+		if isVerifyPkgPath(g.Sym) || isVerifyPkgPath(k) {
+			continue
+		}
+		filteredGlobals[k] = g
+	}
+
+	target := &coreir.Program{
+		PkgPath: prog.PkgPath,
+		PtrSize: prog.PtrSize,
+		Types:   prog.Types,
+		Funcs:   targetFuncs,
+		Globals: filteredGlobals,
+	}
+	rawTerm, err := opsem.EmbedProgram(env, target)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// opsem.EmbedProgram emits funcs in sorted key order, each headed by Func.mk symId ...
+	funcKeys := make([]string, 0, len(targetFuncs))
+	for k, fn := range targetFuncs {
+		if fn != nil {
+			funcKeys = append(funcKeys, k)
+		}
+	}
+	slices.Sort(funcKeys)
+
+	ptrSize, globalsTerm, funcsList, ok := unpackProgramTerm(rawTerm)
+	if !ok {
+		return nil, nil, fmt.Errorf("elab: unexpected embedded program term shape")
+	}
+	if len(funcsList) != len(funcKeys) {
+		return nil, nil, fmt.Errorf("elab: embedded func count mismatch: got %d, want %d", len(funcsList), len(funcKeys))
+	}
+
+	funcIDs := make(map[string]int, len(funcKeys))
+	for i, k := range funcKeys {
+		symID, ok := extractFuncSymID(funcsList[i])
+		if !ok {
+			return nil, nil, fmt.Errorf("elab: failed to extract symId for embedded func %q", k)
+		}
+		funcIDs[k] = symID
+	}
+
+	assertID := funcIDs[synthAssertSym]
+	observeID := funcIDs[synthObserveSym]
+
+	keptFuncs := make([]kernel.Term, 0, len(funcsList)-2)
+	for i, k := range funcKeys {
+		if k == synthAssertSym || k == synthObserveSym {
+			continue
+		}
+		keptFuncs = append(keptFuncs, rewriteStmtMarkers(funcsList[i], assertID, observeID))
+	}
+
+	newProg := kApps(kernel.Const(opsem.ProgramMk),
+		ptrSize,
+		globalsTerm,
+		packList(kernel.Const(opsem.FuncType), keptFuncs),
+	)
+	return newProg, funcIDs, nil
+}
+
+func unpackApps(t kernel.Term) (head kernel.Term, args []kernel.Term) {
+	for {
+		app, ok := t.(kernel.AppTerm)
+		if !ok {
+			break
+		}
+		args = append(args, app.Arg)
+		t = app.Fn
+	}
+	slices.Reverse(args)
+	return t, args
+}
+
+func unpackProgramTerm(t kernel.Term) (ptrSize, globals kernel.Term, funcs []kernel.Term, ok bool) {
+	head, args := unpackApps(t)
+	hc, isConst := head.(kernel.ConstTerm)
+	if !isConst || hc.Name != opsem.ProgramMk || len(args) != 3 {
+		return nil, nil, nil, false
+	}
+	fs, ok := unpackList(args[2])
+	if !ok {
+		return nil, nil, nil, false
+	}
+	return args[0], args[1], fs, true
+}
+
+func unpackList(t kernel.Term) ([]kernel.Term, bool) {
+	var out []kernel.Term
+	cur := t
+	for {
+		head, args := unpackApps(cur)
+		hc, isConst := head.(kernel.ConstTerm)
+		if !isConst {
+			return nil, false
+		}
+		if hc.Name == opsem.ListNil && len(args) == 1 {
+			return out, true
+		}
+		if hc.Name == opsem.ListCons && len(args) == 3 {
+			out = append(out, args[1])
+			cur = args[2]
+			continue
+		}
+		return nil, false
+	}
+}
+
+func packList(elemTy kernel.Term, items []kernel.Term) kernel.Term {
+	cur := kernel.App(kernel.Const(opsem.ListNil), elemTy)
+	for i := len(items) - 1; i >= 0; i-- {
+		cur = kApps(kernel.Const(opsem.ListCons), elemTy, items[i], cur)
+	}
+	return cur
+}
+
+func decodeNatTerm(t kernel.Term) (int, bool) {
+	n := 0
+	cur := t
+	for {
+		if c, ok := cur.(kernel.ConstTerm); ok && c.Name == opsem.NatZero {
+			return n, true
+		}
+		if app, ok := cur.(kernel.AppTerm); ok {
+			if c, ok := app.Fn.(kernel.ConstTerm); ok && c.Name == opsem.NatSucc {
+				n++
+				cur = app.Arg
+				continue
+			}
+		}
+		return 0, false
+	}
+}
+
+func extractFuncSymID(fnTerm kernel.Term) (int, bool) {
+	head, args := unpackApps(fnTerm)
+	hc, ok := head.(kernel.ConstTerm)
+	if !ok || hc.Name != opsem.FuncMk || len(args) != 5 {
+		return 0, false
+	}
+	return decodeNatTerm(args[0])
+}
+
+func isOptionNoneTerm(t kernel.Term) bool {
+	head, args := unpackApps(t)
+	hc, ok := head.(kernel.ConstTerm)
+	return ok && hc.Name == opsem.OptionNone && len(args) == 1
+}
+
+func rewriteStmtMarkers(t kernel.Term, assertID, observeID int) kernel.Term {
+	head, args := unpackApps(t)
+	if hc, ok := head.(kernel.ConstTerm); ok && hc.Name == opsem.StmtCall && len(args) == 3 {
+		if isOptionNoneTerm(args[0]) {
+			if fid, ok := decodeNatTerm(args[1]); ok {
+				if fid == assertID {
+					if es, ok := unpackList(args[2]); ok && len(es) >= 1 {
+						return kernel.App(kernel.Const(opsem.StmtAssert), rewriteStmtMarkers(es[0], assertID, observeID))
+					}
+				}
+				if fid == observeID {
+					return kernel.App(kernel.Const(opsem.StmtObserve), rewriteStmtMarkers(args[2], assertID, observeID))
+				}
+			}
+		}
+	}
+	switch t := t.(type) {
+	case kernel.AppTerm:
+		return kernel.App(rewriteStmtMarkers(t.Fn, assertID, observeID), rewriteStmtMarkers(t.Arg, assertID, observeID))
+	case kernel.LamTerm:
+		return kernel.Lam(t.Name, rewriteStmtMarkers(t.Type, assertID, observeID), rewriteStmtMarkers(t.Body, assertID, observeID))
+	case kernel.PiTerm:
+		return kernel.Pi(t.Name, rewriteStmtMarkers(t.Type, assertID, observeID), rewriteStmtMarkers(t.Body, assertID, observeID))
+	case kernel.LetTerm:
+		return kernel.Let(t.Name, rewriteStmtMarkers(t.Type, assertID, observeID), rewriteStmtMarkers(t.Val, assertID, observeID), rewriteStmtMarkers(t.Body, assertID, observeID))
+	default:
+		return t
+	}
+}
+
+func (c *specCollector) finalize(pTerm kernel.Term, entryFuncID, modelEntryFuncID int) SpecObligation {
 	// Non-crashable environments explicitly record the NoOOM assumption so
 	// nothing is silently trusted in the TCB manifest.
 	if c.hasEnv && !c.env.crashable {
@@ -810,6 +1446,8 @@ func (c *specCollector) finalize(pTerm kernel.Term) SpecObligation {
 		Name:              c.obName,
 		Class:             c.class,
 		Fairness:          fairness,
+		EntryFuncID:       entryFuncID,
+		ModelEntryFuncID:  modelEntryFuncID,
 		Declassifications: c.declassifications,
 		Assumptions:       c.assumptions,
 		RefModels:         c.refModels,
@@ -862,6 +1500,14 @@ func kShiftAux(t kernel.Term, by, cutoff int) kernel.Term {
 	}
 }
 
+func kNatLit(n int) kernel.Term {
+	t := kernel.Const(opsem.NatZero)
+	for i := 0; i < n; i++ {
+		t = kernel.App(kernel.Const(opsem.NatSucc), t)
+	}
+	return t
+}
+
 func kEq(ty, a, b kernel.Term) kernel.Term {
 	return kApps(kernel.Const("Eq", kernel.Succ(kernel.Zero())), ty, a, b)
 }
@@ -874,83 +1520,177 @@ func kAnd(a, b kernel.Term) kernel.Term {
 	return kApps(kernel.Const(opsem.And), a, b)
 }
 
-func kOr(a, b kernel.Term) kernel.Term {
-	return kApps(kernel.Const(opsem.Or), a, b)
-}
-
 func kExists(ty, pred kernel.Term) kernel.Term {
 	return kApps(kernel.Const(opsem.Exists, kernel.Succ(kernel.Zero())), ty, pred)
 }
 
-// buildObligationProp constructs a genuine, non-tautological, closed
-// kernel.Term proposition of exact type Prop specialized directly to the
-// embedded target program pTerm (never universally quantified over arbitrary p
-// and never dischargeable by a bare library constant reference).
+func kSysConfigObs(c kernel.Term) kernel.Term {
+	lOne := kernel.Succ(kernel.Zero())
+	sysCfgTy := kernel.Const(opsem.SysConfigType)
+	sysStTy := kernel.Const(opsem.SysStateType)
+	gTy := kernel.Const(opsem.GlobalStateType)
+	valTy := kernel.Const(opsem.ValType)
+	valListTy := kernel.App(kernel.Const(opsem.ListType), valTy)
+	thListTy := kernel.App(kernel.Const(opsem.ListType), kernel.Const(opsem.ThreadStateType))
+	nilVal := kernel.App(kernel.Const(opsem.ListNil), valTy)
+	sysStateGlobal := func(s kernel.Term) kernel.Term {
+		return kApps(
+			kernel.Const(opsem.SysStateRec, lOne),
+			kernel.Lam("_", sysStTy, gTy),
+			kernel.Lam("_", thListTy, kernel.Lam("g", gTy, kernel.Var(0))),
+			s,
+		)
+	}
+	return kApps(
+		kernel.Const(opsem.SysConfigRec, lOne),
+		kernel.Lam("_", sysCfgTy, valListTy),
+		kernel.Lam("s", sysStTy, kernel.App(kernel.Const(opsem.GlobalObs), sysStateGlobal(kernel.Var(0)))),
+		nilVal,
+		kernel.Lam("g", gTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+		kernel.Lam("_", valTy, kernel.Lam("g", gTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0)))),
+		c,
+	)
+}
+
+func kObsAgree(c1, c2 kernel.Term) kernel.Term {
+	natTy := kernel.Const(opsem.NatType)
+	sysCfgTy := kernel.Const(opsem.SysConfigType)
+	gTy := kernel.Const(opsem.GlobalStateType)
+	valTy := kernel.Const(opsem.ValType)
+	valListTy := kernel.App(kernel.Const(opsem.ListType), valTy)
+
+	o1 := kSysConfigObs(c1)
+	o2 := kSysConfigObs(c2)
+	len1 := kApps(kernel.Const(opsem.ListLength), valTy, o1)
+	len2 := kApps(kernel.Const(opsem.ListLength), valTy, o2)
+	lenEq := kernel.Arrow(kEq(natTy, len1, len2), kEq(valListTy, o1, o2))
+
+	termEq := kernel.Pi("g1", gTy, kernel.Pi("g2", gTy, kArrows(
+		kEq(sysCfgTy, kShift(c1, 2), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(1))),
+		kEq(sysCfgTy, kShift(c2, 2), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+		kEq(valListTy,
+			kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(1)),
+			kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+	)))
+	return kAnd(lenEq, termEq)
+}
+
+func kObsMatches(c1, c2, trs kernel.Term) kernel.Term {
+	natTy := kernel.Const(opsem.NatType)
+	sysCfgTy := kernel.Const(opsem.SysConfigType)
+	gTy := kernel.Const(opsem.GlobalStateType)
+	valTy := kernel.Const(opsem.ValType)
+	valListTy := kernel.App(kernel.Const(opsem.ListType), valTy)
+
+	o1 := kSysConfigObs(c1)
+	o2 := kSysConfigObs(c2)
+	len1 := kApps(kernel.Const(opsem.ListLength), valTy, o1)
+	len2 := kApps(kernel.Const(opsem.ListLength), valTy, o2)
+	lenEq := kernel.Arrow(kEq(natTy, len1, len2), kEq(valListTy, o1, o2))
+
+	termMatch := kernel.Pi("gi", gTy, kernel.Arrow(
+		kEq(sysCfgTy, kShift(c1, 1), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+		kExists(natTy, kernel.Lam("m", natTy,
+			kExists(gTy, kernel.Lam("gs", gTy,
+				kAnd(
+					kEq(sysCfgTy, kernel.App(kShift(trs, 3), kernel.Var(1)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+					kEq(valListTy,
+						kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(2)),
+						kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+				),
+			)),
+		)),
+	))
+	return kAnd(lenEq, termMatch)
+}
+
+// buildObligationProp constructs a concrete, hypothesis-free, closed
+// kernel.Term proposition of exact type Prop over (pTerm, entryFuncId).
 //
-// Exact specialized shapes emitted:
-//   - Rung123Safety:      (CSL.AdequacyInfTrace pTerm)
-//   - Rung123KSafety k=2: (Rel.ApplyRelContract pTerm)
-//   - Rung123KSafety k>2: (∀ k, Rel.AssumeRelKContract k pTerm P Q → Rel.RelHoareK k pTerm P Q)
-//   - Rung3Liveness (WeakFair):   (Live.LeadsToWFWeak pTerm)
-//   - Rung3Liveness (StrongFair): (Live.LeadsToWFStrong pTerm)
-//   - Rung3Liveness (NoFairness): Live.LeadsToWFWeak shape at pTerm with Fairness.noFairness
-//     (intentionally lacks IsWeakOrStrong so it cannot be discharged without fairness)
-//   - Rung3HyperRefines:  (Rel.RefinesSim pTerm)
+// Zero outer unproved hypotheses (no ∀ I Inv, no AssumeRelContract, no ∀ rank,
+// no ∀ R Simulates) are emitted:
+//   - Rung123Safety:
+//       ∀ tr, ValidInfTrace pTerm tr -> tr 0 = InitSysConfig pTerm entryId ->
+//         ∀ n, tr n ≠ UB ∧ ∀ pv g, tr n ≠ Panicked pv g
+//   - Rung123KSafety (k=2):
+//       ∀ tr1 tr2, ValidInfTrace pTerm tr1 -> ValidInfTrace pTerm tr2 ->
+//         tr1 0 = InitSysConfig pTerm entryId -> tr2 0 = InitSysConfig pTerm entryId ->
+//         ∀ n1 n2, obsAgree (tr1 n1) (tr2 n2)
+//   - Rung123KSafety (k>2):
+//       ∀ trs : Nat -> InfTrace,
+//         (∀ i, i < k -> ValidInfTrace pTerm (trs i) ∧ trs i 0 = InitSysConfig pTerm entryId) ->
+//         ∀ i j, i < k -> j < k -> ∀ n1 n2, obsAgree (trs i n1) (trs j n2)
+//   - Rung3Liveness:
+//       ∀ tr, FairInfTrace pTerm fairness (ProgAction pTerm (λ _ _, True)) tr ->
+//         tr 0 = InitSysConfig pTerm entryId ->
+//         ∃ n g, tr n = SysConfig.terminated g
+//   - Rung3HyperRefines:
+//       ∀ tri, ValidInfTrace pTerm tri -> tri 0 = InitSysConfig pTerm implEntryId ->
+//         ∃ trs, ValidInfTrace pTerm trs ∧ trs 0 = InitSysConfig pTerm modelEntryId ∧
+//           ∀ n, obsMatches (tri n) (trs n) trs
 func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kernel.Term {
-	progTy := kernel.Const(opsem.ProgramType)
 	natTy := kernel.Const(opsem.NatType)
 	infTrTy := kernel.Const(opsem.InfTraceType)
 	sysCfgTy := kernel.Const(opsem.SysConfigType)
+	gTy := kernel.Const(opsem.GlobalStateType)
+	valTy := kernel.Const(opsem.ValType)
 
-	// Note: pTerm is always closed (produced by opsem.EmbedProgram), so no
-	// de Bruijn shifting of pTerm is required under binders.
+	initEntry := kApps(kernel.Const(opsem.InitSysConfig), pTerm, kNatLit(ob.EntryFuncID))
+	initModel := kApps(kernel.Const(opsem.InitSysConfig), pTerm, kNatLit(ob.ModelEntryFuncID))
+
+	// Note: pTerm, initEntry, and initModel are closed terms, so no de Bruijn
+	// shifting is required for them under binders.
 	switch ob.Class {
 	case Rung123Safety:
-		gTy := kernel.Const(opsem.GlobalStateType)
-		gPredTy := kernel.Arrow(gTy, kernel.Prop())
-		valTy := kernel.Const(opsem.ValType)
-		sysPredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
-		// Outer binders: 2=I, 1=Inv, 0=tr
-		return kernel.Pi("I", gPredTy, kernel.Pi("Inv", sysPredTy, kernel.Pi("tr", infTrTy,
-			kArrows(
-				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-				kernel.App(kernel.Var(1), kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero))),
-				kernel.Pi("c", sysCfgTy, kernel.Arrow(kernel.App(kernel.Var(2), kernel.Var(0)), kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.Var(0)))),
-				kernel.Pi("c", sysCfgTy, kernel.Pi("c'", sysCfgTy, kArrows(
-					kernel.App(kernel.Var(3), kernel.Var(1)),
-					kApps(kernel.Const(opsem.SysStep), pTerm, kernel.Var(1), kernel.Var(0)),
-					kernel.App(kernel.Var(3), kernel.Var(0)),
-				))),
-				kernel.Pi("n", natTy,
-					kAnd(
-						kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
-						kAnd(
-							kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, kernel.App(kernel.Var(3), kernel.Var(2)), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))))),
-							kApps(kernel.Const(csl.InvHolds), kernel.Var(3), kernel.App(kernel.Var(1), kernel.Var(0))),
-						),
-					),
-				),
-			),
-		)))
+		// Outer binder: 0=tr
+		return kernel.Pi("tr", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+			kernel.Pi("n", natTy, kAnd(
+				kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
+				kernel.Pi("pv", valTy, kernel.Pi("g", gTy,
+					kNot(kEq(sysCfgTy, kernel.App(kernel.Var(3), kernel.Var(2)), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))),
+				)),
+			)),
+		))
 	case Rung123KSafety:
 		if kTraces > 2 {
-			// ∀ k : Nat, ∀ P Q : KRelPred, AssumeRelKContract k pTerm P Q -> RelHoareK k pTerm P Q
-			kRelTy := kernel.Const(rel.KRelPredType)
-			return kernel.Pi("k", natTy, kernel.Pi("P", kRelTy, kernel.Pi("Q", kRelTy,
-				kernel.Arrow(
-					kApps(kernel.Const(rel.AssumeRelKContract), kernel.Var(2), pTerm, kernel.Var(1), kernel.Var(0)),
-					kApps(kernel.Const(rel.RelHoareK), kernel.Var(2), pTerm, kernel.Var(1), kernel.Var(0)),
+			kTerm := kNatLit(kTraces)
+			trsTy := kernel.Arrow(natTy, infTrTy)
+			// Outer binder: 0=trs
+			hyp := kernel.Pi("i", natTy, kernel.Arrow(
+				kApps(kernel.Const(opsem.NatLt), kernel.Var(0), kTerm),
+				kAnd(
+					kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.App(kernel.Var(1), kernel.Var(0))),
+					kEq(sysCfgTy, kernel.App(kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.NatZero)), initEntry),
 				),
+			))
+			// Under trs, i, j, n1, n2: trs=4, i=3, j=2, n1=1, n2=0
+			concl := kernel.Pi("i", natTy, kernel.Pi("j", natTy, kArrows(
+				kApps(kernel.Const(opsem.NatLt), kernel.Var(1), kTerm),
+				kApps(kernel.Const(opsem.NatLt), kernel.Var(0), kTerm),
+				kernel.Pi("n1", natTy, kernel.Pi("n2", natTy,
+					kObsAgree(
+						kernel.App(kernel.App(kernel.Var(4), kernel.Var(3)), kernel.Var(1)),
+						kernel.App(kernel.App(kernel.Var(4), kernel.Var(2)), kernel.Var(0)),
+					),
+				)),
 			)))
+			return kernel.Pi("trs", trsTy, kernel.Arrow(hyp, concl))
 		}
-		// ∀ P Q : RelPred, AssumeRelContract pTerm P Q -> RelHoare pTerm P Q
-		relTy := kernel.Const(rel.RelPredType)
-		return kernel.Pi("P", relTy, kernel.Pi("Q", relTy,
-			kernel.Arrow(
-				kApps(kernel.Const(rel.AssumeRelContract), pTerm, kernel.Var(1), kernel.Var(0)),
-				kApps(kernel.Const(rel.RelHoare), pTerm, kernel.Var(1), kernel.Var(0)),
-			),
-		))
+		// Outer binders: 1=tr1, 0=tr2
+		return kernel.Pi("tr1", infTrTy, kernel.Pi("tr2", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(1)),
+			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Const(opsem.NatZero)), initEntry),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+			kernel.Pi("n1", natTy, kernel.Pi("n2", natTy,
+				kObsAgree(
+					kernel.App(kernel.Var(3), kernel.Var(1)),
+					kernel.App(kernel.Var(2), kernel.Var(0)),
+				),
+			)),
+		)))
 	case Rung3Liveness:
 		fairCtor := opsem.FairnessNo
 		switch ob.Fairness {
@@ -959,92 +1699,48 @@ func buildObligationProp(ob SpecObligation, kTraces int, pTerm kernel.Term) kern
 		case "StrongFair":
 			fairCtor = opsem.FairnessStrong
 		}
-		actTy := kernel.Const(opsem.ActionType)
-		statePredTy := kernel.Arrow(sysCfgTy, kernel.Prop())
-		succN := kernel.App(kernel.Const(opsem.NatSucc), kernel.Var(0))
-		// Outer binders: 4=A, 3=tr, 2=P, 1=Q, 0=rank
-		enabledPrem := func(A, tr, P, Q kernel.Term) kernel.Term {
-			return kernel.Pi("n", natTy, kArrows(
-				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
-				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-				kApps(kernel.Const(opsem.Enabled), kApps(kernel.Const(live.ProgAction), pTerm, kShift(A, 1)), kernel.App(kShift(tr, 1), kernel.Var(0))),
-			))
-		}
-		nonIncPrem := func(tr, P, Q, rank kernel.Term) kernel.Term {
-			return kernel.Pi("n", natTy, kArrows(
-				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
-				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-				kOr(
-					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
-					kAnd(
-						kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), succN)),
-						kApps(kernel.Const(opsem.NatLe),
-							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), succN)),
-							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-					),
-				),
-			))
-		}
-		decPrem := func(A, tr, P, Q, rank kernel.Term) kernel.Term {
-			return kernel.Pi("n", natTy, kArrows(
-				kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), kernel.Var(0))),
-				kNot(kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-				kApps(kernel.Const(opsem.Taken), kApps(kernel.Const(live.ProgAction), pTerm, kShift(A, 1)), kShift(tr, 1), kernel.Var(0)),
-				kOr(
-					kernel.App(kShift(Q, 1), kernel.App(kShift(tr, 1), succN)),
-					kAnd(
-						kernel.App(kShift(P, 1), kernel.App(kShift(tr, 1), succN)),
-						kApps(kernel.Const(opsem.NatLt),
-							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), succN)),
-							kernel.App(kShift(rank, 1), kernel.App(kShift(tr, 1), kernel.Var(0)))),
-					),
-				),
-			))
-		}
-		return kernel.Pi("A", actTy, kernel.Pi("tr", infTrTy,
-			kernel.Pi("P", statePredTy, kernel.Pi("Q", statePredTy, kernel.Pi("rank", kernel.Arrow(sysCfgTy, natTy),
-				kArrows(
-					kApps(kernel.Const(opsem.FairInfTrace), pTerm, kernel.Const(fairCtor), kApps(kernel.Const(live.ProgAction), pTerm, kernel.Var(4)), kernel.Var(3)),
-					enabledPrem(kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
-					nonIncPrem(kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
-					decPrem(kernel.Var(4), kernel.Var(3), kernel.Var(2), kernel.Var(1), kernel.Var(0)),
-					kApps(kernel.Const(live.LeadsTo), kernel.Var(3), kernel.Var(2), kernel.Var(1)),
-				),
-			))),
+		anyAction := kernel.Lam("_", sysCfgTy, kernel.Lam("_", sysCfgTy, kernel.Const(opsem.TrueType)))
+		progStepAct := kApps(kernel.Const(live.ProgAction), pTerm, anyAction)
+		// Outer binder: 0=tr
+		return kernel.Pi("tr", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.FairInfTrace), pTerm, kernel.Const(fairCtor), progStepAct, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+			kExists(natTy, kernel.Lam("n", natTy,
+				kExists(gTy, kernel.Lam("g", gTy,
+					kEq(sysCfgTy, kernel.App(kernel.Var(2), kernel.Var(1)), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+				)),
+			)),
 		))
 	case Rung3HyperRefines:
-		simRelTy := kArrows(sysCfgTy, sysCfgTy, kernel.Prop())
-		// Outer binders: 3=pS, 2=R, 1=c0i, 0=c0s
-		return kernel.Pi("pS", progTy, kernel.Pi("R", simRelTy,
-			kernel.Pi("c0i", sysCfgTy, kernel.Pi("c0s", sysCfgTy,
-				kArrows(
-					kApps(kernel.Const(rel.Simulates), pTerm, kernel.Var(3), kernel.Var(2)),
-					kApps(kernel.Var(2), kernel.Var(1), kernel.Var(0)),
-					kernel.Pi("tri", infTrTy,
-						kArrows(
-							kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-							kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
-							kExists(infTrTy, kernel.Lam("trs", infTrTy,
-								kAnd(
-									kApps(kernel.Const(opsem.ValidInfTrace), kernel.Var(5), kernel.Var(0)),
-									kAnd(
-										kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), kernel.Var(2)),
-										kernel.Pi("n", natTy, kApps(kernel.Var(5), kernel.App(kernel.Var(2), kernel.Var(0)), kernel.App(kernel.Var(1), kernel.Var(0)))),
-									),
-								),
-							)),
+		// Outer binder: 0=tri
+		return kernel.Pi("tri", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+			kExists(infTrTy, kernel.Lam("trs", infTrTy, kAnd(
+				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+				kAnd(
+					kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initModel),
+					kernel.Pi("n", natTy,
+						kObsMatches(
+							kernel.App(kernel.Var(2), kernel.Var(0)),
+							kernel.App(kernel.Var(1), kernel.Var(0)),
+							kernel.Var(1),
 						),
 					),
 				),
-			)),
+			))),
 		))
 	default:
-		return kernel.Pi("tr", infTrTy,
-			kernel.Arrow(
-				kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
-				kernel.Pi("n", natTy, kernel.App(kernel.Const(csl.IsSafe), kernel.App(kernel.Var(1), kernel.Var(0)))),
-			),
-		)
+		return kernel.Pi("tr", infTrTy, kArrows(
+			kApps(kernel.Const(opsem.ValidInfTrace), pTerm, kernel.Var(0)),
+			kEq(sysCfgTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)), initEntry),
+			kernel.Pi("n", natTy, kAnd(
+				kNot(kEq(sysCfgTy, kernel.App(kernel.Var(1), kernel.Var(0)), kernel.Const(opsem.SysConfigUB))),
+				kernel.Pi("pv", valTy, kernel.Pi("g", gTy,
+					kNot(kEq(sysCfgTy, kernel.App(kernel.Var(3), kernel.Var(2)), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))),
+				)),
+			)),
+		))
 	}
 }
 

@@ -188,6 +188,52 @@ func (b *Builder) ObligationProp(name string) (Term, error) {
 	return Term{}, fmt.Errorf("proof: obligation %q not found in VERIFY_TARGET_INFO", name)
 }
 
+func decodePeanoNat(t Term) (int, bool) {
+	n := 0
+	cur := t
+	for {
+		if cur.Kind == "const" && cur.Name == "Nat.zero" {
+			return n, true
+		}
+		if cur.Kind == "app" && cur.Fn != nil && cur.Arg != nil && cur.Fn.Kind == "const" && cur.Fn.Name == "Nat.succ" {
+			n++
+			cur = *cur.Arg
+			continue
+		}
+		return 0, false
+	}
+}
+
+func (b *Builder) lookupNatDecl(declName string) (int, error) {
+	info, err := b.getTargetInfo()
+	if err != nil {
+		return 0, err
+	}
+	for _, d := range info.Decls {
+		if d.Kind == DeclDef && d.Name == declName && d.Val != nil {
+			n, ok := decodePeanoNat(*d.Val)
+			if !ok {
+				return 0, fmt.Errorf("proof: declaration %q in VERIFY_TARGET_INFO is not a Nat literal", declName)
+			}
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("proof: declaration %q not found in VERIFY_TARGET_INFO", declName)
+}
+
+// EntryFuncID returns the embedded CoreGo.Func symId for obligation name's
+// synthesized workload entry function during `go verify -mode=prove -gen-certs`.
+func (b *Builder) EntryFuncID(name string) (int, error) {
+	return b.lookupNatDecl(EntryFuncIDDeclPrefix + name)
+}
+
+// ModelEntryFuncID returns the embedded CoreGo.Func symId for a Refines
+// obligation's synthesized model workload entry function during
+// `go verify -mode=prove -gen-certs`.
+func (b *Builder) ModelEntryFuncID(name string) (int, error) {
+	return b.lookupNatDecl(ModelEntryFuncIDDeclPrefix + name)
+}
+
 // AddDecl appends a DTT declaration to the emitted certificate in insertion order.
 func (b *Builder) AddDecl(d Decl) {
 	b.decls = append(b.decls, d)
