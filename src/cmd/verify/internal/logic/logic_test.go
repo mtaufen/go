@@ -239,6 +239,7 @@ func TestCSLAdequacyAndLockRule(t *testing.T) {
 		mkList(vcMapEntryTy),
 		mkList(accTy),
 		mkNat(1),
+		mkList(valTy),
 	)
 	c0 := kernel.App(kernel.Const(opsem.SysConfigRunning),
 		apps(kernel.Const(opsem.SysStateMk), mkList(thTy), g0),

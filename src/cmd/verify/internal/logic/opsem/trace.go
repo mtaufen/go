@@ -36,6 +36,11 @@ const (
 	FinTraceSingle = "CoreGo.ValidFinTrace.single"
 	FinTraceCons   = "CoreGo.ValidFinTrace.cons"
 	FairInfTrace   = "CoreGo.FairInfTrace"
+
+	InitGlobals         = "CoreGo.initGlobals"
+	NextAddrFromGlobals = "CoreGo.nextAddrFromGlobals"
+	EntryBody           = "CoreGo.entryBody"
+	InitSysConfig       = "CoreGo.InitSysConfig"
 )
 
 func registerTraceSemantics(env *kernel.Env) error {
@@ -247,6 +252,91 @@ func registerTraceSemantics(env *kernel.Env) error {
 				kApps(kConst(Fair), kVar(2), kVar(1), kVar(0)),
 			),
 		)))), nil); err != nil {
+		return err
+	}
+
+	globalTy := kConst(GlobalType)
+	valTy := kConst(ValType)
+	litTy := kConst(LitType)
+	heapEntryTy := kProd(natTy, valTy)
+	heapTy := kConst(HeapType)
+	funcTy := kConst(FuncType)
+	stmtTy := kConst(StmtType)
+	muEntryTy := kProd(natTy, kConst(MutexStateType))
+	chEntryTy := kProd(natTy, kConst(ChanStateType))
+	vcPairTy := kProd(natTy, natTy)
+	vcMapEntryTy := kProd(natTy, kConst(VClockType))
+	accTy := kConst(AccessType)
+	deferTy := kConst(DeferFrameType)
+	frameTy := kConst(CallFrameType)
+	thTy := kConst(ThreadStateType)
+
+	// CoreGo.initGlobals (gs : List Global) : Heap
+	if err := env.AddDef(InitGlobals, kArrows(kList(globalTy), heapTy),
+		kLam("gs", kList(globalTy),
+			kApps(kConst(ListRec, lOne), globalTy, kLam("_", kList(globalTy), heapTy),
+				kNil(heapEntryTy),
+				kLam("g", globalTy, kLam("rest", kList(globalTy), kLam("ih", heapTy,
+					kCons(heapEntryTy,
+						kPair(natTy, valTy,
+							kernel.App(kConst(GlobalSymId), kVar(2)),
+							kApps(kConst(OptionRec, lOne), litTy, kLam("_", kOpt(litTy), valTy),
+								kernel.App(kConst(ZeroVal), kernel.App(kConst(GlobalTy), kVar(2))),
+								kLam("l", litTy, kernel.App(kConst(LitToVal), kVar(0))),
+								kernel.App(kConst(GlobalInit), kVar(2)))),
+						kVar(0))))),
+				kVar(0))), nil); err != nil {
+		return err
+	}
+
+	// CoreGo.nextAddrFromGlobals (gs : List Global) : Nat
+	if err := env.AddDef(NextAddrFromGlobals, kArrows(kList(globalTy), natTy),
+		kLam("gs", kList(globalTy),
+			kApps(kConst(ListRec, lOne), globalTy, kLam("_", kList(globalTy), natTy),
+				kConst(NatZero),
+				kLam("g", globalTy, kLam("rest", kList(globalTy), kLam("ih", natTy,
+					kApps(kConst(NatMax),
+						kernel.App(kConst(NatSucc), kernel.App(kConst(GlobalSymId), kVar(2))),
+						kVar(0))))),
+				kVar(0))), nil); err != nil {
+		return err
+	}
+
+	// CoreGo.entryBody (p : Program) (entryId : Nat) : Stmt
+	if err := env.AddDef(EntryBody, kArrows(progTy, natTy, stmtTy),
+		kLam("p", progTy, kLam("entryId", natTy,
+			kApps(kConst(OptionRec, lOne), funcTy, kLam("_", kOpt(funcTy), stmtTy),
+				kConst(StmtSkip),
+				kLam("fn", funcTy, kernel.App(kConst(FuncBody), kVar(0))),
+				kApps(kConst(LookupFunc), kVar(1), kVar(0))))), nil); err != nil {
+		return err
+	}
+
+	// CoreGo.InitSysConfig (p : Program) (entryId : Nat) : SysConfig
+	if err := env.AddDef(InitSysConfig, kArrows(progTy, natTy, sysCfgTy),
+		kLam("p", progTy, kLam("entryId", natTy,
+			kernel.App(kConst(SysConfigRunning),
+				kApps(kConst(SysStateMk),
+					kCons(thTy,
+						kApps(kConst(ThreadStateMk),
+							kConst(NatZero),
+							kApps(kConst(EntryBody), kVar(1), kVar(0)),
+							kApps(kConst(LocalStateMk),
+								kNil(heapEntryTy),
+								kNil(deferTy),
+								kConst(PanicNone),
+								kNil(vcPairTy),
+								kNil(frameTy))),
+						kNil(thTy)),
+					kApps(kConst(GlobalStateMk),
+						kernel.App(kConst(InitGlobals), kernel.App(kConst(ProgramGlobals), kVar(1))),
+						kNil(muEntryTy),
+						kNil(chEntryTy),
+						kNil(vcMapEntryTy),
+						kNil(accTy),
+						kernel.App(kConst(NextAddrFromGlobals), kernel.App(kConst(ProgramGlobals), kVar(1))),
+						kNil(valTy)),
+				)))), nil); err != nil {
 		return err
 	}
 	return nil

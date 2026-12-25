@@ -686,11 +686,16 @@ func Register(env *kernel.Env) error {
 	runCfg := func(s, l, g kernel.Term) kernel.Term {
 		return kApps(kConst(opsem.ConfigRunning), s, l, g)
 	}
-	mkLoc := func(h, ds, p, vc kernel.Term) kernel.Term {
-		return kApps(kConst(opsem.LocalStateMk), h, ds, p, vc)
+	valListTy := kList(valTy)
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_ = valListTy
+	_ = frameListTy
+	mkLoc := func(h, ds, p, vc, fs kernel.Term) kernel.Term {
+		return kApps(kConst(opsem.LocalStateMk), h, ds, p, vc, fs)
 	}
-	mkG := func(h, ms, cs, av, ps, na kernel.Term) kernel.Term {
-		return kApps(kConst(opsem.GlobalStateMk), h, ms, cs, av, ps, na)
+	mkG := func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term {
+		return kApps(kConst(opsem.GlobalStateMk), h, ms, cs, av, ps, na, obs)
 	}
 	mkAcc := func(tid, addr, kind, tm kernel.Term) kernel.Term {
 		return kApps(kConst(opsem.AccessMk), tid, addr, kind, tm)
@@ -713,8 +718,8 @@ func Register(env *kernel.Env) error {
 			Name: LockStepViewMk,
 			Type: forall([]bnd{
 				{"tid", natTy}, {"muE", exprTy}, {"addr", natTy}, {"relVC", vcTy},
-				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				return arrows([]kernel.Term{
 					evalW(v("lh"), v("gh"), v("muE"), kSome(valTy, kernel.App(kConst(opsem.ValMutex), v("addr")))),
@@ -723,9 +728,9 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.VCTickEq), v("vcJ"), v("tid"), v("vc'")),
 					kApps(kConst(opsem.MutexWriteEq), v("ms"), v("addr"), kernel.App(kConst(opsem.MutexLocked), v("tid")), v("ms'")),
 				}, kApps(kConst(LockStepView), v("tid"), v("muE"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs")))))
 			}),
 		}},
 	}); err != nil {
@@ -739,8 +744,8 @@ func Register(env *kernel.Env) error {
 		Ctors: []kernel.CtorDecl{
 			{Name: UnlockStepViewOk, Type: forall([]bnd{
 				{"tid", natTy}, {"muE", exprTy}, {"addr", natTy},
-				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				return arrows([]kernel.Term{
 					evalW(v("lh"), v("gh"), v("muE"), kSome(valTy, kernel.App(kConst(opsem.ValMutex), v("addr")))),
@@ -748,9 +753,9 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
 					kApps(kConst(opsem.MutexWriteEq), v("ms"), v("addr"), kernel.App(kConst(opsem.MutexUnlocked), v("vc'")), v("ms'")),
 				}, kApps(kConst(UnlockStepView), v("tid"), v("muE"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs")))))
 			})},
 			{Name: UnlockStepViewUB, Type: forall([]bnd{
 				{"tid", natTy}, {"muE", exprTy}, {"addr", natTy}, {"relVC", vcTy}, {"l", locTy}, {"g", gTy},
@@ -781,8 +786,8 @@ func Register(env *kernel.Env) error {
 		Ctors: []kernel.CtorDecl{
 			{Name: AtomicLoadStepViewOk, Type: forall([]bnd{
 				{"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"val", valTy},
-				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicRead), v("tm"))
 				return arrows([]kernel.Term{
@@ -794,9 +799,9 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.VCGetEq), v("vc'"), v("tid"), v("tm")),
 					raceW(v("ps"), v("vc'"), acc, kConst(opsem.BoolFalse)),
 				}, kApps(kConst(AtomicLoadStepView), v("tid"), v("dst"), v("addr"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 			})},
 			{Name: AtomicLoadStepViewR, Type: forall([]bnd{
 				{"tid", natTy}, {"dst", natTy}, {"addr", natTy},
@@ -823,8 +828,8 @@ func Register(env *kernel.Env) error {
 		Ctors: []kernel.CtorDecl{
 			{Name: AtomicStoreStepViewOk, Type: forall([]bnd{
 				{"tid", natTy}, {"addr", natTy}, {"ve", exprTy}, {"val", valTy},
-				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-				{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+				{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicWrite), v("tm"))
 				return arrows([]kernel.Term{
@@ -837,9 +842,9 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.VCJoinEq), v("oldAvc"), v("vc'"), v("newAvc")),
 					kApps(kConst(opsem.VCMapSetEq), v("av"), v("addr"), v("newAvc"), v("av'")),
 				}, kApps(kConst(AtomicStoreStepView), v("tid"), v("addr"), v("ve"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 			})},
 			{Name: AtomicStoreStepViewR, Type: forall([]bnd{
 				{"tid", natTy}, {"addr", natTy}, {"ve", exprTy}, {"vc'", vcTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
@@ -864,8 +869,8 @@ func Register(env *kernel.Env) error {
 			{Name: ChanSendStepViewOk, Type: forall([]bnd{
 				{"tid", natTy}, {"chE", exprTy}, {"vE", exprTy}, {"addr", natTy}, {"val", valTy},
 				{"cap", natTy}, {"buf", kList(chEntryTy)}, {"closeVC", vcTy},
-				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				newBuf := kApps(kConst(opsem.ListAppend), chEntryTy, v("buf"), kCons(chEntryTy, kPair(valTy, vcTy, v("val"), v("vc'")), kNil(chEntryTy)))
 				return arrows([]kernel.Term{
@@ -876,9 +881,9 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
 					kApps(kConst(opsem.ChanWriteEq), v("cs"), v("addr"), kApps(kConst(opsem.ChanStateMk), v("cap"), kConst(opsem.BoolFalse), newBuf, v("closeVC")), v("cs'")),
 				}, kApps(kConst(ChanSendStepView), v("tid"), v("chE"), v("vE"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs")))))
 			})},
 			{Name: ChanSendStepViewUB, Type: forall([]bnd{
 				{"tid", natTy}, {"chE", exprTy}, {"vE", exprTy}, {"addr", natTy},
@@ -902,8 +907,8 @@ func Register(env *kernel.Env) error {
 			{Name: ChanRecvStepViewRecv, Type: forall([]bnd{
 				{"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"addr", natTy},
 				{"cap", natTy}, {"closed", boolTy}, {"val", valTy}, {"msgVC", vcTy}, {"rest", kList(chEntryTy)}, {"closeVC", vcTy},
-				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				return arrows([]kernel.Term{
 					evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -913,15 +918,15 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.HeapWriteEq), v("lh"), v("dst"), v("val"), v("lh'")),
 					kApps(kConst(opsem.ChanWriteEq), v("cs"), v("addr"), kApps(kConst(opsem.ChanStateMk), v("cap"), v("closed"), v("rest"), v("closeVC")), v("cs'")),
 				}, kApps(kConst(ChanRecvStepView), v("tid"), v("dst"), v("dstTy"), v("chE"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs")))))
 			})},
 			{Name: ChanRecvStepViewClos, Type: forall([]bnd{
 				{"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"addr", natTy},
 				{"cap", natTy}, {"closeVC", vcTy},
-				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				return arrows([]kernel.Term{
 					evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -930,14 +935,14 @@ func Register(env *kernel.Env) error {
 					kApps(kConst(opsem.VCTickEq), v("vcJ"), v("tid"), v("vc'")),
 					kApps(kConst(opsem.HeapWriteEq), v("lh"), v("dst"), kConst(opsem.ValNil), v("lh'")),
 				}, kApps(kConst(ChanRecvStepView), v("tid"), v("dst"), v("dstTy"), v("chE"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")))))
 			})},
 			{Name: ChanRecvStepViewLoc, Type: forall([]bnd{
 				{"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"v", valTy},
-				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+				{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+				{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 			}, func(v func(string) kernel.Term) kernel.Term {
 				rhs := kernel.App(kConst(opsem.ExprRecv), v("chE"))
 				return arrows([]kernel.Term{
@@ -946,9 +951,9 @@ func Register(env *kernel.Env) error {
 					evalW(v("lh"), v("gh"), rhs, kSome(valTy, v("v"))),
 					kApps(kConst(opsem.HeapWriteEq), v("lh"), v("dst"), v("v"), v("lh'")),
 				}, kApps(kConst(ChanRecvStepView), v("tid"), v("dst"), v("dstTy"), v("chE"),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")),
-					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")),
+					runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
 			})},
 			{Name: ChanRecvStepViewRace, Type: forall([]bnd{
 				{"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"l", locTy}, {"g", gTy},
@@ -1086,6 +1091,10 @@ func Register(env *kernel.Env) error {
 			/* 21 atomicCAS */ kLam("_", natTy, kLam("_", natTy, kLam("_", exprTy, kLam("_", exprTy, tTrue)))),
 			/* 22 label */ kLam("_", natTy, kLam("_", stmtTy, kLam("_", tProp, tTrue))),
 			/* 23 branch */ kLam("_", natTy, tTrue),
+			/* 24 assert */ kLam("_", exprTy, tTrue),
+			/* 25 observe */ kLam("_", kList(exprTy), tTrue),
+			/* 26 call */ kLam("_", kOpt(natTy), kLam("_", natTy, kLam("_", kList(exprTy), tTrue))),
+			/* 27 callRun */ kLam("_", kOpt(natTy), kLam("_", stmtTy, kLam("_", tProp, tTrue))),
 		}
 		for i, h := range handlers {
 			defaults[i] = h
@@ -1341,13 +1350,17 @@ func proveCSLPureTheorems(env *kernel.Env, natTy, boolTy, valTy, gTy, maskTy, as
 func proveStepSoundShape(env *kernel.Env,
 	natTy, boolTy, tyTy, exprTy, stmtTy, valTy, optExprTy, heapTy, muTy, muMapTy, chTy, chMapTy, vcTy, vcMapTy, accTy, accListTy, chEntryTy, deferTy, deferListTy, panicTy, locTy, gTy, cfgTy, funcTy, progTy, armTy kernel.Term,
 	runCfg func(s, l, g kernel.Term) kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	mkAcc func(tid, addr, kind, tm kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 	evalLW func(h, gh, es, res kernel.Term) kernel.Term,
 	raceW func(ps, vc, acc, res kernel.Term) kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	tTrue := kConst(opsem.TrueIntro)
 	triv := func(bs []bnd, prems func(v func(string) kernel.Term) []kernel.Term) kernel.Term {
 		return lamForall(bs, prems, func(_ func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
@@ -1392,8 +1405,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 5 StepAssignLocal: if rhs = Expr.recv chE, return ChanRecvStepView.otherLocal; else True!
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"rhs", exprTy}, {"v", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
@@ -1403,9 +1416,9 @@ func proveStepSoundShape(env *kernel.Env,
 			}
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			// Dispatch on rhs via Expr.rec.{0} with motive fun r => (all premises for r) -> AssignRecvShape tid (ExprIdent id ty) r l g c2!
-			l := mkLoc(v("lh"), v("ds"), v("pan"), v("vc"))
-			g := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-			c2 := runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))
+			l := mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs"))
+			g := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+			c2 := runCfg(kConst(opsem.StmtSkip), mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))
 			lhs := kApps(kConst(opsem.ExprIdent), v("id"), v("ty"))
 			litTy := kConst(opsem.LitType)
 			binOpTy := kConst(opsem.BinOpType)
@@ -1450,8 +1463,8 @@ func proveStepSoundShape(env *kernel.Env,
 				sh := 4
 				return kApps(kConst(ChanRecvStepViewLoc),
 					kShift(v("tid"), sh), kShift(v("id"), sh), kShift(v("ty"), sh), rv("chE"), kShift(v("v"), sh),
-					kShift(v("lh"), sh), kShift(v("lh'"), sh), kShift(v("ds"), sh), kShift(v("pan"), sh), kShift(v("vc"), sh), kShift(v("vc'"), sh),
-					kShift(v("gh"), sh), kShift(v("ms"), sh), kShift(v("cs"), sh), kShift(v("av"), sh), kShift(v("ps"), sh), kShift(v("ps'"), sh), kShift(v("na"), sh),
+					kShift(v("lh"), sh), kShift(v("lh'"), sh), kShift(v("ds"), sh), kShift(v("pan"), sh), kShift(v("vc"), sh), kShift(v("vc'"), sh), kShift(v("fs"), sh),
+					kShift(v("gh"), sh), kShift(v("ms"), sh), kShift(v("cs"), sh), kShift(v("av"), sh), kShift(v("ps"), sh), kShift(v("ps'"), sh), kShift(v("na"), sh), kShift(v("obs"), sh),
 					kShift(p(0), sh), rp(0), rp(1), kShift(p(3), sh))
 			})
 			_ = wrapTriv
@@ -1515,8 +1528,8 @@ func proveStepSoundShape(env *kernel.Env,
 						sh := 4
 						return kApps(kConst(ChanRecvStepViewLoc),
 							kShift(v("tid"), sh), kShift(v("id"), sh), kShift(v("ty"), sh), rv("chE"), kShift(v("v"), sh),
-							kShift(v("lh"), sh), kShift(v("lh'"), sh), kShift(v("ds"), sh), kShift(v("pan"), sh), kShift(v("vc"), sh), kShift(v("vc'"), sh),
-							kShift(v("gh"), sh), kShift(v("ms"), sh), kShift(v("cs"), sh), kShift(v("av"), sh), kShift(v("ps"), sh), kShift(v("ps'"), sh), kShift(v("na"), sh),
+							kShift(v("lh"), sh), kShift(v("lh'"), sh), kShift(v("ds"), sh), kShift(v("pan"), sh), kShift(v("vc"), sh), kShift(v("vc'"), sh), kShift(v("fs"), sh),
+							kShift(v("gh"), sh), kShift(v("ms"), sh), kShift(v("cs"), sh), kShift(v("av"), sh), kShift(v("ps"), sh), kShift(v("ps'"), sh), kShift(v("na"), sh), kShift(v("obs"), sh),
 							kShift(p(0), sh), rp(0), rp(1), kShift(p(3), sh))
 					})
 				}(),
@@ -1632,8 +1645,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 9 StepAssignGlobalOK
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"addr", natTy}, {"ty", tyTy}, {"rhs", exprTy}, {"val", valTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccWrite), v("tm"))
 			return []kernel.Term{
@@ -1659,8 +1672,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 11 StepReadGlobalOK
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"addr", natTy}, {"srcTy", tyTy}, {"val", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccRead), v("tm"))
 			return []kernel.Term{
@@ -1674,8 +1687,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 12 StepIfTrue
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
@@ -1686,8 +1699,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 13 StepIfFalse
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
@@ -1720,8 +1733,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 18 StepAtomicLoad -> AtomicLoadStepView.ok
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"val", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicRead), v("tm"))
 			return []kernel.Term{
@@ -1736,8 +1749,8 @@ func proveStepSoundShape(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			return kApps(kConst(AtomicLoadStepViewOk),
 				v("tid"), v("dst"), v("addr"), v("val"),
-				v("lh"), v("lh'"), v("ds"), v("pan"), v("vc"), v("avc"), v("vcJ"), v("vc'"), v("tm"),
-				v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"),
+				v("lh"), v("lh'"), v("ds"), v("pan"), v("vc"), v("avc"), v("vcJ"), v("vc'"), v("fs"), v("tm"),
+				v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3), p(4), p(5), p(6))
 		}),
 		// 19 StepAtomicLoadRace -> AtomicLoadStepView.race
@@ -1761,8 +1774,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 20 StepAtomicStore -> AtomicStoreStepView.ok
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"addr", natTy}, {"ve", exprTy}, {"val", valTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicWrite), v("tm"))
 			return []kernel.Term{
@@ -1778,8 +1791,8 @@ func proveStepSoundShape(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			return kApps(kConst(AtomicStoreStepViewOk),
 				v("tid"), v("addr"), v("ve"), v("val"),
-				v("lh"), v("ds"), v("pan"), v("vc"), v("vc'"), v("tm"),
-				v("gh"), v("gh'"), v("ms"), v("cs"), v("av"), v("oldAvc"), v("newAvc"), v("av'"), v("ps"), v("na"),
+				v("lh"), v("ds"), v("pan"), v("vc"), v("vc'"), v("fs"), v("tm"),
+				v("gh"), v("gh'"), v("ms"), v("cs"), v("av"), v("oldAvc"), v("newAvc"), v("av'"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3), p(4), p(5), p(6), p(7))
 		}),
 		// 21 StepAtomicStoreRace -> AtomicStoreStepView.race
@@ -1802,8 +1815,8 @@ func proveStepSoundShape(env *kernel.Env,
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"de", exprTy},
 			{"oldV", valTy}, {"dV", valTy}, {"newV", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicWrite), v("tm"))
 			return []kernel.Term{
@@ -1838,8 +1851,8 @@ func proveStepSoundShape(env *kernel.Env,
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"oe", exprTy}, {"ne", exprTy},
 			{"curV", valTy}, {"oldV", valTy}, {"newV", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicWrite), v("tm"))
 			return []kernel.Term{
@@ -1878,8 +1891,8 @@ func proveStepSoundShape(env *kernel.Env,
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"oe", exprTy}, {"ne", exprTy},
 			{"curV", valTy}, {"oldV", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccAtomicRead), v("tm"))
 			return []kernel.Term{
@@ -1914,8 +1927,8 @@ func proveStepSoundShape(env *kernel.Env,
 		// 28 StepMutexLock -> LockStepView.mk
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"muE", exprTy}, {"addr", natTy}, {"relVC", vcTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalW(v("lh"), v("gh"), v("muE"), kSome(valTy, kernel.App(kConst(opsem.ValMutex), v("addr")))),
@@ -1927,15 +1940,15 @@ func proveStepSoundShape(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			return kApps(kConst(LockStepViewMk),
 				v("tid"), v("muE"), v("addr"), v("relVC"),
-				v("lh"), v("ds"), v("pan"), v("vc"), v("vcJ"), v("vc'"),
-				v("gh"), v("ms"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"),
+				v("lh"), v("ds"), v("pan"), v("vc"), v("vcJ"), v("vc'"), v("fs"),
+				v("gh"), v("ms"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3), p(4))
 		}),
 		// 29 StepMutexUnlock -> UnlockStepView.ok
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"muE", exprTy}, {"addr", natTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalW(v("lh"), v("gh"), v("muE"), kSome(valTy, kernel.App(kConst(opsem.ValMutex), v("addr")))),
@@ -1946,8 +1959,8 @@ func proveStepSoundShape(env *kernel.Env,
 		}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 			return kApps(kConst(UnlockStepViewOk),
 				v("tid"), v("muE"), v("addr"),
-				v("lh"), v("ds"), v("pan"), v("vc"), v("vc'"),
-				v("gh"), v("ms"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"),
+				v("lh"), v("ds"), v("pan"), v("vc"), v("vc'"), v("fs"),
+				v("gh"), v("ms"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3))
 		}),
 		// 30 StepMutexUnlockUB -> UnlockStepView.ubUnlocked
@@ -1977,8 +1990,8 @@ func proveStepSoundShape(env *kernel.Env,
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"chE", exprTy}, {"vE", exprTy}, {"addr", natTy}, {"val", valTy},
 			{"cap", natTy}, {"buf", kList(chEntryTy)}, {"closeVC", vcTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			newBuf := kApps(kConst(opsem.ListAppend), chEntryTy, v("buf"), kCons(chEntryTy, kPair(valTy, vcTy, v("val"), v("vc'")), kNil(chEntryTy)))
 			return []kernel.Term{
@@ -1993,8 +2006,8 @@ func proveStepSoundShape(env *kernel.Env,
 			return kApps(kConst(ChanSendStepViewOk),
 				v("tid"), v("chE"), v("vE"), v("addr"), v("val"),
 				v("cap"), v("buf"), v("closeVC"),
-				v("lh"), v("ds"), v("pan"), v("vc"), v("vc'"),
-				v("gh"), v("ms"), v("cs"), v("cs'"), v("av"), v("ps"), v("na"),
+				v("lh"), v("ds"), v("pan"), v("vc"), v("vc'"), v("fs"),
+				v("gh"), v("ms"), v("cs"), v("cs'"), v("av"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3), p(4), p(5))
 		}),
 		// 33 StepChanSendClosedUB -> ChanSendStepView.closedUB
@@ -2013,8 +2026,8 @@ func proveStepSoundShape(env *kernel.Env,
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"addr", natTy},
 			{"cap", natTy}, {"closed", boolTy}, {"val", valTy}, {"msgVC", vcTy}, {"rest", kList(chEntryTy)}, {"closeVC", vcTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -2028,16 +2041,16 @@ func proveStepSoundShape(env *kernel.Env,
 			return kApps(kConst(ChanRecvStepViewRecv),
 				v("tid"), v("dst"), v("dstTy"), v("chE"), v("addr"),
 				v("cap"), v("closed"), v("val"), v("msgVC"), v("rest"), v("closeVC"),
-				v("lh"), v("lh'"), v("ds"), v("pan"), v("vc"), v("vcJ"), v("vc'"),
-				v("gh"), v("ms"), v("cs"), v("cs'"), v("av"), v("ps"), v("na"),
+				v("lh"), v("lh'"), v("ds"), v("pan"), v("vc"), v("vcJ"), v("vc'"), v("fs"),
+				v("gh"), v("ms"), v("cs"), v("cs'"), v("av"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3), p(4), p(5))
 		}),
 		// 35 StepChanRecvClosed -> ChanRecvStepView.recvClosed
 		lamForall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"addr", natTy},
 			{"cap", natTy}, {"closeVC", vcTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -2050,16 +2063,16 @@ func proveStepSoundShape(env *kernel.Env,
 			return kApps(kConst(ChanRecvStepViewClos),
 				v("tid"), v("dst"), v("dstTy"), v("chE"), v("addr"),
 				v("cap"), v("closeVC"),
-				v("lh"), v("lh'"), v("ds"), v("pan"), v("vc"), v("vcJ"), v("vc'"),
-				v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"),
+				v("lh"), v("lh'"), v("ds"), v("pan"), v("vc"), v("vcJ"), v("vc'"), v("fs"),
+				v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"),
 				p(0), p(1), p(2), p(3), p(4))
 		}),
 		// 36 StepChanClose
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"chE", exprTy}, {"addr", natTy},
 			{"cap", natTy}, {"buf", kList(chEntryTy)}, {"oldCloseVC", vcTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -2104,7 +2117,7 @@ func proveStepSoundShape(env *kernel.Env,
 		// 41 StepDeferPush
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", kList(valTy)},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalLW(v("lh"), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("argEs"), kSome(kList(valTy), v("argVs"))),
@@ -2117,7 +2130,7 @@ func proveStepSoundShape(env *kernel.Env,
 		// 44 StepReturnRunDefer
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"res", optExprTy}, {"funcId", natTy}, {"argVs", kList(valTy)}, {"fn", funcTy}, {"rest", deferListTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"pan", panicTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				kApps(kConst(opsem.FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
@@ -2133,7 +2146,7 @@ func proveStepSoundShape(env *kernel.Env,
 		// 46 StepReturnVoidDone
 		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy}}, func(_ func(string) kernel.Term) []kernel.Term { return nil }),
 		// 47 StepPanic
-		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"val", valTy}, {"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"val", valTy}, {"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				evalW(v("lh"), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("ve"), kSome(valTy, v("val"))),
 			}
@@ -2141,7 +2154,7 @@ func proveStepSoundShape(env *kernel.Env,
 		// 48 StepPanicRunDefer
 		triv([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"pv", valTy}, {"funcId", natTy}, {"argVs", kList(valTy)}, {"fn", funcTy}, {"rest", deferListTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				kApps(kConst(opsem.FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
@@ -2149,14 +2162,307 @@ func proveStepSoundShape(env *kernel.Env,
 			}
 		}),
 		// 49 StepPanicRecovered
-		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"lh", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"g", gTy}}, func(_ func(string) kernel.Term) []kernel.Term { return nil }),
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"lh", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy}}, func(_ func(string) kernel.Term) []kernel.Term { return nil }),
 		// 50 StepPanicUncaught
 		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"pv", valTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy}}, func(_ func(string) kernel.Term) []kernel.Term { return nil }),
 		// 51 StepRecover
-		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"pv", valTy}, {"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"pv", valTy}, {"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
 			return []kernel.Term{
 				kApps(kConst(opsem.HeapWriteEq), v("lh"), v("dst"), v("pv"), v("lh'")),
 			}
+		}),
+
+		// 52 StepDeclInit
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"init", exprTy}, {"val", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("init"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("init"), kSome(valTy, v("val"))),
+				kApps(kConst(opsem.HeapWriteEq), v("lh"), v("id"), v("val"), v("lh'")),
+			}
+		}),
+		// 53 StepDeclInitRace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"init", exprTy}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("init"))}
+		}),
+		// 54 StepDeclZero
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"zv", valTy}, {"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.ZeroValEq), v("ty"), v("zv")),
+				kApps(kConst(opsem.HeapWriteEq), v("lh"), v("id"), v("zv"), v("lh'")),
+			}
+		}),
+		// 55 StepExprSkip
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"e", exprTy}, {"val", valTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("e"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("e"), kSome(valTy, v("val"))),
+			}
+		}),
+		// 56 StepExprRace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"e", exprTy}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("e"))}
+		}),
+		// 57 StepAssertTrue
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"c", exprTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(opsem.ValBool), kConst(opsem.BoolTrue)))),
+			}
+		}),
+		// 58 StepAssertFalsePanic
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"c", exprTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(opsem.ValBool), kConst(opsem.BoolFalse)))),
+			}
+		}),
+		// 59 StepAssertRace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("c"))}
+		}),
+		// 60 StepObserve
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"es", kList(exprTy)}, {"vs", valListTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprListGlobalRace), v("ps"), v("vc'"), v("tid"), v("es"), v("ps'")),
+				evalLW(v("lh"), v("gh"), v("es"), kSome(valListTy, v("vs"))),
+			}
+		}),
+		// 61 StepObserveRace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"es", kList(exprTy)}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprListGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("es"))}
+		}),
+		// 62 StepCall
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", valListTy}, {"fn", funcTy},
+			{"lh", heapTy}, {"calleeH", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.NoExprListGlobalRace), v("ps"), v("vc'"), v("tid"), v("argEs"), v("ps'")),
+				kApps(kConst(opsem.FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
+				evalLW(v("lh"), v("gh"), v("argEs"), kSome(valListTy, v("argVs"))),
+				kApps(kConst(opsem.BindParamsEq), kNil(kProd(natTy, valTy)), kernel.App(kConst(opsem.FuncParams), v("fn")), v("argVs"), v("calleeH")),
+			}
+		}),
+		// 63 StepCallRace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprListGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("argEs"))}
+		}),
+		// 64 StepCallRunStep (recursive: 1 IH)
+		lamForall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"b", stmtTy}, {"b'", stmtTy},
+			{"l", locTy}, {"l'", locTy}, {"g", gTy}, {"g'", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				step(v("p"), v("tid"), runCfg(v("b"), v("l"), v("g")), runCfg(v("b'"), v("l'"), v("g'"))),
+				kApps(kConst(StepShape), v("tid"), runCfg(v("b"), v("l"), v("g")), runCfg(v("b'"), v("l'"), v("g'"))),
+			}
+		}, func(_ func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term { return tTrue }),
+		// 65 StepCallRunUB (recursive: 1 IH)
+		lamForall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"b", stmtTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				step(v("p"), v("tid"), runCfg(v("b"), v("l"), v("g")), kConst(opsem.ConfigUB)),
+				kApps(kConst(StepShape), v("tid"), runCfg(v("b"), v("l"), v("g")), kConst(opsem.ConfigUB)),
+			}
+		}, func(_ func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term { return tTrue }),
+		// 66 StepCallRunReturn
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"re", exprTy}, {"val", valTy},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedLh'", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				evalW(v("calleeH"), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("re"), kSome(valTy, v("val"))),
+				kApps(kConst(opsem.WriteOptLocalEq), v("savedLh"), v("dst"), v("val"), v("savedLh'")),
+			}
+		}),
+		// 67 StepCallRunReturnVoid
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedLh'", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{
+				kApps(kConst(opsem.WriteOptLocalEq), v("savedLh"), v("dst"), kConst(opsem.ValNil), v("savedLh'")),
+			}
+		}),
+		// 68 StepCallRunSkip
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(_ func(string) kernel.Term) []kernel.Term { return nil }),
+		// 69 StepCallRunPanic
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"ve", exprTy}, {"pv", valTy},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(_ func(string) kernel.Term) []kernel.Term { return nil }),
+		// 70 StepReadFieldOK
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"field", natTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccRead), v("tm"))
+			return []kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.VCGetEq), v("vc'"), v("tid"), v("tm")),
+				raceW(v("ps"), v("vc'"), acc, kConst(opsem.BoolFalse)),
+				kApps(kConst(opsem.HeapLookupEq), v("gh"), v("addr"), kSome(valTy, v("val"))),
+				kApps(kConst(opsem.HeapWriteEq), v("lh"), v("dst"), v("val"), v("lh'")),
+			}
+		}),
+		// 71 StepReadFieldRace
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"field", natTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			vc := kernel.App(kConst(opsem.LocalVC), v("l"))
+			return []kernel.Term{
+				evalW(kernel.App(kConst(opsem.LocalLocals), v("l")), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(opsem.VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(opsem.GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(opsem.AccRead), v("tm")), kConst(opsem.BoolTrue)),
+			}
+		}),
+		// 72 StepWriteFieldOK
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"field", natTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccWrite), v("tm"))
+			return []kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.VCGetEq), v("vc'"), v("tid"), v("tm")),
+				kApps(kConst(opsem.NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("rhs"), v("psR")),
+				raceW(v("psR"), v("vc'"), acc, kConst(opsem.BoolFalse)),
+				evalW(v("lh"), v("gh"), v("rhs"), kSome(valTy, v("val"))),
+				kApps(kConst(opsem.HeapWriteEq), v("gh"), v("addr"), v("val"), v("gh'")),
+			}
+		}),
+		// 73 StepWriteFieldRace
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"field", natTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			vc := kernel.App(kConst(opsem.LocalVC), v("l"))
+			return []kernel.Term{
+				evalW(kernel.App(kConst(opsem.LocalLocals), v("l")), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(opsem.VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(opsem.GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(opsem.AccWrite), v("tm")), kConst(opsem.BoolTrue)),
+			}
+		}),
+		// 74 StepWriteFieldERace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"field", natTy}, {"rhs", exprTy}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("rhs"))}
+		}),
+		// 75 StepReadIndexOK
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"idxE", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(opsem.BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccRead), v("tm"))
+			return []kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				evalW(v("lh"), v("gh"), v("idxE"), kSome(valTy, kApps(kConst(opsem.ValInt), v("bv"), v("s")))),
+				kApps(kConst(opsem.BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.VCGetEq), v("vc'"), v("tid"), v("tm")),
+				raceW(v("ps"), v("vc'"), acc, kConst(opsem.BoolFalse)),
+				kApps(kConst(opsem.HeapLookupEq), v("gh"), v("addr"), kSome(valTy, v("val"))),
+				kApps(kConst(opsem.HeapWriteEq), v("lh"), v("dst"), v("val"), v("lh'")),
+			}
+		}),
+		// 76 StepReadIndexRace
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"idxE", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(opsem.BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			vc := kernel.App(kConst(opsem.LocalVC), v("l"))
+			return []kernel.Term{
+				evalW(kernel.App(kConst(opsem.LocalLocals), v("l")), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				evalW(kernel.App(kConst(opsem.LocalLocals), v("l")), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("idxE"), kSome(valTy, kApps(kConst(opsem.ValInt), v("bv"), v("s")))),
+				kApps(kConst(opsem.BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(opsem.VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(opsem.GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(opsem.AccRead), v("tm")), kConst(opsem.BoolTrue)),
+			}
+		}),
+		// 77 StepWriteIndexOK
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"idxE", exprTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(opsem.BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(opsem.AccWrite), v("tm"))
+			return []kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				evalW(v("lh"), v("gh"), v("idxE"), kSome(valTy, kApps(kConst(opsem.ValInt), v("bv"), v("s")))),
+				kApps(kConst(opsem.BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(opsem.VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(opsem.VCGetEq), v("vc'"), v("tid"), v("tm")),
+				kApps(kConst(opsem.NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("rhs"), v("psR")),
+				raceW(v("psR"), v("vc'"), acc, kConst(opsem.BoolFalse)),
+				evalW(v("lh"), v("gh"), v("rhs"), kSome(valTy, v("val"))),
+				kApps(kConst(opsem.HeapWriteEq), v("gh"), v("addr"), v("val"), v("gh'")),
+			}
+		}),
+		// 78 StepWriteIndexRace
+		triv([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"idxE", exprTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(opsem.BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) []kernel.Term {
+			vc := kernel.App(kConst(opsem.LocalVC), v("l"))
+			return []kernel.Term{
+				evalW(kernel.App(kConst(opsem.LocalLocals), v("l")), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(opsem.ValPtr), v("bAddr")))),
+				evalW(kernel.App(kConst(opsem.LocalLocals), v("l")), kernel.App(kConst(opsem.GlobalHeap), v("g")), v("idxE"), kSome(valTy, kApps(kConst(opsem.ValInt), v("bv"), v("s")))),
+				kApps(kConst(opsem.BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(opsem.NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(opsem.VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(opsem.GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(opsem.AccWrite), v("tm")), kConst(opsem.BoolTrue)),
+			}
+		}),
+		// 79 StepWriteIndexERace
+		triv([]bnd{{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"idxE", exprTy}, {"rhs", exprTy}, {"l", locTy}, {"g", gTy}}, func(v func(string) kernel.Term) []kernel.Term {
+			return []kernel.Term{kApps(kConst(opsem.HasExprGlobalRace), kernel.App(kConst(opsem.GlobalPending), v("g")), kernel.App(kConst(opsem.LocalVC), v("l")), v("tid"), v("rhs"))}
 		}),
 	}
 
@@ -2174,8 +2480,8 @@ func proveStepSoundShape(env *kernel.Env,
 func proveHoareRules(env *kernel.Env,
 	natTy, boolTy, tyTy, exprTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, muTy, chTy, heapTy, muMapTy, chMapTy, vcMapTy, accTy, accListTy, chEntryTy, deferListTy, panicTy, valPredTy kernel.Term,
 	runCfg func(s, l, g kernel.Term) kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	mkAcc func(tid, addr, kind, tm kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 	raceW func(ps, vc, acc, res kernel.Term) kernel.Term,
@@ -2557,10 +2863,14 @@ func cfgOKSkip(I, Q, gNext, hPair kernel.Term) kernel.Term {
 }
 
 func proveHoareLock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, muTy, heapTy, muMapTy, chMapTy, vcMapTy, accListTy, deferListTy, panicTy kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	_ = stmtTy
 	// Outer: 0=hS, 1=c', 2=hP, 3=hI, 4=m, 5=g, 6=l, 7=tid, 8=hOk, 9=muE, 10=Q, 11=P, 12=I, 13=p
 	// Inside LockStepView.rec motive:
@@ -2577,8 +2887,8 @@ func proveHoareLock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy, c
 	)))))
 	minor := lamForall([]bnd{
 		{"t", natTy}, {"me", exprTy}, {"addr", natTy}, {"relVC", vcTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		return []kernel.Term{
 			evalW(v("lh"), v("gh"), v("me"), kSome(valTy, kernel.App(kConst(opsem.ValMutex), v("addr")))),
@@ -2589,9 +2899,9 @@ func proveHoareLock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy, c
 		}
 	}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
 		// 22 binders inside minor relative to outer (hOk=30, muE=31, Q=32, P=33, I=34)
-		sh := 22
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		g1 := mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"))
+		sh := 24
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		g1 := mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("hme", kEq(exprTy, v("me"), kVar(9+sh)),
 			kLam("hIg", kernel.App(kVar(12+sh+1), kShift(g0, 1)),
 				kLam("mm", maskTy, kLam("hPm", kApps(kVar(11+sh+3), kShift(g0, 3), kVar(0)),
@@ -2605,8 +2915,8 @@ func proveHoareLock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy, c
 							kShift(p(0), e), kVar(9+sh+e), kVar(3))
 						hPair := kApps(kVar(8+sh+e),
 							kShift(v("t"), e), kShift(v("addr"), e), kShift(v("relVC"), e),
-							kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vcJ"), e), kShift(v("vc'"), e),
-							kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("ms'"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e),
+							kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vcJ"), e), kShift(v("vc'"), e), kShift(v("fs"), e),
+							kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("ms'"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e), kShift(v("obs"), e),
 							kVar(1), kVar(2), kVar(0), hEvMu, kShift(p(1), e), kShift(p(2), e), kShift(p(3), e), kShift(p(4), e))
 						return cfgOKSkip(kVar(12+sh+e), kVar(10+sh+e), kShift(g1, e), hPair)
 					}(),
@@ -2634,10 +2944,14 @@ func proveHoareLock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy, c
 }
 
 func proveHoareUnlock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, muTy, heapTy, muMapTy, chMapTy, vcMapTy, accListTy, deferListTy, panicTy kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	_ = stmtTy
 	_ = mkLoc
 	// Outer: 0=hS, 1=c', 2=hP, 3=hI, 4=m, 5=g, 6=l, 7=tid, 8=hOk, 9=hOwn, 10=muE, 11=Q, 12=P, 13=I, 14=p
@@ -2652,8 +2966,8 @@ func proveHoareUnlock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy,
 	)))))
 	minorOk := lamForall([]bnd{
 		{"t", natTy}, {"me", exprTy}, {"addr", natTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		return []kernel.Term{
 			evalW(v("lh"), v("gh"), v("me"), kSome(valTy, kernel.App(kConst(opsem.ValMutex), v("addr")))),
@@ -2662,9 +2976,9 @@ func proveHoareUnlock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy,
 			kApps(kConst(opsem.MutexWriteEq), v("ms"), v("addr"), kernel.App(kConst(opsem.MutexUnlocked), v("vc'")), v("ms'")),
 		}
 	}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
-		sh := 19
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		g1 := mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"))
+		sh := 21
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		g1 := mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("hme", kEq(exprTy, v("me"), kVar(10+sh)),
 			kLam("hIg", kernel.App(kVar(13+sh+1), kShift(g0, 1)),
 				kLam("mm", maskTy, kLam("hPm", kApps(kVar(12+sh+3), kShift(g0, 3), kVar(0)),
@@ -2677,8 +2991,8 @@ func proveHoareUnlock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy,
 							kShift(p(0), e), kVar(10+sh+e), kVar(3))
 						hPair := kApps(kVar(8+sh+e),
 							kShift(v("t"), e), kShift(v("addr"), e),
-							kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vc'"), e),
-							kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("ms'"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e),
+							kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vc'"), e), kShift(v("fs"), e),
+							kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("ms'"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e), kShift(v("obs"), e),
 							kVar(1), kVar(2), kVar(0), hEvMu, kShift(p(1), e), kShift(p(2), e), kShift(p(3), e))
 						return cfgOKSkip(kVar(13+sh+e), kVar(11+sh+e), kShift(g1, e), hPair)
 					}(),
@@ -2850,12 +3164,16 @@ func proveHoareUnlock(env *kernel.Env, natTy, exprTy, stmtTy, valTy, gTy, locTy,
 }
 
 func proveHoareAtomicLoad(env *kernel.Env, natTy, boolTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, heapTy, muMapTy, chMapTy, vcMapTy, accTy, accListTy, deferListTy, panicTy kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	mkAcc func(tid, addr, kind, tm kernel.Term) kernel.Term,
 	raceW func(ps, vc, acc, res kernel.Term) kernel.Term,
 	trueNeFalse kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	_ = boolTy
 	_ = stmtTy
 	_ = mkLoc
@@ -2873,8 +3191,8 @@ func proveHoareAtomicLoad(env *kernel.Env, natTy, boolTy, stmtTy, valTy, gTy, lo
 	))))))
 	minorOk := lamForall([]bnd{
 		{"t", natTy}, {"d", natTy}, {"a", natTy}, {"val", valTy},
-		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		acc := mkAcc(v("t"), v("a"), kConst(opsem.AccAtomicRead), v("tm"))
 		return []kernel.Term{
@@ -2887,8 +3205,8 @@ func proveHoareAtomicLoad(env *kernel.Env, natTy, boolTy, stmtTy, valTy, gTy, lo
 			raceW(v("ps"), v("vc'"), acc, kConst(opsem.BoolFalse)),
 		}
 	}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
-		sh := 26
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
+		sh := 28
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("hd", kEq(natTy, v("d"), kVar(11+sh)),
 			kLam("ha", kEq(natTy, kShift(v("a"), 1), kVar(10+sh+1)),
 				kLam("hIg", kernel.App(kVar(14+sh+2), kShift(g0, 2)),
@@ -2896,10 +3214,10 @@ func proveHoareAtomicLoad(env *kernel.Env, natTy, boolTy, stmtTy, valTy, gTy, lo
 						func() kernel.Term {
 							e := 5
 							acc := mkAcc(kShift(v("t"), e), kShift(v("a"), e), kConst(opsem.AccAtomicRead), kShift(v("tm"), e))
-							g1 := mkG(kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kCons(accTy, acc, kShift(v("ps"), e)), kShift(v("na"), e))
+							g1 := mkG(kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kCons(accTy, acc, kShift(v("ps"), e)), kShift(v("na"), e), kShift(v("obs"), e))
 							// Rewrite d -> dst and a -> addr using Eq.rec
 							accGoal := mkAcc(kShift(v("t"), e), kVar(10+sh+e), kConst(opsem.AccAtomicRead), kShift(v("tm"), e))
-							gGoal := mkG(kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kCons(accTy, accGoal, kShift(v("ps"), e)), kShift(v("na"), e))
+							gGoal := mkG(kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kCons(accTy, accGoal, kShift(v("ps"), e)), kShift(v("na"), e), kShift(v("obs"), e))
 							_ = g1
 							hLk := kApps(kConst("Eq.rec", lOne, lZero), natTy, kShift(v("a"), e),
 								kLam("x", natTy, kLam("_", kEq(natTy, kShift(v("a"), e+1), kVar(0)), kApps(kConst(opsem.HeapLookupEq), kShift(v("gh"), e+2), kVar(1), kSome(valTy, kShift(v("val"), e+2))))),
@@ -2909,14 +3227,14 @@ func proveHoareAtomicLoad(env *kernel.Env, natTy, boolTy, stmtTy, valTy, gTy, lo
 								kShift(p(1), e), kVar(11+sh+e), kVar(4))
 							hPair := kApps(kVar(8+sh+e),
 								kShift(v("t"), e), kShift(v("val"), e),
-								kShift(v("lh"), e), kShift(v("lh'"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("avc"), e), kShift(v("vcJ"), e), kShift(v("vc'"), e), kShift(v("tm"), e),
-								kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e),
+								kShift(v("lh"), e), kShift(v("lh'"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("avc"), e), kShift(v("vcJ"), e), kShift(v("vc'"), e), kShift(v("fs"), e), kShift(v("tm"), e),
+								kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e), kShift(v("obs"), e),
 								kVar(1), kVar(2), kVar(0), hLk, hWr)
 							// Rewrite addr -> a inside hPair so gGoal matches g1!
 							hPairA := kApps(kConst("Eq.rec", lOne, lZero), natTy, kVar(10+sh+e),
 								kLam("x", natTy, kLam("_", kEq(natTy, kVar(10+sh+e+1), kVar(0)),
-									kAnd(kernel.App(kVar(14+sh+e+2), mkG(kShift(v("gh"), e+2), kShift(v("ms"), e+2), kShift(v("cs"), e+2), kShift(v("av"), e+2), kCons(accTy, mkAcc(kShift(v("t"), e+2), kVar(1), kConst(opsem.AccAtomicRead), kShift(v("tm"), e+2)), kShift(v("ps"), e+2)), kShift(v("na"), e+2))),
-										kExists(maskTy, kLam("m'", maskTy, kApps(kVar(12+sh+e+3), mkG(kShift(v("gh"), e+3), kShift(v("ms"), e+3), kShift(v("cs"), e+3), kShift(v("av"), e+3), kCons(accTy, mkAcc(kShift(v("t"), e+3), kVar(2), kConst(opsem.AccAtomicRead), kShift(v("tm"), e+3)), kShift(v("ps"), e+3)), kShift(v("na"), e+3)), kVar(0))))))),
+									kAnd(kernel.App(kVar(14+sh+e+2), mkG(kShift(v("gh"), e+2), kShift(v("ms"), e+2), kShift(v("cs"), e+2), kShift(v("av"), e+2), kCons(accTy, mkAcc(kShift(v("t"), e+2), kVar(1), kConst(opsem.AccAtomicRead), kShift(v("tm"), e+2)), kShift(v("ps"), e+2)), kShift(v("na"), e+2), kShift(v("obs"), e+2))),
+										kExists(maskTy, kLam("m'", maskTy, kApps(kVar(12+sh+e+3), mkG(kShift(v("gh"), e+3), kShift(v("ms"), e+3), kShift(v("cs"), e+3), kShift(v("av"), e+3), kCons(accTy, mkAcc(kShift(v("t"), e+3), kVar(2), kConst(opsem.AccAtomicRead), kShift(v("tm"), e+3)), kShift(v("ps"), e+3)), kShift(v("na"), e+3), kShift(v("obs"), e+3)), kVar(0))))))),
 								hPair, kShift(v("a"), e), kEqSymm(natTy, kShift(v("a"), e), kVar(10+sh+e), kVar(3)))
 							_ = gGoal
 							return cfgOKSkip(kVar(14+sh+e), kVar(12+sh+e), g1, hPairA)
@@ -2986,13 +3304,17 @@ func proveHoareAtomicLoad(env *kernel.Env, natTy, boolTy, stmtTy, valTy, gTy, lo
 }
 
 func proveHoareAtomicStore(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, heapTy, muMapTy, chMapTy, vcMapTy, accTy, accListTy, deferListTy, panicTy kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	mkAcc func(tid, addr, kind, tm kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 	raceW func(ps, vc, acc, res kernel.Term) kernel.Term,
 	trueNeFalse kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	_ = boolTy
 	_ = stmtTy
 	_ = mkLoc
@@ -3010,8 +3332,8 @@ func proveHoareAtomicStore(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy
 	))))))
 	minorOk := lamForall([]bnd{
 		{"t", natTy}, {"a", natTy}, {"vexp", exprTy}, {"val", valTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-		{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+		{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		acc := mkAcc(v("t"), v("a"), kConst(opsem.AccAtomicWrite), v("tm"))
 		return []kernel.Term{
@@ -3025,8 +3347,8 @@ func proveHoareAtomicStore(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy
 			kApps(kConst(opsem.VCMapSetEq), v("av"), v("a"), v("newAvc"), v("av'")),
 		}
 	}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
-		sh := 28
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
+		sh := 30
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("ha", kEq(natTy, v("a"), kVar(11+sh)),
 			kLam("hv", kEq(exprTy, kShift(v("vexp"), 1), kVar(10+sh+1)),
 				kLam("hIg", kernel.App(kVar(14+sh+2), kShift(g0, 2)),
@@ -3034,7 +3356,7 @@ func proveHoareAtomicStore(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy
 						func() kernel.Term {
 							e := 5
 							acc := mkAcc(kShift(v("t"), e), kShift(v("a"), e), kConst(opsem.AccAtomicWrite), kShift(v("tm"), e))
-							g1 := mkG(kShift(v("gh'"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av'"), e), kCons(accTy, acc, kShift(v("ps"), e)), kShift(v("na"), e))
+							g1 := mkG(kShift(v("gh'"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av'"), e), kCons(accTy, acc, kShift(v("ps"), e)), kShift(v("na"), e), kShift(v("obs"), e))
 							hEv := kApps(kConst("Eq.rec", lOne, lZero), exprTy, kShift(v("vexp"), e),
 								kLam("x", exprTy, kLam("_", kEq(exprTy, kShift(v("vexp"), e+1), kVar(0)), evalW(kShift(v("lh"), e+2), kShift(v("gh"), e+2), kVar(1), kSome(valTy, kShift(v("val"), e+2))))),
 								kShift(p(0), e), kVar(10+sh+e), kVar(3))
@@ -3043,13 +3365,13 @@ func proveHoareAtomicStore(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy
 								kShift(p(4), e), kVar(11+sh+e), kVar(4))
 							hPair := kApps(kVar(8+sh+e),
 								kShift(v("t"), e), kShift(v("val"), e),
-								kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vc'"), e), kShift(v("tm"), e),
-								kShift(v("gh"), e), kShift(v("gh'"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("oldAvc"), e), kShift(v("newAvc"), e), kShift(v("av'"), e), kShift(v("ps"), e), kShift(v("na"), e),
+								kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vc'"), e), kShift(v("fs"), e), kShift(v("tm"), e),
+								kShift(v("gh"), e), kShift(v("gh'"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("av"), e), kShift(v("oldAvc"), e), kShift(v("newAvc"), e), kShift(v("av'"), e), kShift(v("ps"), e), kShift(v("na"), e), kShift(v("obs"), e),
 								kVar(1), kVar(2), kVar(0), hEv, hWr)
 							hPairA := kApps(kConst("Eq.rec", lOne, lZero), natTy, kVar(11+sh+e),
 								kLam("x", natTy, kLam("_", kEq(natTy, kVar(11+sh+e+1), kVar(0)),
-									kAnd(kernel.App(kVar(14+sh+e+2), mkG(kShift(v("gh'"), e+2), kShift(v("ms"), e+2), kShift(v("cs"), e+2), kShift(v("av'"), e+2), kCons(accTy, mkAcc(kShift(v("t"), e+2), kVar(1), kConst(opsem.AccAtomicWrite), kShift(v("tm"), e+2)), kShift(v("ps"), e+2)), kShift(v("na"), e+2))),
-										kExists(maskTy, kLam("m'", maskTy, kApps(kVar(12+sh+e+3), mkG(kShift(v("gh'"), e+3), kShift(v("ms"), e+3), kShift(v("cs"), e+3), kShift(v("av'"), e+3), kCons(accTy, mkAcc(kShift(v("t"), e+3), kVar(2), kConst(opsem.AccAtomicWrite), kShift(v("tm"), e+3)), kShift(v("ps"), e+3)), kShift(v("na"), e+3)), kVar(0))))))),
+									kAnd(kernel.App(kVar(14+sh+e+2), mkG(kShift(v("gh'"), e+2), kShift(v("ms"), e+2), kShift(v("cs"), e+2), kShift(v("av'"), e+2), kCons(accTy, mkAcc(kShift(v("t"), e+2), kVar(1), kConst(opsem.AccAtomicWrite), kShift(v("tm"), e+2)), kShift(v("ps"), e+2)), kShift(v("na"), e+2), kShift(v("obs"), e+2))),
+										kExists(maskTy, kLam("m'", maskTy, kApps(kVar(12+sh+e+3), mkG(kShift(v("gh'"), e+3), kShift(v("ms"), e+3), kShift(v("cs"), e+3), kShift(v("av'"), e+3), kCons(accTy, mkAcc(kShift(v("t"), e+3), kVar(2), kConst(opsem.AccAtomicWrite), kShift(v("tm"), e+3)), kShift(v("ps"), e+3)), kShift(v("na"), e+3), kShift(v("obs"), e+3)), kVar(0))))))),
 								hPair, kShift(v("a"), e), kEqSymm(natTy, kShift(v("a"), e), kVar(11+sh+e), kVar(4)))
 							return cfgOKSkip(kVar(14+sh+e), kVar(12+sh+e), g1, hPairA)
 						}(),
@@ -3111,11 +3433,15 @@ func proveHoareAtomicStore(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy
 }
 
 func proveHoareChanSend(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, chTy, heapTy, muMapTy, chMapTy, vcMapTy, accListTy, chEntryTy, deferListTy, panicTy, valPredTy kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 	trueNeFalse kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	_ = boolTy
 	_ = stmtTy
 	_ = mkLoc
@@ -3135,8 +3461,8 @@ func proveHoareChanSend(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy, g
 	minorOk := lamForall([]bnd{
 		{"t", natTy}, {"ce", exprTy}, {"ve", exprTy}, {"addr", natTy}, {"val", valTy},
 		{"cap", natTy}, {"buf", kList(chEntryTy)}, {"closeVC", vcTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		newBuf := kApps(kConst(opsem.ListAppend), chEntryTy, v("buf"), kCons(chEntryTy, kPair(valTy, vcTy, v("val"), v("vc'")), kNil(chEntryTy)))
 		return []kernel.Term{
@@ -3148,15 +3474,15 @@ func proveHoareChanSend(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy, g
 			kApps(kConst(opsem.ChanWriteEq), v("cs"), v("addr"), kApps(kConst(opsem.ChanStateMk), v("cap"), kConst(opsem.BoolFalse), newBuf, v("closeVC")), v("cs'")),
 		}
 	}, func(v func(string) kernel.Term, p func(int) kernel.Term) kernel.Term {
-		sh := 26
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
+		sh := 28
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("hce", kEq(exprTy, v("ce"), kVar(11+sh)),
 			kLam("hve", kEq(exprTy, kShift(v("ve"), 1), kVar(10+sh+1)),
 				kLam("hIg", kernel.App(kVar(14+sh+2), kShift(g0, 2)),
 					kLam("mm", maskTy, kLam("hPm", kApps(kVar(13+sh+4), kShift(g0, 4), kVar(0)),
 						func() kernel.Term {
 							e := 5
-							g1 := mkG(kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs'"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e))
+							g1 := mkG(kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs'"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e), kShift(v("obs"), e))
 							hEvC := kApps(kConst("Eq.rec", lOne, lZero), exprTy, kShift(v("ce"), e),
 								kLam("x", exprTy, kLam("_", kEq(exprTy, kShift(v("ce"), e+1), kVar(0)), evalW(kShift(v("lh"), e+2), kShift(v("gh"), e+2), kVar(1), kSome(valTy, kernel.App(kConst(opsem.ValChan), kShift(v("addr"), e+2)))))),
 								kShift(p(0), e), kVar(11+sh+e), kVar(4))
@@ -3165,8 +3491,8 @@ func proveHoareChanSend(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy, g
 								kShift(p(1), e), kVar(10+sh+e), kVar(3))
 							hPair := kApps(kVar(8+sh+e),
 								kShift(v("t"), e), kShift(v("addr"), e), kShift(v("val"), e), kShift(v("cap"), e), kShift(v("buf"), e), kShift(v("closeVC"), e),
-								kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vc'"), e),
-								kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("cs'"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e),
+								kShift(v("lh"), e), kShift(v("ds"), e), kShift(v("pan"), e), kShift(v("vc"), e), kShift(v("vc'"), e), kShift(v("fs"), e),
+								kShift(v("gh"), e), kShift(v("ms"), e), kShift(v("cs"), e), kShift(v("cs'"), e), kShift(v("av"), e), kShift(v("ps"), e), kShift(v("na"), e), kShift(v("obs"), e),
 								kVar(1), kVar(2), kVar(0), hEvC, hEvV, kShift(p(5), e))
 							return cfgOKSkip(kVar(14+sh+e), kVar(12+sh+e), g1, hPair)
 						}(),
@@ -3226,10 +3552,14 @@ func proveHoareChanSend(env *kernel.Env, natTy, boolTy, exprTy, stmtTy, valTy, g
 }
 
 func proveHoareChanRecv(env *kernel.Env, natTy, tyTy, exprTy, stmtTy, valTy, gTy, locTy, cfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, chTy, heapTy, muMapTy, chMapTy, vcMapTy, accListTy, chEntryTy, deferListTy, panicTy kernel.Term,
-	mkLoc func(h, ds, p, vc kernel.Term) kernel.Term,
-	mkG func(h, ms, cs, av, ps, na kernel.Term) kernel.Term,
+	mkLoc func(h, ds, p, vc, fs kernel.Term) kernel.Term,
+	mkG func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term,
 	evalW func(h, gh, e, res kernel.Term) kernel.Term,
 ) error {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	_ = stmtTy
 	_ = mkLoc
 	boolTy := kConst(opsem.BoolType)
@@ -3246,8 +3576,8 @@ func proveHoareChanRecv(env *kernel.Env, natTy, tyTy, exprTy, stmtTy, valTy, gTy
 	minorRecv := lamForall([]bnd{
 		{"t", natTy}, {"d", natTy}, {"dt", tyTy}, {"ce", exprTy}, {"addr", natTy},
 		{"cap", natTy}, {"closed", boolTy}, {"val", valTy}, {"msgVC", vcTy}, {"rest", kList(chEntryTy)}, {"closeVC", vcTy},
-		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		return []kernel.Term{
 			evalW(v("lh"), v("gh"), v("ce"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -3258,21 +3588,21 @@ func proveHoareChanRecv(env *kernel.Env, natTy, tyTy, exprTy, stmtTy, valTy, gTy
 			kApps(kConst(opsem.ChanWriteEq), v("cs"), v("addr"), kApps(kConst(opsem.ChanStateMk), v("cap"), v("closed"), v("rest"), v("closeVC")), v("cs'")),
 		}
 	}, func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-		sh := 31
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		g1 := mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"))
+		sh := 33
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		g1 := mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("_hce", kEq(exprTy, v("ce"), kVar(10+sh)),
 			kLam("hIg", kernel.App(kVar(15+sh+1), kShift(g0, 1)),
 				kLam("mm", maskTy, kLam("hPm", kApps(kVar(14+sh+3), kShift(g0, 3), kVar(0)),
 					cfgOKSkip(kVar(15+sh+4), kVar(13+sh+4), kShift(g1, 4),
-						kApps(kVar(8+sh+4), kShift(v("gh"), 4), kShift(v("ms"), 4), kShift(v("cs"), 4), kShift(v("cs'"), 4), kShift(v("av"), 4), kShift(v("ps"), 4), kShift(v("ps"), 4), kShift(v("na"), 4), kVar(1), kVar(2), kVar(0))))),
+						kApps(kVar(8+sh+4), kShift(v("gh"), 4), kShift(v("ms"), 4), kShift(v("cs"), 4), kShift(v("cs'"), 4), kShift(v("av"), 4), kShift(v("ps"), 4), kShift(v("ps"), 4), kShift(v("na"), 4), kShift(v("obs"), 4), kVar(1), kVar(2), kVar(0))))),
 			))
 	})
 	minorClos := lamForall([]bnd{
 		{"t", natTy}, {"d", natTy}, {"dt", tyTy}, {"ce", exprTy}, {"addr", natTy},
 		{"cap", natTy}, {"closeVC", vcTy},
-		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		return []kernel.Term{
 			evalW(v("lh"), v("gh"), v("ce"), kSome(valTy, kernel.App(kConst(opsem.ValChan), v("addr")))),
@@ -3282,19 +3612,19 @@ func proveHoareChanRecv(env *kernel.Env, natTy, tyTy, exprTy, stmtTy, valTy, gTy
 			kApps(kConst(opsem.HeapWriteEq), v("lh"), v("d"), kConst(opsem.ValNil), v("lh'")),
 		}
 	}, func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-		sh := 25
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
+		sh := 27
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return kLam("_hce", kEq(exprTy, v("ce"), kVar(10+sh)),
 			kLam("hIg", kernel.App(kVar(15+sh+1), kShift(g0, 1)),
 				kLam("mm", maskTy, kLam("hPm", kApps(kVar(14+sh+3), kShift(g0, 3), kVar(0)),
 					cfgOKSkip(kVar(15+sh+4), kVar(13+sh+4), kShift(g0, 4),
-						kApps(kVar(8+sh+4), kShift(v("gh"), 4), kShift(v("ms"), 4), kShift(v("cs"), 4), kShift(v("cs"), 4), kShift(v("av"), 4), kShift(v("ps"), 4), kShift(v("ps"), 4), kShift(v("na"), 4), kVar(1), kVar(2), kVar(0))))),
+						kApps(kVar(8+sh+4), kShift(v("gh"), 4), kShift(v("ms"), 4), kShift(v("cs"), 4), kShift(v("cs"), 4), kShift(v("av"), 4), kShift(v("ps"), 4), kShift(v("ps"), 4), kShift(v("na"), 4), kShift(v("obs"), 4), kVar(1), kVar(2), kVar(0))))),
 			))
 	})
 	minorLoc := lamForall([]bnd{
 		{"t", natTy}, {"d", natTy}, {"dt", tyTy}, {"ce", exprTy}, {"v", valTy},
-		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 	}, func(v func(string) kernel.Term) []kernel.Term {
 		rhs := kernel.App(kConst(opsem.ExprRecv), v("ce"))
 		return []kernel.Term{
@@ -3304,14 +3634,14 @@ func proveHoareChanRecv(env *kernel.Env, natTy, tyTy, exprTy, stmtTy, valTy, gTy
 			kApps(kConst(opsem.HeapWriteEq), v("lh"), v("d"), v("v"), v("lh'")),
 		}
 	}, func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-		sh := 22
-		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		g1 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"))
+		sh := 24
+		g0 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		g1 := mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs"))
 		return kLam("_hce", kEq(exprTy, v("ce"), kVar(10+sh)),
 			kLam("hIg", kernel.App(kVar(15+sh+1), kShift(g0, 1)),
 				kLam("mm", maskTy, kLam("hPm", kApps(kVar(14+sh+3), kShift(g0, 3), kVar(0)),
 					cfgOKSkip(kVar(15+sh+4), kVar(13+sh+4), kShift(g1, 4),
-						kApps(kVar(8+sh+4), kShift(v("gh"), 4), kShift(v("ms"), 4), kShift(v("cs"), 4), kShift(v("cs"), 4), kShift(v("av"), 4), kShift(v("ps"), 4), kShift(v("ps'"), 4), kShift(v("na"), 4), kVar(1), kVar(2), kVar(0))))),
+						kApps(kVar(8+sh+4), kShift(v("gh"), 4), kShift(v("ms"), 4), kShift(v("cs"), 4), kShift(v("cs"), 4), kShift(v("av"), 4), kShift(v("ps"), 4), kShift(v("ps'"), 4), kShift(v("na"), 4), kShift(v("obs"), 4), kVar(1), kVar(2), kVar(0))))),
 			))
 	})
 	minorRace := lamForall([]bnd{
@@ -3361,6 +3691,9 @@ func proveHoareChanRecv(env *kernel.Env, natTy, tyTy, exprTy, stmtTy, valTy, gTy
 func proveAdequacyTheorems(env *kernel.Env,
 	natTy, valTy, gTy, locTy, stmtTy, exprTy, cfgTy, thTy, sysTy, sysCfgTy, progTy, gPredTy, maskTy, assnTy, vcTy, deferListTy, panicTy, heapTy kernel.Term,
 ) error {
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_ = frameListTy
 	sysPredTy := kernel.Arrow(sysCfgTy, tProp)
 	ubTerm := kConst(opsem.SysConfigUB)
 
@@ -3691,9 +4024,9 @@ func proveAdequacyTheorems(env *kernel.Env,
 		// 2 SysStepRendezvous (g unchanged!)
 		lamForall([]bnd{
 			{"p", progTy}, {"t1", natTy}, {"s1", stmtTy}, {"s1'", stmtTy}, {"chE1", exprTy}, {"vE", exprTy},
-			{"lh1", heapTy}, {"ds1", deferListTy}, {"pan1", panicTy}, {"vc1", vcTy},
+			{"lh1", heapTy}, {"ds1", deferListTy}, {"pan1", panicTy}, {"vc1", vcTy}, {"fs1", frameListTy},
 			{"t2", natTy}, {"s2", stmtTy}, {"s2'", stmtTy}, {"chE2", exprTy}, {"dst", natTy},
-			{"lh2", heapTy}, {"lh2'", heapTy}, {"ds2", deferListTy}, {"pan2", panicTy}, {"vc2", vcTy},
+			{"lh2", heapTy}, {"lh2'", heapTy}, {"ds2", deferListTy}, {"pan2", panicTy}, {"vc2", vcTy}, {"fs2", frameListTy},
 			{"addr", natTy}, {"val", valTy}, {"closeVC", vcTy}, {"rest", kList(thTy)}, {"g", gTy},
 			{"vc1t", vcTy}, {"vc2t", vcTy}, {"syncVC", vcTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
@@ -3713,8 +4046,8 @@ func proveAdequacyTheorems(env *kernel.Env,
 				kApps(kConst(opsem.VCJoinEq), v("vc1t"), v("vc2t"), v("syncVC")),
 			}
 		}, func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-			th1 := mkTh(v("t1"), v("s1"), kApps(kConst(opsem.LocalStateMk), v("lh1"), v("ds1"), v("pan1"), v("vc1")))
-			th2 := mkTh(v("t2"), v("s2"), kApps(kConst(opsem.LocalStateMk), v("lh2"), v("ds2"), v("pan2"), v("vc2")))
+			th1 := mkTh(v("t1"), v("s1"), kApps(kConst(opsem.LocalStateMk), v("lh1"), v("ds1"), v("pan1"), v("vc1"), v("fs1")))
+			th2 := mkTh(v("t2"), v("s2"), kApps(kConst(opsem.LocalStateMk), v("lh2"), v("ds2"), v("pan2"), v("vc2"), v("fs2")))
 			ts := kCons(thTy, th1, kCons(thTy, th2, v("rest")))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
 				kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), kShift(ts, 2), kShift(v("g"), 2)), kVar(0))))
@@ -3724,9 +4057,9 @@ func proveAdequacyTheorems(env *kernel.Env,
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"newTid", natTy}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", kList(valTy)},
 			{"fn", kConst(opsem.FuncType)}, {"newH", heapTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) []kernel.Term {
-			parent := mkTh(v("tid"), kApps(kConst(opsem.StmtGo), v("funcId"), v("argEs")), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc")))
+			parent := mkTh(v("tid"), kApps(kConst(opsem.StmtGo), v("funcId"), v("argEs")), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
 			allBefore := split(v("before"), parent, v("after"))
 			return []kernel.Term{
 				kApps(kConst(opsem.FuncLookupEq), v("p"), v("funcId"), kSome(kConst(opsem.FuncType), v("fn"))),
@@ -3737,7 +4070,7 @@ func proveAdequacyTheorems(env *kernel.Env,
 				kApps(kConst(opsem.VCTickEq), v("vc'"), v("newTid"), v("childVC")),
 			}
 		}, func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-			parent := mkTh(v("tid"), kApps(kConst(opsem.StmtGo), v("funcId"), v("argEs")), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc")))
+			parent := mkTh(v("tid"), kApps(kConst(opsem.StmtGo), v("funcId"), v("argEs")), kApps(kConst(opsem.LocalStateMk), v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
 			ts := split(v("before"), parent, v("after"))
 			return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
 				kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), kShift(ts, 2), kShift(v("g"), 2)), kVar(0))))
@@ -3748,7 +4081,7 @@ func proveAdequacyTheorems(env *kernel.Env,
 			{"tid", natTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy},
 		}, func(_ func(string) kernel.Term) []kernel.Term { return nil },
 			func(v func(string) kernel.Term, _ func(int) kernel.Term) kernel.Term {
-				ts := split(v("before"), mkTh(v("tid"), kConst(opsem.StmtSkip), kApps(kConst(opsem.LocalStateMk), v("lh"), kNil(kConst(opsem.DeferFrameType)), kConst(opsem.PanicNone), v("vc"))), v("after"))
+				ts := split(v("before"), mkTh(v("tid"), kConst(opsem.StmtSkip), kApps(kConst(opsem.LocalStateMk), v("lh"), kNil(kConst(opsem.DeferFrameType)), kConst(opsem.PanicNone), v("vc"), kNil(frameTy))), v("after"))
 				return kLam("I", gPredTy, kLam("hcs", kAnd(kernel.App(kVar(0), kShift(v("g"), 1)), allInType(kShift(v("p"), 1), kVar(0), kShift(ts, 1), kShift(v("g"), 1))),
 					kAndLeft(kernel.App(kVar(1), kShift(v("g"), 2)), allInType(kShift(v("p"), 2), kVar(1), kShift(ts, 2), kShift(v("g"), 2)), kVar(0))))
 			}),
@@ -3923,6 +4256,10 @@ func hoareFrameProp() kernel.Term {
 }
 
 func lockOkPremise(I, P, Q, muE kernel.Term) kernel.Term {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	natTy := kConst(opsem.NatType)
 	valTy := kConst(opsem.ValType)
 	vcTy := kConst(opsem.VClockType)
@@ -3937,14 +4274,14 @@ func lockOkPremise(I, P, Q, muE kernel.Term) kernel.Term {
 	maskTy := kConst(MaskType)
 	bs := []bnd{
 		{"tid", natTy}, {"addr", natTy}, {"relVC", vcTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		{"m", maskTy},
 	}
 	n := len(bs)
 	return forall(bs, func(v func(string) kernel.Term) kernel.Term {
-		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"))
+		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return arrows([]kernel.Term{
 			kernel.App(kShift(I, n), g),
 			kApps(kShift(P, n), g, v("m")),
@@ -3975,6 +4312,10 @@ func unlockOwnPremise(P, muE kernel.Term) kernel.Term {
 }
 
 func unlockOkPremise(I, P, Q, muE kernel.Term) kernel.Term {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	natTy := kConst(opsem.NatType)
 	valTy := kConst(opsem.ValType)
 	vcTy := kConst(opsem.VClockType)
@@ -3989,14 +4330,14 @@ func unlockOkPremise(I, P, Q, muE kernel.Term) kernel.Term {
 	maskTy := kConst(MaskType)
 	bs := []bnd{
 		{"tid", natTy}, {"addr", natTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		{"m", maskTy},
 	}
 	n := len(bs)
 	return forall(bs, func(v func(string) kernel.Term) kernel.Term {
-		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"))
+		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
 		return arrows([]kernel.Term{
 			kernel.App(kShift(I, n), g),
 			kApps(kShift(P, n), g, v("m")),
@@ -4030,6 +4371,10 @@ func atomicLoadNoRacePremise(P, addr kernel.Term) kernel.Term {
 }
 
 func atomicLoadOkPremise(I, P, Q, dst, addr kernel.Term) kernel.Term {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	natTy := kConst(opsem.NatType)
 	valTy := kConst(opsem.ValType)
 	vcTy := kConst(opsem.VClockType)
@@ -4044,14 +4389,14 @@ func atomicLoadOkPremise(I, P, Q, dst, addr kernel.Term) kernel.Term {
 	maskTy := kConst(MaskType)
 	bs := []bnd{
 		{"tid", natTy}, {"val", valTy},
-		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"m", maskTy},
+		{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy}, {"m", maskTy},
 	}
 	n := len(bs)
 	return forall(bs, func(v func(string) kernel.Term) kernel.Term {
 		acc := kApps(kConst(opsem.AccessMk), v("tid"), kShift(addr, n), kConst(opsem.AccAtomicRead), v("tm"))
-		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"))
+		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs"))
 		return arrows([]kernel.Term{
 			kernel.App(kShift(I, n), g),
 			kApps(kShift(P, n), g, v("m")),
@@ -4081,6 +4426,10 @@ func atomicStoreNoRacePremise(P, addr kernel.Term) kernel.Term {
 }
 
 func atomicStoreOkPremise(I, P, Q, addr, ve kernel.Term) kernel.Term {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	natTy := kConst(opsem.NatType)
 	valTy := kConst(opsem.ValType)
 	vcTy := kConst(opsem.VClockType)
@@ -4095,14 +4444,14 @@ func atomicStoreOkPremise(I, P, Q, addr, ve kernel.Term) kernel.Term {
 	maskTy := kConst(MaskType)
 	bs := []bnd{
 		{"tid", natTy}, {"val", valTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-		{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"m", maskTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+		{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy}, {"m", maskTy},
 	}
 	n := len(bs)
 	return forall(bs, func(v func(string) kernel.Term) kernel.Term {
 		acc := kApps(kConst(opsem.AccessMk), v("tid"), kShift(addr, n), kConst(opsem.AccAtomicWrite), v("tm"))
-		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na"))
+		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na"), v("obs"))
 		return arrows([]kernel.Term{
 			kernel.App(kShift(I, n), g),
 			kApps(kShift(P, n), g, v("m")),
@@ -4133,6 +4482,10 @@ func chanOpenPremise(P, chE kernel.Term) kernel.Term {
 }
 
 func chanSendOkPremise(I, P, Q, chE, vE kernel.Term) kernel.Term {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	natTy := kConst(opsem.NatType)
 	valTy := kConst(opsem.ValType)
 	vcTy := kConst(opsem.VClockType)
@@ -4148,14 +4501,14 @@ func chanSendOkPremise(I, P, Q, chE, vE kernel.Term) kernel.Term {
 	maskTy := kConst(MaskType)
 	bs := []bnd{
 		{"tid", natTy}, {"addr", natTy}, {"val", valTy}, {"cap", natTy}, {"buf", kList(chEntryTy)}, {"closeVC", vcTy},
-		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"m", maskTy},
+		{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy}, {"m", maskTy},
 	}
 	n := len(bs)
 	return forall(bs, func(v func(string) kernel.Term) kernel.Term {
 		newBuf := kApps(kConst(opsem.ListAppend), chEntryTy, v("buf"), kCons(chEntryTy, kPair(valTy, vcTy, v("val"), v("vc'")), kNil(chEntryTy)))
-		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"))
+		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs"))
 		return arrows([]kernel.Term{
 			kernel.App(kShift(I, n), g),
 			kApps(kShift(P, n), g, v("m")),
@@ -4182,6 +4535,10 @@ func chanRecvNoRacePremise(P, chE kernel.Term) kernel.Term {
 }
 
 func chanRecvOkPremise(I, P, Q, chE, dst kernel.Term) kernel.Term {
+	valListTy := kList(kConst(opsem.ValType))
+	frameTy := kConst(opsem.CallFrameType)
+	frameListTy := kList(frameTy)
+	_, _, _ = valListTy, frameTy, frameListTy
 	natTy := kConst(opsem.NatType)
 	boolTy := kConst(opsem.BoolType)
 	valTy := kConst(opsem.ValType)
@@ -4199,12 +4556,12 @@ func chanRecvOkPremise(I, P, Q, chE, dst kernel.Term) kernel.Term {
 	_ = kProd(valTy, vcTy)
 	_ = dst
 	bs := []bnd{
-		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"m", maskTy},
+		{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy}, {"m", maskTy},
 	}
 	n := len(bs)
 	return forall(bs, func(v func(string) kernel.Term) kernel.Term {
-		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))
-		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs'"), v("av"), v("ps'"), v("na"))
+		g := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))
+		gNext := kApps(kConst(opsem.GlobalStateMk), v("gh"), v("ms"), v("cs'"), v("av"), v("ps'"), v("na"), v("obs"))
 		return arrows([]kernel.Term{
 			kernel.App(kShift(I, n), g),
 			kApps(kShift(P, n), g, v("m")),

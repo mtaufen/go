@@ -15,7 +15,9 @@ import (
 // maxReductionSteps bounds total inference/reduction ticks per typeChecker to
 // guard against non-terminating terms while leaving ample headroom for
 // multi-step opsem reductions (especially with per-checker WHNF memoization).
-const maxReductionSteps = 100000
+// Raised from 100000 to 250000 for the 80-constructor CoreGo.Step inductive
+// whose CSL.StepSoundShape elimination takes ~130k ticks linearly.
+const maxReductionSteps = 250000
 
 const (
 	maxWHNFCacheEntries = 16384

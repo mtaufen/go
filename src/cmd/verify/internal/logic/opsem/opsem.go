@@ -261,21 +261,30 @@ const (
 	StmtAtomicCAS   = "CoreGo.Stmt.atomicCAS"
 	StmtLabel       = "CoreGo.Stmt.label"
 	StmtBranch      = "CoreGo.Stmt.branch"
+	StmtAssert      = "CoreGo.Stmt.assert"
+	StmtObserve     = "CoreGo.Stmt.observe"
+	StmtCall        = "CoreGo.Stmt.call"
+	StmtCallRun     = "CoreGo.Stmt.callRun"
 	StmtRec         = "CoreGo.Stmt.rec"
 
-	FuncType     = "CoreGo.Func"
-	FuncMk       = "CoreGo.Func.mk"
-	FuncRec      = "CoreGo.Func.rec"
-	FuncSymId    = "CoreGo.Func.symId"
-	FuncParams   = "CoreGo.Func.params"
-	FuncBody     = "CoreGo.Func.body"
-	GlobalType   = "CoreGo.Global"
-	GlobalMk     = "CoreGo.Global.mk"
-	ProgramType  = "CoreGo.Program"
-	ProgramMk    = "CoreGo.Program.mk"
-	ProgramRec   = "CoreGo.Program.rec"
-	ProgramFuncs = "CoreGo.Program.funcs"
-	LookupFunc   = "CoreGo.lookupFunc"
+	FuncType       = "CoreGo.Func"
+	FuncMk         = "CoreGo.Func.mk"
+	FuncRec        = "CoreGo.Func.rec"
+	FuncSymId      = "CoreGo.Func.symId"
+	FuncParams     = "CoreGo.Func.params"
+	FuncBody       = "CoreGo.Func.body"
+	GlobalType     = "CoreGo.Global"
+	GlobalMk       = "CoreGo.Global.mk"
+	GlobalRec      = "CoreGo.Global.rec"
+	GlobalSymId    = "CoreGo.Global.symId"
+	GlobalTy       = "CoreGo.Global.ty"
+	GlobalInit     = "CoreGo.Global.init"
+	ProgramType    = "CoreGo.Program"
+	ProgramMk      = "CoreGo.Program.mk"
+	ProgramRec     = "CoreGo.Program.rec"
+	ProgramGlobals = "CoreGo.Program.globals"
+	ProgramFuncs   = "CoreGo.Program.funcs"
+	LookupFunc     = "CoreGo.lookupFunc"
 
 	// Vector clocks for happens-before DRF-SC tracking.
 	VClockType = "CoreGo.VClock"
@@ -333,25 +342,39 @@ const (
 	DeferFrameType = "CoreGo.DeferFrame"
 	DeferFrameMk   = "CoreGo.DeferFrame.mk"
 
+	CallFrameType = "CoreGo.CallFrame"
+	CallFrameMk   = "CoreGo.CallFrame.mk" // (dst : Option Nat) (savedLocals : Heap) (savedDefers : List DeferFrame)
+
 	PanicStateType = "CoreGo.PanicState"
 	PanicNone      = "CoreGo.PanicState.none"
 	PanicSome      = "CoreGo.PanicState.panicking"
 
-	HeapType    = "CoreGo.Heap"
-	HeapLookup  = "CoreGo.heapLookup"
-	HeapWrite   = "CoreGo.heapWrite"
-	BindParams  = "CoreGo.bindParams"
-	MutexLookup = "CoreGo.mutexLookup"
-	MutexWrite  = "CoreGo.mutexWrite"
-	ChanLookup  = "CoreGo.chanLookup"
-	ChanWrite   = "CoreGo.chanWrite"
+	AssertFailedMsgId = "CoreGo.assertFailedMsg"
+	AssertFailedVal   = "CoreGo.assertFailedVal"
+	AssertFailedExpr  = "CoreGo.assertFailedExpr"
+
+	ZeroBits  = "CoreGo.zeroBits"
+	LitToVal  = "CoreGo.litToVal"
+	ZeroVal   = "CoreGo.zeroVal"
+	BitsToNat = "CoreGo.bitsToNat"
+	BVToNat   = "CoreGo.bvToNat"
+
+	HeapType      = "CoreGo.Heap"
+	HeapLookup    = "CoreGo.heapLookup"
+	HeapWrite     = "CoreGo.heapWrite"
+	WriteOptLocal = "CoreGo.writeOptLocal"
+	BindParams    = "CoreGo.bindParams"
+	MutexLookup   = "CoreGo.mutexLookup"
+	MutexWrite    = "CoreGo.mutexWrite"
+	ChanLookup    = "CoreGo.chanLookup"
+	ChanWrite     = "CoreGo.chanWrite"
 
 	AccessConflict = "CoreGo.accessConflict"
 	HasDataRace    = "CoreGo.hasDataRace"
 	TidInThreads   = "CoreGo.tidInThreads"
 
 	GlobalStateType = "CoreGo.GlobalState"
-	GlobalStateMk   = "CoreGo.GlobalState.mk" // (heap, mutexes, chans, atomicVC, pending, nextAddr)
+	GlobalStateMk   = "CoreGo.GlobalState.mk" // (heap, mutexes, chans, atomicVC, pending, nextAddr, obs)
 	GlobalStateRec  = "CoreGo.GlobalState.rec"
 	GlobalHeap      = "CoreGo.GlobalState.heap"
 	GlobalMutexes   = "CoreGo.GlobalState.mutexes"
@@ -359,14 +382,16 @@ const (
 	GlobalAtomicVC  = "CoreGo.GlobalState.atomicVC"
 	GlobalPending   = "CoreGo.GlobalState.pending"
 	GlobalNextAddr  = "CoreGo.GlobalState.nextAddr"
+	GlobalObs       = "CoreGo.GlobalState.obs"
 
 	LocalStateType = "CoreGo.LocalState"
-	LocalStateMk   = "CoreGo.LocalState.mk" // (locals, defers, panic, vc)
+	LocalStateMk   = "CoreGo.LocalState.mk" // (locals, defers, panic, vc, frames)
 	LocalStateRec  = "CoreGo.LocalState.rec"
 	LocalLocals    = "CoreGo.LocalState.locals"
 	LocalDefers    = "CoreGo.LocalState.defers"
 	LocalPanic     = "CoreGo.LocalState.panic"
 	LocalVC        = "CoreGo.LocalState.vc"
+	LocalFrames    = "CoreGo.LocalState.frames"
 
 	ConfigType     = "CoreGo.Config"
 	ConfigRunning  = "CoreGo.Config.running"
@@ -418,11 +443,15 @@ const (
 	EvalEqClosure      = "CoreGo.EvalEq.closure"
 	EvalEqConv         = "CoreGo.EvalEq.conv"
 	EvalEqBinary       = "CoreGo.EvalEq.binary"
+	EvalEqUnary        = "CoreGo.EvalEq.unary"
+	EvalUnOpEq         = "CoreGo.EvalUnOpEq"
+	EvalUnOpEqMk       = "CoreGo.EvalUnOpEq.mk"
 	EvalListEq         = "CoreGo.EvalListEq"
 	EvalListEqNil      = "CoreGo.EvalListEq.nil"
 	EvalListEqCons     = "CoreGo.EvalListEq.cons"
 	EvalBinOpEq        = "CoreGo.EvalBinOpEq"
 	EvalBinOpEqAdd     = "CoreGo.EvalBinOpEq.add"
+	EvalBinOpEqSub     = "CoreGo.EvalBinOpEq.sub"
 	EvalBinOpEqEq      = "CoreGo.EvalBinOpEq.eq"
 	EvalBinOpEqNe      = "CoreGo.EvalBinOpEq.ne"
 	EvalBinOpEqLt      = "CoreGo.EvalBinOpEq.lt"
@@ -433,6 +462,14 @@ const (
 	HeapLookupEqMk     = "CoreGo.HeapLookupEq.mk"
 	HeapWriteEq        = "CoreGo.HeapWriteEq"
 	HeapWriteEqMk      = "CoreGo.HeapWriteEq.mk"
+	WriteOptLocalEq    = "CoreGo.WriteOptLocalEq"
+	WriteOptLocalEqMk  = "CoreGo.WriteOptLocalEq.mk"
+	NatAddEq           = "CoreGo.NatAddEq"
+	NatAddEqMk         = "CoreGo.NatAddEq.mk"
+	BVToNatEq          = "CoreGo.BVToNatEq"
+	BVToNatEqMk        = "CoreGo.BVToNatEq.mk"
+	ZeroValEq          = "CoreGo.ZeroValEq"
+	ZeroValEqMk        = "CoreGo.ZeroValEq.mk"
 	MutexLookupEq      = "CoreGo.MutexLookupEq"
 	MutexLookupEqMk    = "CoreGo.MutexLookupEq.mk"
 	MutexWriteEq       = "CoreGo.MutexWriteEq"
@@ -476,24 +513,30 @@ const (
 	NotTidEq           = "CoreGo.NotTidEq"
 	NotTidEqMk         = "CoreGo.NotTidEq.mk"
 
-	CanSeqLeft             = "CoreGo.canSeqLeft"
-	CanSeqLeftEq           = "CoreGo.CanSeqLeftEq"
-	CanSeqLeftEqMk         = "CoreGo.CanSeqLeftEq.mk"
-	NoExprGlobalRace       = "CoreGo.NoExprGlobalRace"
-	NoExprGlobalRaceIdent  = "CoreGo.NoExprGlobalRace.ident"
-	NoExprGlobalRaceGlobal = "CoreGo.NoExprGlobalRace.global"
-	NoExprGlobalRaceLit    = "CoreGo.NoExprGlobalRace.lit"
-	NoExprGlobalRaceNil    = "CoreGo.NoExprGlobalRace.nil"
-	NoExprGlobalRaceClos   = "CoreGo.NoExprGlobalRace.closure"
-	NoExprGlobalRaceConv   = "CoreGo.NoExprGlobalRace.conv"
-	NoExprGlobalRaceBin    = "CoreGo.NoExprGlobalRace.binary"
-	NoExprGlobalRaceUn     = "CoreGo.NoExprGlobalRace.unary"
-	HasExprGlobalRace      = "CoreGo.HasExprGlobalRace"
-	HasExprGlobalRaceGlob  = "CoreGo.HasExprGlobalRace.global"
-	HasExprGlobalRaceConv  = "CoreGo.HasExprGlobalRace.conv"
-	HasExprGlobalRaceBinL  = "CoreGo.HasExprGlobalRace.binaryL"
-	HasExprGlobalRaceBinR  = "CoreGo.HasExprGlobalRace.binaryR"
-	HasExprGlobalRaceUn    = "CoreGo.HasExprGlobalRace.unary"
+	CanSeqLeft                = "CoreGo.canSeqLeft"
+	CanSeqLeftEq              = "CoreGo.CanSeqLeftEq"
+	CanSeqLeftEqMk            = "CoreGo.CanSeqLeftEq.mk"
+	NoExprGlobalRace          = "CoreGo.NoExprGlobalRace"
+	NoExprGlobalRaceIdent     = "CoreGo.NoExprGlobalRace.ident"
+	NoExprGlobalRaceGlobal    = "CoreGo.NoExprGlobalRace.global"
+	NoExprGlobalRaceLit       = "CoreGo.NoExprGlobalRace.lit"
+	NoExprGlobalRaceNil       = "CoreGo.NoExprGlobalRace.nil"
+	NoExprGlobalRaceClos      = "CoreGo.NoExprGlobalRace.closure"
+	NoExprGlobalRaceConv      = "CoreGo.NoExprGlobalRace.conv"
+	NoExprGlobalRaceBin       = "CoreGo.NoExprGlobalRace.binary"
+	NoExprGlobalRaceUn        = "CoreGo.NoExprGlobalRace.unary"
+	NoExprListGlobalRace      = "CoreGo.NoExprListGlobalRace"
+	NoExprListGlobalRaceNil   = "CoreGo.NoExprListGlobalRace.nil"
+	NoExprListGlobalRaceCons  = "CoreGo.NoExprListGlobalRace.cons"
+	HasExprGlobalRace         = "CoreGo.HasExprGlobalRace"
+	HasExprGlobalRaceGlob     = "CoreGo.HasExprGlobalRace.global"
+	HasExprGlobalRaceConv     = "CoreGo.HasExprGlobalRace.conv"
+	HasExprGlobalRaceBinL     = "CoreGo.HasExprGlobalRace.binaryL"
+	HasExprGlobalRaceBinR     = "CoreGo.HasExprGlobalRace.binaryR"
+	HasExprGlobalRaceUn       = "CoreGo.HasExprGlobalRace.unary"
+	HasExprListGlobalRace     = "CoreGo.HasExprListGlobalRace"
+	HasExprListGlobalRaceHead = "CoreGo.HasExprListGlobalRace.head"
+	HasExprListGlobalRaceTail = "CoreGo.HasExprListGlobalRace.tail"
 
 	// Thread-local and multi-threaded step relations (both parameterized by Program).
 	Step                   = "CoreGo.Step"
@@ -549,6 +592,34 @@ const (
 	StepPanicRecovered     = "CoreGo.Step.stepPanicRecovered"
 	StepPanicUncaught      = "CoreGo.Step.stepPanicUncaught"
 	StepRecover            = "CoreGo.Step.stepRecover"
+	StepDeclInit           = "CoreGo.Step.stepDeclInit"
+	StepDeclInitRace       = "CoreGo.Step.stepDeclInitRace"
+	StepDeclZero           = "CoreGo.Step.stepDeclZero"
+	StepExprSkip           = "CoreGo.Step.stepExprSkip"
+	StepExprRace           = "CoreGo.Step.stepExprRace"
+	StepAssertTrue         = "CoreGo.Step.stepAssertTrue"
+	StepAssertFalsePanic   = "CoreGo.Step.stepAssertFalsePanic"
+	StepAssertRace         = "CoreGo.Step.stepAssertRace"
+	StepObserve            = "CoreGo.Step.stepObserve"
+	StepObserveRace        = "CoreGo.Step.stepObserveRace"
+	StepCall               = "CoreGo.Step.stepCall"
+	StepCallRace           = "CoreGo.Step.stepCallRace"
+	StepCallRunStep        = "CoreGo.Step.stepCallRunStep"
+	StepCallRunUB          = "CoreGo.Step.stepCallRunUB"
+	StepCallRunReturn      = "CoreGo.Step.stepCallRunReturn"
+	StepCallRunReturnVoid  = "CoreGo.Step.stepCallRunReturnVoid"
+	StepCallRunSkip        = "CoreGo.Step.stepCallRunSkip"
+	StepCallRunPanic       = "CoreGo.Step.stepCallRunPanic"
+	StepReadFieldOK        = "CoreGo.Step.stepReadFieldOK"
+	StepReadFieldRace      = "CoreGo.Step.stepReadFieldRace"
+	StepWriteFieldOK       = "CoreGo.Step.stepWriteFieldOK"
+	StepWriteFieldRace     = "CoreGo.Step.stepWriteFieldRace"
+	StepWriteFieldERace    = "CoreGo.Step.stepWriteFieldExprRace"
+	StepReadIndexOK        = "CoreGo.Step.stepReadIndexOK"
+	StepReadIndexRace      = "CoreGo.Step.stepReadIndexRace"
+	StepWriteIndexOK       = "CoreGo.Step.stepWriteIndexOK"
+	StepWriteIndexRace     = "CoreGo.Step.stepWriteIndexRace"
+	StepWriteIndexERace    = "CoreGo.Step.stepWriteIndexExprRace"
 
 	// Unbuffered rendezvous match predicates for SysStep.
 	SendMatch     = "CoreGo.SendMatch"
@@ -1453,6 +1524,10 @@ func registerCoreIRSyntax(env *kernel.Env) error {
 			{Name: StmtAtomicCAS, Type: kArrows(natTy, natTy, exprTy, exprTy, stmtTy)},
 			{Name: StmtLabel, Type: kArrows(natTy, stmtTy, stmtTy)},
 			{Name: StmtBranch, Type: kArrows(natTy, stmtTy)},
+			{Name: StmtAssert, Type: kArrows(exprTy, stmtTy)},
+			{Name: StmtObserve, Type: kArrows(kList(exprTy), stmtTy)},
+			{Name: StmtCall, Type: kArrows(kOpt(natTy), natTy, kList(exprTy), stmtTy)},
+			{Name: StmtCallRun, Type: kArrows(kOpt(natTy), stmtTy, stmtTy)},
 		},
 	}); err != nil {
 		return err
@@ -1483,24 +1558,49 @@ func registerCoreIRSyntax(env *kernel.Env) error {
 			kVar(0))), nil); err != nil {
 		return err
 	}
+	globalTy := kConst(GlobalType)
 	if err := env.AddInductive(kernel.InductiveDecl{
 		Name:  GlobalType,
 		Type:  tType,
-		Ctors: []kernel.CtorDecl{{Name: GlobalMk, Type: kArrows(natTy, tyTy, kOpt(litTy), kConst(GlobalType))}},
+		Ctors: []kernel.CtorDecl{{Name: GlobalMk, Type: kArrows(natTy, tyTy, kOpt(litTy), globalTy)}},
 	}); err != nil {
+		return err
+	}
+	if err := env.AddDef(GlobalSymId, kArrows(globalTy, natTy),
+		kLam("g", globalTy, kApps(kConst(GlobalRec, lOne), kLam("_", globalTy, natTy),
+			kLam("id", natTy, kLam("ty", tyTy, kLam("init", kOpt(litTy), kVar(2)))),
+			kVar(0))), nil); err != nil {
+		return err
+	}
+	if err := env.AddDef(GlobalTy, kArrows(globalTy, tyTy),
+		kLam("g", globalTy, kApps(kConst(GlobalRec, lOne), kLam("_", globalTy, tyTy),
+			kLam("id", natTy, kLam("ty", tyTy, kLam("init", kOpt(litTy), kVar(1)))),
+			kVar(0))), nil); err != nil {
+		return err
+	}
+	if err := env.AddDef(GlobalInit, kArrows(globalTy, kOpt(litTy)),
+		kLam("g", globalTy, kApps(kConst(GlobalRec, lOne), kLam("_", globalTy, kOpt(litTy)),
+			kLam("id", natTy, kLam("ty", tyTy, kLam("init", kOpt(litTy), kVar(0)))),
+			kVar(0))), nil); err != nil {
 		return err
 	}
 	progTy := kConst(ProgramType)
 	if err := env.AddInductive(kernel.InductiveDecl{
 		Name:  ProgramType,
 		Type:  tType,
-		Ctors: []kernel.CtorDecl{{Name: ProgramMk, Type: kArrows(natTy, kList(kConst(GlobalType)), kList(funcTy), progTy)}},
+		Ctors: []kernel.CtorDecl{{Name: ProgramMk, Type: kArrows(natTy, kList(globalTy), kList(funcTy), progTy)}},
 	}); err != nil {
+		return err
+	}
+	if err := env.AddDef(ProgramGlobals, kArrows(progTy, kList(globalTy)),
+		kLam("p", progTy, kApps(kConst(ProgramRec, lOne), kLam("_", progTy, kList(globalTy)),
+			kLam("ps", natTy, kLam("gs", kList(globalTy), kLam("fs", kList(funcTy), kVar(1)))),
+			kVar(0))), nil); err != nil {
 		return err
 	}
 	if err := env.AddDef(ProgramFuncs, kArrows(progTy, kList(funcTy)),
 		kLam("p", progTy, kApps(kConst(ProgramRec, lOne), kLam("_", progTy, kList(funcTy)),
-			kLam("ps", natTy, kLam("gs", kList(kConst(GlobalType)), kLam("fs", kList(funcTy), kVar(0)))),
+			kLam("ps", natTy, kLam("gs", kList(globalTy), kLam("fs", kList(funcTy), kVar(0)))),
 			kVar(0))), nil); err != nil {
 		return err
 	}
@@ -1813,11 +1913,88 @@ func registerRuntimeState(env *kernel.Env) error {
 		return err
 	}
 
+	// Dedicated assertion-failure panic payload (symId 0 is reserved by EmbedProgram).
+	if err := env.AddDef(AssertFailedMsgId, natTy, kConst(NatZero), nil); err != nil {
+		return err
+	}
+	if err := env.AddDef(AssertFailedVal, valTy, kernel.App(kConst(ValString), kConst(AssertFailedMsgId)), nil); err != nil {
+		return err
+	}
+	if err := env.AddDef(AssertFailedExpr, kConst(ExprType), kernel.App(kConst(ExprLit), kernel.App(kConst(LitString), kConst(AssertFailedMsgId))), nil); err != nil {
+		return err
+	}
+
+	// Helpers for default initialization and bitvector-to-Nat index conversion.
+	bwTy := kConst(BitWidthType)
+	bitListTy := kList(boolTy)
+	zeroBitList := func(n int) kernel.Term {
+		cur := kNil(boolTy)
+		for i := 0; i < n; i++ {
+			cur = kCons(boolTy, kConst(BoolFalse), cur)
+		}
+		return cur
+	}
+	if err := env.AddDef(ZeroBits, kArrows(bwTy, bitListTy),
+		kLam("w", bwTy, kApps(kConst(BitWidthRec, lOne), kLam("_", bwTy, bitListTy),
+			zeroBitList(8), zeroBitList(16), zeroBitList(32), zeroBitList(64), kVar(0))), nil); err != nil {
+		return err
+	}
+	litTy := kConst(LitType)
+	if err := env.AddDef(LitToVal, kArrows(litTy, valTy),
+		kLam("l", litTy, kApps(kConst(LitRec, lOne), kLam("_", litTy, valTy),
+			kLam("b", boolTy, kernel.App(kConst(ValBool), kVar(0))),
+			kLam("bv", bvTy, kLam("s", boolTy, kApps(kConst(ValInt), kVar(1), kVar(0)))),
+			kLam("id", natTy, kernel.App(kConst(ValString), kVar(0))),
+			kVar(0))), nil); err != nil {
+		return err
+	}
+	tyTy := kConst(TypeType)
+	if err := env.AddDef(ZeroVal, kArrows(tyTy, valTy),
+		kLam("t", tyTy, kApps(kConst(TypeType+".rec", lOne), kLam("_", tyTy, valTy),
+			kConst(ValUnit),                                                                                                          // invalid
+			kernel.App(kConst(ValBool), kConst(BoolFalse)),                                                                           // bool
+			kLam("w", bwTy, kLam("s", boolTy, kApps(kConst(ValInt), kApps(kConst(BitVecMk), kVar(1), kernel.App(kConst(ZeroBits), kVar(1))), kVar(0)))), // int
+			kernel.App(kConst(ValString), kConst(NatZero)),                                                                           // string
+			kLam("_", natTy, kConst(ValUnit)),                                                                                        // struct
+			kLam("_", tyTy, kLam("_ih", valTy, kConst(ValNil))),                                                                      // ptr
+			kLam("_n", natTy, kLam("_", tyTy, kLam("_ih", valTy, kConst(ValUnit)))),                                                  // array
+			kLam("_", tyTy, kLam("_ih", valTy, kConst(ValNil))),                                                                      // slice
+			kLam("_", natTy, kConst(ValNil)),                                                                                         // func
+			kLam("_", natTy, kConst(ValNil)),                                                                                         // interface
+			kLam("_", kConst(ChanDirType), kLam("_", tyTy, kLam("_ih", valTy, kConst(ValNil)))),                                      // chan
+			kConst(ValUnit),                                                                                                          // mutex
+			kLam("_", natTy, kConst(ValUnit)),                                                                                        // named
+			kVar(0))), nil); err != nil {
+		return err
+	}
+	if err := env.AddDef(BitsToNat, kArrows(bitListTy, natTy),
+		kLam("bs", bitListTy, kApps(kConst(ListRec, lOne), boolTy, kLam("_", bitListTy, natTy),
+			kConst(NatZero),
+			kLam("b", boolTy, kLam("rest", bitListTy, kLam("ih", natTy,
+				kIfBool(natTy, kVar(2),
+					kernel.App(kConst(NatSucc), kApps(kConst(NatAdd), kVar(0), kVar(0))),
+					kApps(kConst(NatAdd), kVar(0), kVar(0)))))),
+			kVar(0))), nil); err != nil {
+		return err
+	}
+	if err := env.AddDef(BVToNat, kArrows(bvTy, natTy),
+		kLam("bv", bvTy, kernel.App(kConst(BitsToNat), kernel.App(kConst(BitVecBits), kVar(0)))), nil); err != nil {
+		return err
+	}
+
 	heapTy := kList(kProd(natTy, valTy))
 	if err := env.AddDef(HeapType, tType, heapTy, nil); err != nil {
 		return err
 	}
 	if err := registerAssocHelpers(env, HeapLookup, HeapWrite, valTy); err != nil {
+		return err
+	}
+	if err := env.AddDef(WriteOptLocal, kArrows(heapTy, kOpt(natTy), valTy, heapTy),
+		kLam("h", heapTy, kLam("dst", kOpt(natTy), kLam("v", valTy,
+			kApps(kConst(OptionRec, lOne), natTy, kLam("_", kOpt(natTy), heapTy),
+				kVar(2),
+				kLam("id", natTy, kApps(kConst(HeapWrite), kVar(3), kVar(0), kVar(1))),
+				kVar(1))))), nil); err != nil {
 		return err
 	}
 	if err := registerAssocHelpers(env, MutexLookup, MutexWrite, muTy); err != nil {
@@ -1841,22 +2018,34 @@ func registerRuntimeState(env *kernel.Env) error {
 		return err
 	}
 
+	deferListTy := kList(deferTy)
+	frameTy := kConst(CallFrameType)
+	if err := env.AddInductive(kernel.InductiveDecl{
+		Name:  CallFrameType,
+		Type:  tType,
+		Ctors: []kernel.CtorDecl{{Name: CallFrameMk, Type: kArrows(kOpt(natTy), heapTy, deferListTy, frameTy)}},
+	}); err != nil {
+		return err
+	}
+	frameListTy := kList(frameTy)
+
 	muMapTy := kList(kProd(natTy, muTy))
 	chMapTy := kList(kProd(natTy, chTy))
 	accListTy := kList(accTy)
+	valListTy := kList(valTy)
 	gTy := kConst(GlobalStateType)
 	if err := env.AddInductive(kernel.InductiveDecl{
 		Name:  GlobalStateType,
 		Type:  tType,
-		Ctors: []kernel.CtorDecl{{Name: GlobalStateMk, Type: kArrows(heapTy, muMapTy, chMapTy, vcMapTy, accListTy, natTy, gTy)}},
+		Ctors: []kernel.CtorDecl{{Name: GlobalStateMk, Type: kArrows(heapTy, muMapTy, chMapTy, vcMapTy, accListTy, natTy, valListTy, gTy)}},
 	}); err != nil {
 		return err
 	}
 	mkGlobalProj := func(name string, resTy kernel.Term, idx int) error {
 		return env.AddDef(name, kArrows(gTy, resTy),
 			kLam("g", gTy, kApps(kConst(GlobalStateRec, lOne), kLam("_", gTy, resTy),
-				kLam("h", heapTy, kLam("ms", muMapTy, kLam("cs", chMapTy, kLam("av", vcMapTy, kLam("ps", accListTy, kLam("na", natTy,
-					kVar(5-idx))))))), kVar(0))), nil)
+				kLam("h", heapTy, kLam("ms", muMapTy, kLam("cs", chMapTy, kLam("av", vcMapTy, kLam("ps", accListTy, kLam("na", natTy, kLam("obs", valListTy,
+					kVar(6-idx)))))))), kVar(0))), nil)
 	}
 	if err := mkGlobalProj(GlobalHeap, heapTy, 0); err != nil {
 		return err
@@ -1876,20 +2065,22 @@ func registerRuntimeState(env *kernel.Env) error {
 	if err := mkGlobalProj(GlobalNextAddr, natTy, 5); err != nil {
 		return err
 	}
+	if err := mkGlobalProj(GlobalObs, valListTy, 6); err != nil {
+		return err
+	}
 
-	deferListTy := kList(deferTy)
 	locTy := kConst(LocalStateType)
 	if err := env.AddInductive(kernel.InductiveDecl{
 		Name:  LocalStateType,
 		Type:  tType,
-		Ctors: []kernel.CtorDecl{{Name: LocalStateMk, Type: kArrows(heapTy, deferListTy, panicTy, vcTy, locTy)}},
+		Ctors: []kernel.CtorDecl{{Name: LocalStateMk, Type: kArrows(heapTy, deferListTy, panicTy, vcTy, frameListTy, locTy)}},
 	}); err != nil {
 		return err
 	}
 	mkLocalProj := func(name string, resTy kernel.Term, idx int) error {
 		return env.AddDef(name, kArrows(locTy, resTy),
 			kLam("l", locTy, kApps(kConst(LocalStateRec, lOne), kLam("_", locTy, resTy),
-				kLam("h", heapTy, kLam("ds", deferListTy, kLam("p", panicTy, kLam("vc", vcTy, kVar(3-idx))))), kVar(0))), nil)
+				kLam("h", heapTy, kLam("ds", deferListTy, kLam("p", panicTy, kLam("vc", vcTy, kLam("fs", frameListTy, kVar(4-idx)))))), kVar(0))), nil)
 	}
 	if err := mkLocalProj(LocalLocals, heapTy, 0); err != nil {
 		return err
@@ -1901,6 +2092,9 @@ func registerRuntimeState(env *kernel.Env) error {
 		return err
 	}
 	if err := mkLocalProj(LocalVC, vcTy, 3); err != nil {
+		return err
+	}
+	if err := mkLocalProj(LocalFrames, frameListTy, 4); err != nil {
 		return err
 	}
 
@@ -2268,10 +2462,25 @@ func registerWitnesses(env *kernel.Env) error {
 			{Name: "CoreGo.EvalBinOpEq.logAnd", Type: kPi("b1", boolTy, kPi("b2", boolTy,
 				kApps(kConst(EvalBinOpEq), kConst(BinOpLogAnd), kernel.App(kConst(ValBool), kVar(1)), kernel.App(kConst(ValBool), kVar(0)),
 					kSome(valTy, kernel.App(kConst(ValBool), kApps(kConst(BoolAnd), kVar(1), kVar(0)))))))},
+			{Name: EvalBinOpEqSub, Type: kPi("v1", valTy, kPi("v2", valTy, kPi("r", optValTy,
+				kernel.Arrow(kEq(lOne, optValTy, kApps(kConst(EvalBinOp), kConst(BinOpSub), kVar(2), kVar(1)), kVar(0)),
+					kApps(kConst(EvalBinOpEq), kConst(BinOpSub), kVar(2), kVar(1), kVar(0))))))},
 			{Name: "CoreGo.EvalBinOpEq.logOr", Type: kPi("b1", boolTy, kPi("b2", boolTy,
 				kApps(kConst(EvalBinOpEq), kConst(BinOpLogOr), kernel.App(kConst(ValBool), kVar(1)), kernel.App(kConst(ValBool), kVar(0)),
 					kSome(valTy, kernel.App(kConst(ValBool), kApps(kConst(BoolOr), kVar(1), kVar(0)))))))},
 		},
+	}); err != nil {
+		return err
+	}
+	if err := env.AddInductive(kernel.InductiveDecl{
+		Name: EvalUnOpEq,
+		Type: kArrows(kConst(UnOpType), valTy, optValTy, tProp),
+		Ctors: []kernel.CtorDecl{{
+			Name: EvalUnOpEqMk,
+			Type: kPi("op", kConst(UnOpType), kPi("v", valTy, kPi("r", optValTy,
+				kernel.Arrow(kEq(lOne, optValTy, kApps(kConst(EvalUnOp), kVar(2), kVar(1)), kVar(0)),
+					kApps(kConst(EvalUnOpEq), kVar(2), kVar(1), kVar(0)))))),
+		}},
 	}); err != nil {
 		return err
 	}
@@ -2301,6 +2510,10 @@ func registerWitnesses(env *kernel.Env) error {
 					kernel.Arrow(kApps(kConst(EvalEq), kVar(7), kVar(6), kVar(3), kSome(valTy, kVar(1))),
 						kernel.Arrow(kApps(kConst(EvalBinOpEq), kVar(5), kVar(2), kVar(1), kVar(0)),
 							kApps(kConst(EvalEq), kVar(7), kVar(6), kApps(kConst(ExprBinary), kVar(5), kVar(4), kVar(3)), kVar(0)))))))))))))},
+			{Name: EvalEqUnary, Type: kPi("lh", heapTy, kPi("gh", heapTy, kPi("op", kConst(UnOpType), kPi("x", exprTy, kPi("v", valTy, kPi("res", optValTy,
+				kernel.Arrow(kApps(kConst(EvalEq), kVar(5), kVar(4), kVar(2), kSome(valTy, kVar(1))),
+					kernel.Arrow(kApps(kConst(EvalUnOpEq), kVar(3), kVar(1), kVar(0)),
+						kApps(kConst(EvalEq), kVar(5), kVar(4), kApps(kConst(ExprUnary), kVar(3), kVar(2)), kVar(0))))))))))},
 		},
 	}); err != nil {
 		return err
@@ -2325,6 +2538,30 @@ func registerWitnesses(env *kernel.Env) error {
 	}
 	if err := addEqWitness(env, HeapWriteEq, HeapWriteEqMk, []kernel.Term{heapTy, natTy, valTy}, heapTy,
 		func(a []kernel.Term) kernel.Term { return kApps(kConst(HeapWrite), a[0], a[1], a[2]) }); err != nil {
+		return err
+	}
+	if err := addEqWitness(env, WriteOptLocalEq, WriteOptLocalEqMk, []kernel.Term{heapTy, kOpt(natTy), valTy}, heapTy,
+		func(a []kernel.Term) kernel.Term { return kApps(kConst(WriteOptLocal), a[0], a[1], a[2]) }); err != nil {
+		return err
+	}
+	if err := addEqWitness(env, NatAddEq, NatAddEqMk, []kernel.Term{natTy, natTy}, natTy,
+		func(a []kernel.Term) kernel.Term { return kApps(kConst(NatAdd), a[0], a[1]) }); err != nil {
+		return err
+	}
+	if err := addEqWitness(env, BVToNatEq, BVToNatEqMk, []kernel.Term{bvTy}, natTy,
+		func(a []kernel.Term) kernel.Term { return kernel.App(kConst(BVToNat), a[0]) }); err != nil {
+		return err
+	}
+	if err := env.AddInductive(kernel.InductiveDecl{
+		Name: ZeroValEq,
+		Type: kArrows(tyTy, valTy, tProp),
+		Ctors: []kernel.CtorDecl{{
+			Name: ZeroValEqMk,
+			Type: kPi("t", tyTy, kPi("v", valTy,
+				kernel.Arrow(kEq(lOne, valTy, kernel.App(kConst(ZeroVal), kVar(1)), kVar(0)),
+					kApps(kConst(ZeroValEq), kVar(1), kVar(0))))),
+		}},
+	}); err != nil {
 		return err
 	}
 	if err := addEqWitness(env, MutexLookupEq, MutexLookupEqMk, []kernel.Term{muMapTy, natTy}, kOpt(muTy),
@@ -2516,6 +2753,10 @@ func registerWitnesses(env *kernel.Env) error {
 			kLam("t", natTy, kLam("a", natTy, kLam("o", exprTy, kLam("nw", exprTy, kConst(BoolTrue))))),                         // atomicCAS
 			kLam("id", natTy, kLam("b", stmtTy, kLam("ihb", boolTy, kConst(BoolTrue)))),                                         // label
 			kLam("id", natTy, kConst(BoolTrue)),                                                                                 // branch
+			kLam("c", exprTy, kConst(BoolTrue)),                                                                                 // assert
+			kLam("vs", kList(exprTy), kConst(BoolTrue)),                                                                         // observe
+			kLam("dst", kOpt(natTy), kLam("fid", natTy, kLam("args", kList(exprTy), kConst(BoolTrue)))),                         // call
+			kLam("dst", kOpt(natTy), kLam("b", stmtTy, kLam("ihb", boolTy, kConst(BoolTrue)))),                                  // callRun
 			kVar(0))), nil); err != nil {
 		return err
 	}
@@ -2559,6 +2800,20 @@ func registerWitnesses(env *kernel.Env) error {
 		return err
 	}
 	if err := env.AddInductive(kernel.InductiveDecl{
+		Name: NoExprListGlobalRace,
+		Type: kArrows(accListTy, vcTy, natTy, kList(exprTy), accListTy, tProp),
+		Ctors: []kernel.CtorDecl{
+			{Name: NoExprListGlobalRaceNil, Type: kPi("ps", accListTy, kPi("vc", vcTy, kPi("tid", natTy,
+				kApps(kConst(NoExprListGlobalRace), kVar(2), kVar(1), kVar(0), kNil(exprTy), kVar(2)))))},
+			{Name: NoExprListGlobalRaceCons, Type: kPi("ps", accListTy, kPi("ps1", accListTy, kPi("ps2", accListTy, kPi("vc", vcTy, kPi("tid", natTy, kPi("e", exprTy, kPi("es", kList(exprTy),
+				kernel.Arrow(kApps(kConst(NoExprGlobalRace), kVar(6), kVar(3), kVar(2), kVar(1), kVar(5)),
+					kernel.Arrow(kApps(kConst(NoExprListGlobalRace), kVar(5), kVar(3), kVar(2), kVar(0), kVar(4)),
+						kApps(kConst(NoExprListGlobalRace), kVar(6), kVar(3), kVar(2), kCons(exprTy, kVar(1), kVar(0)), kVar(4)))))))))))},
+		},
+	}); err != nil {
+		return err
+	}
+	if err := env.AddInductive(kernel.InductiveDecl{
 		Name: HasExprGlobalRace,
 		Type: kArrows(accListTy, vcTy, natTy, exprTy, tProp),
 		Ctors: []kernel.CtorDecl{
@@ -2578,6 +2833,20 @@ func registerWitnesses(env *kernel.Env) error {
 			{Name: HasExprGlobalRaceUn, Type: kPi("ps", accListTy, kPi("vc", vcTy, kPi("tid", natTy, kPi("op", kConst(UnOpType), kPi("x", exprTy,
 				kernel.Arrow(kApps(kConst(HasExprGlobalRace), kVar(4), kVar(3), kVar(2), kVar(0)),
 					kApps(kConst(HasExprGlobalRace), kVar(4), kVar(3), kVar(2), kApps(kConst(ExprUnary), kVar(1), kVar(0)))))))))},
+		},
+	}); err != nil {
+		return err
+	}
+	if err := env.AddInductive(kernel.InductiveDecl{
+		Name: HasExprListGlobalRace,
+		Type: kArrows(accListTy, vcTy, natTy, kList(exprTy), tProp),
+		Ctors: []kernel.CtorDecl{
+			{Name: HasExprListGlobalRaceHead, Type: kPi("ps", accListTy, kPi("vc", vcTy, kPi("tid", natTy, kPi("e", exprTy, kPi("es", kList(exprTy),
+				kernel.Arrow(kApps(kConst(HasExprGlobalRace), kVar(4), kVar(3), kVar(2), kVar(1)),
+					kApps(kConst(HasExprListGlobalRace), kVar(4), kVar(3), kVar(2), kCons(exprTy, kVar(1), kVar(0)))))))))},
+			{Name: HasExprListGlobalRaceTail, Type: kPi("ps", accListTy, kPi("vc", vcTy, kPi("tid", natTy, kPi("e", exprTy, kPi("es", kList(exprTy),
+				kernel.Arrow(kApps(kConst(HasExprListGlobalRace), kVar(4), kVar(3), kVar(2), kVar(0)),
+					kApps(kConst(HasExprListGlobalRace), kVar(4), kVar(3), kVar(2), kCons(exprTy, kVar(1), kVar(0)))))))))},
 		},
 	}); err != nil {
 		return err
@@ -2609,6 +2878,9 @@ func registerStepRelations(env *kernel.Env) error {
 	deferTy := kConst(DeferFrameType)
 	deferListTy := kList(deferTy)
 	panicTy := kConst(PanicStateType)
+	valListTy := kList(valTy)
+	frameTy := kConst(CallFrameType)
+	frameListTy := kList(frameTy)
 	locTy := kConst(LocalStateType)
 	gTy := kConst(GlobalStateType)
 	cfgTy := kConst(ConfigType)
@@ -2625,11 +2897,11 @@ func registerStepRelations(env *kernel.Env) error {
 	runCfg := func(s, l, g kernel.Term) kernel.Term {
 		return kApps(kConst(ConfigRunning), s, l, g)
 	}
-	mkLoc := func(h, ds, p, vc kernel.Term) kernel.Term {
-		return kApps(kConst(LocalStateMk), h, ds, p, vc)
+	mkLoc := func(h, ds, p, vc, fs kernel.Term) kernel.Term {
+		return kApps(kConst(LocalStateMk), h, ds, p, vc, fs)
 	}
-	mkG := func(h, ms, cs, av, ps, na kernel.Term) kernel.Term {
-		return kApps(kConst(GlobalStateMk), h, ms, cs, av, ps, na)
+	mkG := func(h, ms, cs, av, ps, na, obs kernel.Term) kernel.Term {
+		return kApps(kConst(GlobalStateMk), h, ms, cs, av, ps, na, obs)
 	}
 	mkAcc := func(tid, addr, kind, tm kernel.Term) kernel.Term {
 		return kApps(kConst(AccessMk), tid, addr, kind, tm)
@@ -2723,8 +2995,8 @@ func registerStepRelations(env *kernel.Env) error {
 		// and checks/records global reads inside rhs via NoExprGlobalRace.
 		{Name: StepAssignLocal, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"rhs", exprTy}, {"v", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
@@ -2733,11 +3005,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(HeapWriteEq), v("lh"), v("id"), v("v"), v("lh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("id"), v("ty")), v("rhs")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
 		})},
 		{Name: StepAssignLocalRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"rhs", exprTy}, {"l", locTy}, {"g", gTy},
@@ -2773,8 +3045,8 @@ func registerStepRelations(env *kernel.Env) error {
 		// stepAssignGlobalOK (records global reads in rhs via NoExprGlobalRace + global write)
 		{Name: StepAssignGlobalOK, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"addr", natTy}, {"ty", tyTy}, {"rhs", exprTy}, {"val", valTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccWrite), v("tm"))
 			return arrows([]kernel.Term{
@@ -2786,11 +3058,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(HeapWriteEq), v("gh"), v("addr"), v("val"), v("gh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprGlobal), v("addr"), v("ty")), v("rhs")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh'"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("psR")), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh'"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("psR")), v("na"), v("obs")))))
 		})},
 		// Fix #7b: stepReadGlobalRace & stepReadGlobalOK (read-before-write detection!).
 		{Name: StepReadGlobalRace, Type: forall([]bnd{
@@ -2807,8 +3079,8 @@ func registerStepRelations(env *kernel.Env) error {
 		})},
 		{Name: StepReadGlobalOK, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"addr", natTy}, {"srcTy", tyTy}, {"val", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccRead), v("tm"))
 			return arrows([]kernel.Term{
@@ -2819,38 +3091,38 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(HeapWriteEq), v("lh"), v("dst"), v("val"), v("lh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kApps(kConst(ExprGlobal), v("addr"), v("srcTy"))),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 		})},
 		// stepIfTrue / stepIfFalse / stepIfExprRace
 		{Name: StepIfTrue, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
 				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
 				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(ValBool), kConst(BoolTrue)))),
 			}, step(v("p"), v("tid"),
-				runCfg(kApps(kConst(StmtIf), v("c"), v("s1"), v("s2")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
-				runCfg(v("s1"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
+				runCfg(kApps(kConst(StmtIf), v("c"), v("s1"), v("s2")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(v("s1"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
 		})},
 		{Name: StepIfFalse, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
 				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
 				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(ValBool), kConst(BoolFalse)))),
 			}, step(v("p"), v("tid"),
-				runCfg(kApps(kConst(StmtIf), v("c"), v("s1"), v("s2")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
-				runCfg(v("s2"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na")))))
+				runCfg(kApps(kConst(StmtIf), v("c"), v("s1"), v("s2")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(v("s2"), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")), mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
 		})},
 		{Name: StepIfExprRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"s1", stmtTy}, {"s2", stmtTy}, {"l", locTy}, {"g", gTy},
@@ -2888,8 +3160,8 @@ func registerStepRelations(env *kernel.Env) error {
 		// SC Atomics with vector-clock acquire/release sync AND plain-first/atomic-second race detection.
 		{Name: StepAtomicLoad, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"val", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"avc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccAtomicRead), v("tm"))
 			return arrows([]kernel.Term{
@@ -2902,11 +3174,11 @@ func registerStepRelations(env *kernel.Env) error {
 				raceW(v("ps"), v("vc'"), acc, kConst(BoolFalse)),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAtomicLoad), v("dst"), v("addr")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 		})},
 		{Name: StepAtomicLoadRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy},
@@ -2925,8 +3197,8 @@ func registerStepRelations(env *kernel.Env) error {
 		})},
 		{Name: StepAtomicStore, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"addr", natTy}, {"ve", exprTy}, {"val", valTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"oldAvc", vcTy}, {"newAvc", vcTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccAtomicWrite), v("tm"))
 			return arrows([]kernel.Term{
@@ -2940,11 +3212,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(VCMapSetEq), v("av"), v("addr"), v("newAvc"), v("av'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAtomicStore), v("addr"), v("ve")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 		})},
 		{Name: StepAtomicStoreRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"addr", natTy}, {"ve", exprTy},
@@ -2962,8 +3234,8 @@ func registerStepRelations(env *kernel.Env) error {
 		{Name: StepAtomicAdd, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"de", exprTy},
 			{"oldV", valTy}, {"dV", valTy}, {"newV", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccAtomicWrite), v("tm"))
 			return arrows([]kernel.Term{
@@ -2980,11 +3252,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(VCMapSetEq), v("av"), v("addr"), v("vc'"), v("av'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAtomicAdd), v("dst"), v("addr"), v("de")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 		})},
 		{Name: StepAtomicAddRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"de", exprTy},
@@ -3004,8 +3276,8 @@ func registerStepRelations(env *kernel.Env) error {
 		{Name: StepAtomicCASOk, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"oe", exprTy}, {"ne", exprTy},
 			{"curV", valTy}, {"oldV", valTy}, {"newV", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"av'", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccAtomicWrite), v("tm"))
 			return arrows([]kernel.Term{
@@ -3023,11 +3295,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(VCMapSetEq), v("av"), v("addr"), v("vc'"), v("av'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAtomicCAS), v("dst"), v("addr"), v("oe"), v("ne")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh'"), v("ms"), v("cs"), v("av'"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 		})},
 		{Name: StepAtomicCASOkRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"oe", exprTy}, {"ne", exprTy},
@@ -3050,8 +3322,8 @@ func registerStepRelations(env *kernel.Env) error {
 		{Name: StepAtomicCASFail, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"oe", exprTy}, {"ne", exprTy},
 			{"curV", valTy}, {"oldV", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"tm", natTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"oldAvc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			acc := mkAcc(v("tid"), v("addr"), kConst(AccAtomicRead), v("tm"))
 			return arrows([]kernel.Term{
@@ -3066,11 +3338,11 @@ func registerStepRelations(env *kernel.Env) error {
 				raceW(v("ps"), v("vc'"), acc, kConst(BoolFalse)),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAtomicCAS), v("dst"), v("addr"), v("oe"), v("ne")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
 		})},
 		{Name: StepAtomicCASFailRace, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"addr", natTy}, {"oe", exprTy}, {"ne", exprTy},
@@ -3093,8 +3365,8 @@ func registerStepRelations(env *kernel.Env) error {
 		// Mutex lock / unlock with release-acquire vector clock sync (Fix #2).
 		{Name: StepMutexLock, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"muE", exprTy}, {"addr", natTy}, {"relVC", vcTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), v("gh"), v("muE"), kSome(valTy, kernel.App(kConst(ValMutex), v("addr")))),
@@ -3104,16 +3376,16 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(MutexWriteEq), v("ms"), v("addr"), kernel.App(kConst(MutexLocked), v("tid")), v("ms'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kernel.App(kConst(StmtLock), v("muE")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs")))))
 		})},
 		{Name: StepMutexUnlock, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"muE", exprTy}, {"addr", natTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"ms'", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), v("gh"), v("muE"), kSome(valTy, kernel.App(kConst(ValMutex), v("addr")))),
@@ -3122,11 +3394,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(MutexWriteEq), v("ms"), v("addr"), kernel.App(kConst(MutexUnlocked), v("vc'")), v("ms'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kernel.App(kConst(StmtUnlock), v("muE")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms'"), v("cs"), v("av"), v("ps"), v("na"), v("obs")))))
 		})},
 		{Name: StepMutexUnlockUB, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"muE", exprTy}, {"addr", natTy}, {"relVC", vcTy}, {"l", locTy}, {"g", gTy},
@@ -3149,8 +3421,8 @@ func registerStepRelations(env *kernel.Env) error {
 		{Name: StepChanSend, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"chE", exprTy}, {"vE", exprTy}, {"addr", natTy}, {"val", valTy},
 			{"cap", natTy}, {"buf", kList(chEntryTy)}, {"closeVC", vcTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			newBuf := kApps(kConst(ListAppend), chEntryTy, v("buf"), kCons(chEntryTy, kPair(valTy, vcTy, v("val"), v("vc'")), kNil(chEntryTy)))
 			return arrows([]kernel.Term{
@@ -3162,11 +3434,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(ChanWriteEq), v("cs"), v("addr"), kApps(kConst(ChanStateMk), v("cap"), kConst(BoolFalse), newBuf, v("closeVC")), v("cs'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtSend), v("chE"), v("vE")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs")))))
 		})},
 		{Name: StepChanSendClosedUB, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"chE", exprTy}, {"vE", exprTy}, {"addr", natTy},
@@ -3180,8 +3452,8 @@ func registerStepRelations(env *kernel.Env) error {
 		{Name: StepChanRecv, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"addr", natTy},
 			{"cap", natTy}, {"closed", boolTy}, {"val", valTy}, {"msgVC", vcTy}, {"rest", kList(chEntryTy)}, {"closeVC", vcTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(ValChan), v("addr")))),
@@ -3192,17 +3464,17 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(ChanWriteEq), v("cs"), v("addr"), kApps(kConst(ChanStateMk), v("cap"), v("closed"), v("rest"), v("closeVC")), v("cs'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kernel.App(kConst(ExprRecv), v("chE"))),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs")))))
 		})},
 		{Name: StepChanRecvClosed, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"chE", exprTy}, {"addr", natTy},
 			{"cap", natTy}, {"closeVC", vcTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vcJ", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(ValChan), v("addr")))),
@@ -3212,17 +3484,17 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(HeapWriteEq), v("lh"), v("dst"), kConst(ValNil), v("lh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kernel.App(kConst(ExprRecv), v("chE"))),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs")))))
 		})},
 		{Name: StepChanClose, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"chE", exprTy}, {"addr", natTy},
 			{"cap", natTy}, {"buf", kList(chEntryTy)}, {"oldCloseVC", vcTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy},
-			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"cs'", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), v("gh"), v("chE"), kSome(valTy, kernel.App(kConst(ValChan), v("addr")))),
@@ -3231,11 +3503,11 @@ func registerStepRelations(env *kernel.Env) error {
 				kApps(kConst(ChanWriteEq), v("cs"), v("addr"), kApps(kConst(ChanStateMk), v("cap"), kConst(BoolTrue), v("buf"), v("vc'")), v("cs'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kernel.App(kConst(StmtClose), v("chE")),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc")),
-					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")),
-					mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na")))))
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs'"), v("av"), v("ps"), v("na"), v("obs")))))
 		})},
 		{Name: StepChanCloseClosedUB, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"chE", exprTy}, {"addr", natTy},
@@ -3280,13 +3552,13 @@ func registerStepRelations(env *kernel.Env) error {
 		// LIFO defer push & faithful execution on return/panic unwinding (Fix #3).
 		{Name: StepDeferPush, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", kList(valTy)},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalLW(v("lh"), kernel.App(kConst(GlobalHeap), v("g")), v("argEs"), kSome(kList(valTy), v("argVs"))),
 			}, step(v("p"), v("tid"),
-				runCfg(kApps(kConst(StmtDefer), v("funcId"), v("argEs")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), v("g")),
-				runCfg(kConst(StmtSkip), mkLoc(v("lh"), kCons(deferTy, kApps(kConst(DeferFrameMk), v("funcId"), v("argVs")), v("ds")), v("pan"), v("vc")), v("g"))))
+				runCfg(kApps(kConst(StmtDefer), v("funcId"), v("argEs")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")), v("g")),
+				runCfg(kConst(StmtSkip), mkLoc(v("lh"), kCons(deferTy, kApps(kConst(DeferFrameMk), v("funcId"), v("argVs")), v("ds")), v("pan"), v("vc"), v("fs")), v("g"))))
 		})},
 		{Name: StepReturnStart, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"re", exprTy}, {"l", locTy}, {"g", gTy},
@@ -3305,16 +3577,16 @@ func registerStepRelations(env *kernel.Env) error {
 		// stepReturnRunDefer resolves funcId in prog, binds args, and EXECUTES fn.body before StmtReturnRun!
 		{Name: StepReturnRunDefer, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"res", optExprTy}, {"funcId", natTy}, {"argVs", kList(valTy)}, {"fn", funcTy}, {"rest", deferListTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"pan", panicTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				kApps(kConst(FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
 				kApps(kConst(BindParamsEq), v("lh"), kernel.App(kConst(FuncParams), v("fn")), v("argVs"), v("lh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kernel.App(kConst(StmtReturnRun), v("res")),
-					mkLoc(v("lh"), kCons(deferTy, kApps(kConst(DeferFrameMk), v("funcId"), v("argVs")), v("rest")), v("pan"), v("vc")), v("g")),
+					mkLoc(v("lh"), kCons(deferTy, kApps(kConst(DeferFrameMk), v("funcId"), v("argVs")), v("rest")), v("pan"), v("vc"), v("fs")), v("g")),
 				runCfg(kApps(kConst(StmtSeq), kernel.App(kConst(FuncBody), v("fn")), kernel.App(kConst(StmtReturnRun), v("res"))),
-					mkLoc(v("lh'"), v("rest"), v("pan"), v("vc")), v("g"))))
+					mkLoc(v("lh'"), v("rest"), v("pan"), v("vc"), v("fs")), v("g"))))
 		})},
 		{Name: StepReturnDone, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"re", exprTy}, {"val", valTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy},
@@ -3322,67 +3594,482 @@ func registerStepRelations(env *kernel.Env) error {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), kernel.App(kConst(GlobalHeap), v("g")), v("re"), kSome(valTy, v("val"))),
 			}, step(v("p"), v("tid"),
-				runCfg(kernel.App(kConst(StmtReturnRun), kSome(exprTy, v("re"))), mkLoc(v("lh"), kNil(deferTy), kConst(PanicNone), v("vc")), v("g")),
+				runCfg(kernel.App(kConst(StmtReturnRun), kSome(exprTy, v("re"))), mkLoc(v("lh"), kNil(deferTy), kConst(PanicNone), v("vc"), kNil(frameTy)), v("g")),
 				kApps(kConst(ConfigReturned), v("val"), v("g"))))
 		})},
 		{Name: StepReturnVoidDone, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return step(v("p"), v("tid"),
-				runCfg(kernel.App(kConst(StmtReturnRun), kNone(exprTy)), mkLoc(v("lh"), kNil(deferTy), kConst(PanicNone), v("vc")), v("g")),
+				runCfg(kernel.App(kConst(StmtReturnRun), kNone(exprTy)), mkLoc(v("lh"), kNil(deferTy), kConst(PanicNone), v("vc"), kNil(frameTy)), v("g")),
 				kApps(kConst(ConfigReturned), kConst(ValNil), v("g")))
 		})},
 		// stepPanic sets panic state and enters StmtPanicRun.
 		{Name: StepPanic, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"val", valTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				evalW(v("lh"), kernel.App(kConst(GlobalHeap), v("g")), v("ve"), kSome(valTy, v("val"))),
 			}, step(v("p"), v("tid"),
-				runCfg(kernel.App(kConst(StmtPanic), v("ve")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")), v("g")),
-				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")), mkLoc(v("lh"), v("ds"), kernel.App(kConst(PanicSome), v("val")), v("vc")), v("g"))))
+				runCfg(kernel.App(kConst(StmtPanic), v("ve")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")), v("g")),
+				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")), mkLoc(v("lh"), v("ds"), kernel.App(kConst(PanicSome), v("val")), v("vc"), v("fs")), v("g"))))
 		})},
 		// stepPanicRunDefer resolves funcId in prog, binds args, and EXECUTES fn.body preserving panic state!
 		{Name: StepPanicRunDefer, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"pv", valTy}, {"funcId", natTy}, {"argVs", kList(valTy)}, {"fn", funcTy}, {"rest", deferListTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				kApps(kConst(FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
 				kApps(kConst(BindParamsEq), v("lh"), kernel.App(kConst(FuncParams), v("fn")), v("argVs"), v("lh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")),
-					mkLoc(v("lh"), kCons(deferTy, kApps(kConst(DeferFrameMk), v("funcId"), v("argVs")), v("rest")), kernel.App(kConst(PanicSome), v("pv")), v("vc")), v("g")),
+					mkLoc(v("lh"), kCons(deferTy, kApps(kConst(DeferFrameMk), v("funcId"), v("argVs")), v("rest")), kernel.App(kConst(PanicSome), v("pv")), v("vc"), v("fs")), v("g")),
 				runCfg(kApps(kConst(StmtSeq), kernel.App(kConst(FuncBody), v("fn")), kernel.App(kConst(StmtPanicRun), v("ve"))),
-					mkLoc(v("lh'"), v("rest"), kernel.App(kConst(PanicSome), v("pv")), v("vc")), v("g"))))
+					mkLoc(v("lh'"), v("rest"), kernel.App(kConst(PanicSome), v("pv")), v("vc"), v("fs")), v("g"))))
 		})},
 		{Name: StepPanicRecovered, Type: forall([]bnd{
-			{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"lh", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"g", gTy},
+			{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"lh", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return step(v("p"), v("tid"),
-				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")), mkLoc(v("lh"), v("ds"), kConst(PanicNone), v("vc")), v("g")),
-				runCfg(kConst(StmtSkip), mkLoc(v("lh"), v("ds"), kConst(PanicNone), v("vc")), v("g")))
+				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")), mkLoc(v("lh"), v("ds"), kConst(PanicNone), v("vc"), v("fs")), v("g")),
+				runCfg(kConst(StmtSkip), mkLoc(v("lh"), v("ds"), kConst(PanicNone), v("vc"), v("fs")), v("g")))
 		})},
 		{Name: StepPanicUncaught, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"ve", exprTy}, {"pv", valTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return step(v("p"), v("tid"),
-				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")), mkLoc(v("lh"), kNil(deferTy), kernel.App(kConst(PanicSome), v("pv")), v("vc")), v("g")),
+				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")), mkLoc(v("lh"), kNil(deferTy), kernel.App(kConst(PanicSome), v("pv")), v("vc"), kNil(frameTy)), v("g")),
 				kApps(kConst(ConfigPanicked), v("pv"), v("g")))
 		})},
 		// Fix #8: generic dstTy in StepRecover.
 		{Name: StepRecover, Type: forall([]bnd{
 			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"pv", valTy},
-			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return arrows([]kernel.Term{
 				kApps(kConst(HeapWriteEq), v("lh"), v("dst"), v("pv"), v("lh'")),
 			}, step(v("p"), v("tid"),
 				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kConst(ExprRecover)),
-					mkLoc(v("lh"), v("ds"), kernel.App(kConst(PanicSome), v("pv")), v("vc")), v("g")),
+					mkLoc(v("lh"), v("ds"), kernel.App(kConst(PanicSome), v("pv")), v("vc"), v("fs")), v("g")),
 				runCfg(kConst(StmtSkip),
-					mkLoc(v("lh'"), v("ds"), kConst(PanicNone), v("vc")), v("g"))))
+					mkLoc(v("lh'"), v("ds"), kConst(PanicNone), v("vc"), v("fs")), v("g"))))
+		})},
+		// StmtDecl: local variable declaration with optional initializer.
+		{Name: StepDeclInit, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"init", exprTy}, {"val", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("init"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("init"), kSome(valTy, v("val"))),
+				kApps(kConst(HeapWriteEq), v("lh"), v("id"), v("val"), v("lh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtDecl), v("id"), v("ty"), kSome(exprTy, v("init"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
+		})},
+		{Name: StepDeclInitRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"init", exprTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("init")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtDecl), v("id"), v("ty"), kSome(exprTy, v("init"))), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepDeclZero, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"id", natTy}, {"ty", tyTy}, {"zv", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"fs", frameListTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(ZeroValEq), v("ty"), v("zv")),
+				kApps(kConst(HeapWriteEq), v("lh"), v("id"), v("zv"), v("lh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtDecl), v("id"), v("ty"), kNone(exprTy)),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")), v("g")),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc"), v("fs")), v("g"))))
+		})},
+		// StmtExpr: pure expression statement (checks global reads for DRF-SC races).
+		{Name: StepExprSkip, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"e", exprTy}, {"val", valTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("e"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("e"), kSome(valTy, v("val"))),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtExpr), v("e")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
+		})},
+		{Name: StepExprRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"e", exprTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("e")),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtExpr), v("e")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		// StmtAssert: true -> StmtSkip, false -> StmtPanic AssertFailedExpr, racing cond -> ConfigUB.
+		{Name: StepAssertTrue, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"c", exprTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(ValBool), kConst(BoolTrue)))),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtAssert), v("c")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
+		})},
+		{Name: StepAssertFalsePanic, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"c", exprTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("c"), v("ps'")),
+				evalW(v("lh"), v("gh"), v("c"), kSome(valTy, kernel.App(kConst(ValBool), kConst(BoolFalse)))),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtAssert), v("c")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kernel.App(kConst(StmtPanic), kConst(AssertFailedExpr)),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
+		})},
+		{Name: StepAssertRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"c", exprTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("c")),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtAssert), v("c")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		// StmtObserve: evaluates vals and appends them to GlobalState.obs.
+		{Name: StepObserve, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"es", kList(exprTy)}, {"vs", valListTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprListGlobalRace), v("ps"), v("vc'"), v("tid"), v("es"), v("ps'")),
+				evalLW(v("lh"), v("gh"), v("es"), kSome(valListTy, v("vs"))),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtObserve), v("es")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), kApps(kConst(ListAppend), valTy, v("obs"), v("vs"))))))
+		})},
+		{Name: StepObserveRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"es", kList(exprTy)}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprListGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("es")),
+			}, step(v("p"), v("tid"),
+				runCfg(kernel.App(kConst(StmtObserve), v("es")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		// StmtCall / StmtCallRun: direct/method calls with explicit CallFrame stack.
+		{Name: StepCall, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", valListTy}, {"fn", funcTy},
+			{"lh", heapTy}, {"calleeH", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"ps'", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			frame := kApps(kConst(CallFrameMk), v("dst"), v("lh"), v("ds"))
+			return arrows([]kernel.Term{
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(NoExprListGlobalRace), v("ps"), v("vc'"), v("tid"), v("argEs"), v("ps'")),
+				kApps(kConst(FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
+				evalLW(v("lh"), v("gh"), v("argEs"), kSome(valListTy, v("argVs"))),
+				kApps(kConst(BindParamsEq), kNil(kProd(natTy, valTy)), kernel.App(kConst(FuncParams), v("fn")), v("argVs"), v("calleeH")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCall), v("dst"), v("funcId"), v("argEs")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), kernel.App(kConst(FuncBody), v("fn"))),
+					mkLoc(v("calleeH"), kNil(deferTy), kConst(PanicNone), v("vc'"), kCons(frameTy, frame, v("fs"))),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps'"), v("na"), v("obs")))))
+		})},
+		{Name: StepCallRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprListGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("argEs")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCall), v("dst"), v("funcId"), v("argEs")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepCallRunStep, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"b", stmtTy}, {"b'", stmtTy},
+			{"l", locTy}, {"l'", locTy}, {"g", gTy}, {"g'", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				step(v("p"), v("tid"), runCfg(v("b"), v("l"), v("g")), runCfg(v("b'"), v("l'"), v("g'"))),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), v("b")), v("l"), v("g")),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), v("b'")), v("l'"), v("g'"))))
+		})},
+		{Name: StepCallRunUB, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"b", stmtTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				step(v("p"), v("tid"), runCfg(v("b"), v("l"), v("g")), kConst(ConfigUB)),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), v("b")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepCallRunReturn, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"re", exprTy}, {"val", valTy},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedLh'", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			frame := kApps(kConst(CallFrameMk), v("dst"), v("savedLh"), v("savedDs"))
+			return arrows([]kernel.Term{
+				evalW(v("calleeH"), kernel.App(kConst(GlobalHeap), v("g")), v("re"), kSome(valTy, v("val"))),
+				kApps(kConst(WriteOptLocalEq), v("savedLh"), v("dst"), v("val"), v("savedLh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), kernel.App(kConst(StmtReturnRun), kSome(exprTy, v("re")))),
+					mkLoc(v("calleeH"), kNil(deferTy), kConst(PanicNone), v("vc"), kCons(frameTy, frame, v("fs"))), v("g")),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("savedLh'"), v("savedDs"), kConst(PanicNone), v("vc"), v("fs")), v("g"))))
+		})},
+		{Name: StepCallRunReturnVoid, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedLh'", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			frame := kApps(kConst(CallFrameMk), v("dst"), v("savedLh"), v("savedDs"))
+			return arrows([]kernel.Term{
+				kApps(kConst(WriteOptLocalEq), v("savedLh"), v("dst"), kConst(ValNil), v("savedLh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), kernel.App(kConst(StmtReturnRun), kNone(exprTy))),
+					mkLoc(v("calleeH"), kNil(deferTy), kConst(PanicNone), v("vc"), kCons(frameTy, frame, v("fs"))), v("g")),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("savedLh'"), v("savedDs"), kConst(PanicNone), v("vc"), v("fs")), v("g"))))
+		})},
+		{Name: StepCallRunSkip, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			frame := kApps(kConst(CallFrameMk), v("dst"), v("savedLh"), v("savedDs"))
+			return step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), kConst(StmtSkip)),
+					mkLoc(v("calleeH"), kNil(deferTy), kConst(PanicNone), v("vc"), kCons(frameTy, frame, v("fs"))), v("g")),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("savedLh"), v("savedDs"), kConst(PanicNone), v("vc"), v("fs")), v("g")))
+		})},
+		{Name: StepCallRunPanic, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", kOpt(natTy)}, {"ve", exprTy}, {"pv", valTy},
+			{"calleeH", heapTy}, {"savedLh", heapTy}, {"savedDs", deferListTy}, {"fs", frameListTy}, {"vc", vcTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			frame := kApps(kConst(CallFrameMk), v("dst"), v("savedLh"), v("savedDs"))
+			return step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtCallRun), v("dst"), kernel.App(kConst(StmtPanicRun), v("ve"))),
+					mkLoc(v("calleeH"), kNil(deferTy), kernel.App(kConst(PanicSome), v("pv")), v("vc"), kCons(frameTy, frame, v("fs"))), v("g")),
+				runCfg(kernel.App(kConst(StmtPanicRun), v("ve")),
+					mkLoc(v("savedLh"), v("savedDs"), kernel.App(kConst(PanicSome), v("pv")), v("vc"), v("fs")), v("g")))
+		})},
+		// Heap-backed struct field read/write with DRF-SC data-race-as-UB checks.
+		{Name: StepReadFieldOK, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"field", natTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(AccRead), v("tm"))
+			return arrows([]kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				kApps(kConst(NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(VCGetEq), v("vc'"), v("tid"), v("tm")),
+				raceW(v("ps"), v("vc'"), acc, kConst(BoolFalse)),
+				kApps(kConst(HeapLookupEq), v("gh"), v("addr"), kSome(valTy, v("val"))),
+				kApps(kConst(HeapWriteEq), v("lh"), v("dst"), v("val"), v("lh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kApps(kConst(ExprSelector), v("base"), v("field"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
+		})},
+		{Name: StepReadFieldRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"field", natTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			vc := kernel.App(kConst(LocalVC), v("l"))
+			return arrows([]kernel.Term{
+				evalW(kernel.App(kConst(LocalLocals), v("l")), kernel.App(kConst(GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				kApps(kConst(NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(AccRead), v("tm")), kConst(BoolTrue)),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kApps(kConst(ExprSelector), v("base"), v("field"))), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepWriteFieldOK, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"field", natTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(AccWrite), v("tm"))
+			return arrows([]kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				kApps(kConst(NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(VCGetEq), v("vc'"), v("tid"), v("tm")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("rhs"), v("psR")),
+				raceW(v("psR"), v("vc'"), acc, kConst(BoolFalse)),
+				evalW(v("lh"), v("gh"), v("rhs"), kSome(valTy, v("val"))),
+				kApps(kConst(HeapWriteEq), v("gh"), v("addr"), v("val"), v("gh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprSelector), v("base"), v("field")), v("rhs")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh'"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("psR")), v("na"), v("obs")))))
+		})},
+		{Name: StepWriteFieldRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"field", natTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			vc := kernel.App(kConst(LocalVC), v("l"))
+			return arrows([]kernel.Term{
+				evalW(kernel.App(kConst(LocalLocals), v("l")), kernel.App(kConst(GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				kApps(kConst(NatAddEq), v("bAddr"), v("field"), v("addr")),
+				kApps(kConst(VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(AccWrite), v("tm")), kConst(BoolTrue)),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprSelector), v("base"), v("field")), v("rhs")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepWriteFieldERace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"field", natTy}, {"rhs", exprTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("rhs")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprSelector), v("base"), v("field")), v("rhs")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		// Heap-backed slice/array index read/write with DRF-SC data-race-as-UB checks.
+		{Name: StepReadIndexOK, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"idxE", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"lh'", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(AccRead), v("tm"))
+			return arrows([]kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				evalW(v("lh"), v("gh"), v("idxE"), kSome(valTy, kApps(kConst(ValInt), v("bv"), v("s")))),
+				kApps(kConst(BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(VCGetEq), v("vc'"), v("tid"), v("tm")),
+				raceW(v("ps"), v("vc'"), acc, kConst(BoolFalse)),
+				kApps(kConst(HeapLookupEq), v("gh"), v("addr"), kSome(valTy, v("val"))),
+				kApps(kConst(HeapWriteEq), v("lh"), v("dst"), v("val"), v("lh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kApps(kConst(ExprIndex), v("base"), v("idxE"))),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh'"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("ps")), v("na"), v("obs")))))
+		})},
+		{Name: StepReadIndexRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"dst", natTy}, {"dstTy", tyTy}, {"base", exprTy}, {"idxE", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			vc := kernel.App(kConst(LocalVC), v("l"))
+			return arrows([]kernel.Term{
+				evalW(kernel.App(kConst(LocalLocals), v("l")), kernel.App(kConst(GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				evalW(kernel.App(kConst(LocalLocals), v("l")), kernel.App(kConst(GlobalHeap), v("g")), v("idxE"), kSome(valTy, kApps(kConst(ValInt), v("bv"), v("s")))),
+				kApps(kConst(BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(AccRead), v("tm")), kConst(BoolTrue)),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIdent), v("dst"), v("dstTy")), kApps(kConst(ExprIndex), v("base"), v("idxE"))), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepWriteIndexOK, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"idxE", exprTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"val", valTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"fs", frameListTy}, {"tm", natTy},
+			{"gh", heapTy}, {"gh'", heapTy}, {"ms", muMapTy}, {"cs", chMapTy}, {"av", vcMapTy}, {"ps", accListTy}, {"psR", accListTy}, {"na", natTy}, {"obs", valListTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			acc := mkAcc(v("tid"), v("addr"), kConst(AccWrite), v("tm"))
+			return arrows([]kernel.Term{
+				evalW(v("lh"), v("gh"), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				evalW(v("lh"), v("gh"), v("idxE"), kSome(valTy, kApps(kConst(ValInt), v("bv"), v("s")))),
+				kApps(kConst(BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(VCTickEq), v("vc"), v("tid"), v("vc'")),
+				kApps(kConst(VCGetEq), v("vc'"), v("tid"), v("tm")),
+				kApps(kConst(NoExprGlobalRace), v("ps"), v("vc'"), v("tid"), v("rhs"), v("psR")),
+				raceW(v("psR"), v("vc'"), acc, kConst(BoolFalse)),
+				evalW(v("lh"), v("gh"), v("rhs"), kSome(valTy, v("val"))),
+				kApps(kConst(HeapWriteEq), v("gh"), v("addr"), v("val"), v("gh'")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIndex), v("base"), v("idxE")), v("rhs")),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")),
+					mkG(v("gh"), v("ms"), v("cs"), v("av"), v("ps"), v("na"), v("obs"))),
+				runCfg(kConst(StmtSkip),
+					mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")),
+					mkG(v("gh'"), v("ms"), v("cs"), v("av"), kCons(accTy, acc, v("psR")), v("na"), v("obs")))))
+		})},
+		{Name: StepWriteIndexRace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"idxE", exprTy}, {"rhs", exprTy},
+			{"bAddr", natTy}, {"bv", kConst(BitVecType)}, {"s", boolTy}, {"idx", natTy}, {"addr", natTy}, {"tm", natTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			vc := kernel.App(kConst(LocalVC), v("l"))
+			return arrows([]kernel.Term{
+				evalW(kernel.App(kConst(LocalLocals), v("l")), kernel.App(kConst(GlobalHeap), v("g")), v("base"), kSome(valTy, kernel.App(kConst(ValPtr), v("bAddr")))),
+				evalW(kernel.App(kConst(LocalLocals), v("l")), kernel.App(kConst(GlobalHeap), v("g")), v("idxE"), kSome(valTy, kApps(kConst(ValInt), v("bv"), v("s")))),
+				kApps(kConst(BVToNatEq), v("bv"), v("idx")),
+				kApps(kConst(NatAddEq), v("bAddr"), v("idx"), v("addr")),
+				kApps(kConst(VCGetEq), vc, v("tid"), v("tm")),
+				raceW(kernel.App(kConst(GlobalPending), v("g")), vc, mkAcc(v("tid"), v("addr"), kConst(AccWrite), v("tm")), kConst(BoolTrue)),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIndex), v("base"), v("idxE")), v("rhs")), v("l"), v("g")),
+				kConst(ConfigUB)))
+		})},
+		{Name: StepWriteIndexERace, Type: forall([]bnd{
+			{"p", progTy}, {"tid", natTy}, {"base", exprTy}, {"idxE", exprTy}, {"rhs", exprTy}, {"l", locTy}, {"g", gTy},
+		}, func(v func(string) kernel.Term) kernel.Term {
+			return arrows([]kernel.Term{
+				kApps(kConst(HasExprGlobalRace), kernel.App(kConst(GlobalPending), v("g")), kernel.App(kConst(LocalVC), v("l")), v("tid"), v("rhs")),
+			}, step(v("p"), v("tid"),
+				runCfg(kApps(kConst(StmtAssign), kApps(kConst(ExprIndex), v("base"), v("idxE")), v("rhs")), v("l"), v("g")),
+				kConst(ConfigUB)))
 		})},
 	}
 
@@ -3469,16 +4156,16 @@ func registerStepRelations(env *kernel.Env) error {
 		// Fix #6b: unbuffered channel rendezvous (cap == 0, closed == false) with HB sync!
 		{Name: SysStepRendezvous, Type: forall([]bnd{
 			{"p", progTy}, {"t1", natTy}, {"s1", stmtTy}, {"s1'", stmtTy}, {"chE1", exprTy}, {"vE", exprTy},
-			{"lh1", heapTy}, {"ds1", deferListTy}, {"pan1", panicTy}, {"vc1", vcTy},
+			{"lh1", heapTy}, {"ds1", deferListTy}, {"pan1", panicTy}, {"vc1", vcTy}, {"fs1", frameListTy},
 			{"t2", natTy}, {"s2", stmtTy}, {"s2'", stmtTy}, {"chE2", exprTy}, {"dst", natTy},
-			{"lh2", heapTy}, {"lh2'", heapTy}, {"ds2", deferListTy}, {"pan2", panicTy}, {"vc2", vcTy},
+			{"lh2", heapTy}, {"lh2'", heapTy}, {"ds2", deferListTy}, {"pan2", panicTy}, {"vc2", vcTy}, {"fs2", frameListTy},
 			{"addr", natTy}, {"val", valTy}, {"closeVC", vcTy}, {"rest", kList(thTy)}, {"g", gTy},
 			{"vc1t", vcTy}, {"vc2t", vcTy}, {"syncVC", vcTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
-			th1 := mkTh(v("t1"), v("s1"), mkLoc(v("lh1"), v("ds1"), v("pan1"), v("vc1")))
-			th2 := mkTh(v("t2"), v("s2"), mkLoc(v("lh2"), v("ds2"), v("pan2"), v("vc2")))
-			th1Next := mkTh(v("t1"), v("s1'"), mkLoc(v("lh1"), v("ds1"), v("pan1"), v("syncVC")))
-			th2Next := mkTh(v("t2"), v("s2'"), mkLoc(v("lh2'"), v("ds2"), v("pan2"), v("syncVC")))
+			th1 := mkTh(v("t1"), v("s1"), mkLoc(v("lh1"), v("ds1"), v("pan1"), v("vc1"), v("fs1")))
+			th2 := mkTh(v("t2"), v("s2"), mkLoc(v("lh2"), v("ds2"), v("pan2"), v("vc2"), v("fs2")))
+			th1Next := mkTh(v("t1"), v("s1'"), mkLoc(v("lh1"), v("ds1"), v("pan1"), v("syncVC"), v("fs1")))
+			th2Next := mkTh(v("t2"), v("s2'"), mkLoc(v("lh2'"), v("ds2"), v("pan2"), v("syncVC"), v("fs2")))
 			return arrows([]kernel.Term{
 				kApps(kConst(SendMatch), v("s1"), v("chE1"), v("vE"), v("s1'")),
 				kApps(kConst(RecvMatch), v("s2"), v("chE2"), v("dst"), v("s2'")),
@@ -3501,12 +4188,12 @@ func registerStepRelations(env *kernel.Env) error {
 			{"p", progTy}, {"before", kList(thTy)}, {"after", kList(thTy)},
 			{"tid", natTy}, {"newTid", natTy}, {"funcId", natTy}, {"argEs", kList(exprTy)}, {"argVs", kList(valTy)},
 			{"fn", funcTy}, {"newH", heapTy},
-			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"g", gTy},
+			{"lh", heapTy}, {"ds", deferListTy}, {"pan", panicTy}, {"vc", vcTy}, {"vc'", vcTy}, {"childVC", vcTy}, {"fs", frameListTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
-			parent := mkTh(v("tid"), kApps(kConst(StmtGo), v("funcId"), v("argEs")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc")))
+			parent := mkTh(v("tid"), kApps(kConst(StmtGo), v("funcId"), v("argEs")), mkLoc(v("lh"), v("ds"), v("pan"), v("vc"), v("fs")))
 			allBefore := split(v("before"), parent, v("after"))
-			parentNext := mkTh(v("tid"), kConst(StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'")))
-			child := mkTh(v("newTid"), kernel.App(kConst(FuncBody), v("fn")), mkLoc(v("newH"), kNil(deferTy), kConst(PanicNone), v("childVC")))
+			parentNext := mkTh(v("tid"), kConst(StmtSkip), mkLoc(v("lh"), v("ds"), v("pan"), v("vc'"), v("fs")))
+			child := mkTh(v("newTid"), kernel.App(kConst(FuncBody), v("fn")), mkLoc(v("newH"), kNil(deferTy), kConst(PanicNone), v("childVC"), kNil(frameTy)))
 			return arrows([]kernel.Term{
 				kApps(kConst(FuncLookupEq), v("p"), v("funcId"), kSome(funcTy, v("fn"))),
 				evalLW(v("lh"), kernel.App(kConst(GlobalHeap), v("g")), v("argEs"), kSome(kList(valTy), v("argVs"))),
@@ -3524,7 +4211,7 @@ func registerStepRelations(env *kernel.Env) error {
 			{"tid", natTy}, {"lh", heapTy}, {"vc", vcTy}, {"g", gTy},
 		}, func(v func(string) kernel.Term) kernel.Term {
 			return kApps(kConst(SysStep), v("p"),
-				sysRun(split(v("before"), mkTh(v("tid"), kConst(StmtSkip), mkLoc(v("lh"), kNil(deferTy), kConst(PanicNone), v("vc"))), v("after")), v("g")),
+				sysRun(split(v("before"), mkTh(v("tid"), kConst(StmtSkip), mkLoc(v("lh"), kNil(deferTy), kConst(PanicNone), v("vc"), kNil(frameTy))), v("after")), v("g")),
 				sysRun(kApps(kConst(ListAppend), thTy, v("before"), v("after")), v("g")))
 		})},
 		{Name: SysStepDoneReturned, Type: forall([]bnd{
@@ -4031,6 +4718,14 @@ func (e *embedder) embedStmt(st coreir.Stmt) kernel.Term {
 		if len(st.Rhs) > 0 {
 			rhs = st.Rhs[0]
 		}
+		if rhs.Kind == coreir.ExprCall && rhs.CallKind == coreir.CallDirect && rhs.CalleeSym != "" && lhs.Kind == coreir.ExprIdent && !e.isGlobal(&lhs) {
+			dst := e.intern(firstNonEmpty(lhs.Sym, lhs.Name))
+			args := make([]kernel.Term, len(rhs.Args))
+			for i := range rhs.Args {
+				args[i] = e.embedExpr(&rhs.Args[i])
+			}
+			return kApps(kConst(StmtCall), kSome(kConst(NatType), kNat(dst)), kNat(e.intern(rhs.CalleeSym)), embedList(kConst(ExprType), args))
+		}
 		return kApps(kConst(StmtAssign), e.embedExpr(&lhs), e.embedExpr(&rhs))
 	case coreir.StmtAssignOp:
 		// Fix #5: lower target op= value as target = target op value.
@@ -4045,6 +4740,13 @@ func (e *embedder) embedStmt(st coreir.Stmt) kernel.Term {
 			}
 			if st.Expr.CallKind == coreir.CallMutexUnlock && len(st.Expr.Args) > 0 {
 				return kernel.App(kConst(StmtUnlock), e.embedExpr(&st.Expr.Args[0]))
+			}
+			if st.Expr.CallKind == coreir.CallDirect && st.Expr.CalleeSym != "" {
+				args := make([]kernel.Term, len(st.Expr.Args))
+				for i := range st.Expr.Args {
+					args[i] = e.embedExpr(&st.Expr.Args[i])
+				}
+				return kApps(kConst(StmtCall), kNone(kConst(NatType)), kNat(e.intern(st.Expr.CalleeSym)), embedList(kConst(ExprType), args))
 			}
 		}
 		return kernel.App(kConst(StmtExpr), e.embedExpr(st.Expr))
