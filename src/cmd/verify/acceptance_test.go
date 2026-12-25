@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"cmd/internal/verifyir"
 	"cmd/verify/internal/coreir"
@@ -1032,3 +1033,232 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 		})
 	}
 }
+
+func copyAcceptancePkg(t *testing.T, root, pkg string) string {
+	t.Helper()
+	tmpMod := t.TempDir()
+	dstPkg := filepath.Join(tmpMod, pkg)
+	copyDir(t, filepath.Join(root, pkg), dstPkg)
+
+	// Rewrite relative replace directive in go.mod to the absolute misc/go-verify path.
+	modBytes, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read acceptance go.mod: %v", err)
+	}
+	absMisc := miscGoVerifyDir(t)
+	var lines []string
+	rewrote := false
+	for _, line := range strings.Split(string(modBytes), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "replace github.com/mtaufen/go-verify =>") {
+			lines = append(lines, "replace github.com/mtaufen/go-verify => "+absMisc)
+			rewrote = true
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if !rewrote {
+		t.Fatalf("did not find replace directive for github.com/mtaufen/go-verify in %s/go.mod", root)
+	}
+	if err := os.WriteFile(filepath.Join(tmpMod, "go.mod"), []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		t.Fatalf("write temp go.mod: %v", err)
+	}
+
+	if sumBytes, err := os.ReadFile(filepath.Join(root, "go.sum")); err == nil {
+		if err := os.WriteFile(filepath.Join(tmpMod, "go.sum"), sumBytes, 0o644); err != nil {
+			t.Fatalf("write temp go.sum: %v", err)
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("read acceptance go.sum: %v", err)
+	}
+
+	return dstPkg
+}
+
+func truncateForLog(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	half := max / 2
+	return s[:half] + " ... [truncated] ... " + s[len(s)-half:]
+}
+
+func assertProofRejected(t *testing.T, mode string, raw []byte) {
+	t.Helper()
+	outStr := string(raw)
+	for _, bad := range []string{
+		"syntax error",
+		"expected declaration",
+		"expected '",
+		"parse ",
+		"undefined:",
+		"cannot use ",
+		"missing return",
+		"declared and not used",
+		"go.mod file not found",
+		"no required module provides package",
+		"cannot find package",
+	} {
+		if strings.Contains(strings.ToLower(outStr), strings.ToLower(bad)) {
+			t.Fatalf("%s failed with Go/module error (%q) instead of proof rejection:\n%s", mode, bad, truncateForLog(outStr, 1000))
+		}
+	}
+
+	// Check if cmd/verify emitted structured JSON result.
+	for _, line := range strings.Split(strings.TrimSpace(outStr), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
+			var res result
+			if err := json.Unmarshal([]byte(line), &res); err == nil && res.PkgPath != "" {
+				if res.Status != "failed" || len(res.Diagnostics) == 0 {
+					t.Fatalf("%s JSON result did not indicate failed diagnostic: %+v\nraw:\n%s", mode, res, truncateForLog(outStr, 1000))
+				}
+				d := res.Diagnostics[0]
+				t.Logf("%s rejected: kind=%q msg=%q (len=%d)", mode, d.Kind, truncateForLog(d.Message, 320), len(d.Message))
+				msgLower := strings.ToLower(d.Message)
+				if !strings.Contains(msgLower, "proof") &&
+					!strings.Contains(msgLower, "theorem") &&
+					!strings.Contains(msgLower, "cert") &&
+					!strings.Contains(msgLower, "kernel") &&
+					!strings.Contains(msgLower, "type") &&
+					!strings.Contains(msgLower, "mismatch") &&
+					!strings.Contains(msgLower, "expect") &&
+					!strings.Contains(msgLower, "proposition") &&
+					!strings.Contains(msgLower, "obligation") &&
+					!strings.Contains(msgLower, "verify") {
+					t.Fatalf("%s diagnostic does not look like proof/kernel/cert rejection: kind=%q msg=%q", mode, d.Kind, truncateForLog(d.Message, 500))
+				}
+				return
+			}
+		}
+	}
+
+	// If no JSON line was emitted (e.g., -gen-certs driver rejected before verification),
+	// confirm output reflects proof/cert/kernel failure rather than a toolchain error.
+	t.Logf("%s rejected (non-JSON, len=%d): %s", mode, len(outStr), truncateForLog(strings.TrimSpace(outStr), 400))
+	lower := strings.ToLower(outStr)
+	if !strings.Contains(lower, "gen-certs") &&
+		!strings.Contains(lower, "proof") &&
+		!strings.Contains(lower, "theorem") &&
+		!strings.Contains(lower, "cert") &&
+		!strings.Contains(lower, "kernel") &&
+		!strings.Contains(lower, "mismatch") &&
+		!strings.Contains(lower, "fail") {
+		t.Fatalf("%s failure does not look like proof/kernel/cert rejection:\n%s", mode, truncateForLog(outStr, 1000))
+	}
+}
+
+func TestAcceptanceBugInjectionRejected(t *testing.T) {
+	goBin := repoGoBin(t)
+	root := acceptanceRoot(t)
+
+	cases := []struct {
+		name string
+		pkg  string
+		file string
+		old  string
+		new  string
+	}{
+		{
+			name: "ringbuf_missing_lock",
+			pkg:  "ringbuf",
+			file: "ringbuf.go",
+			old: `func (r *RingBuf) Push(v int) bool {
+	r.mu.Lock()
+	if r.count == len(r.buf) {
+		r.mu.Unlock()
+		return false
+	}
+	r.buf[r.tail] = v
+	r.tail = (r.tail + 1) % len(r.buf)
+	r.count++
+	r.mu.Unlock()
+	return true
+}`,
+			new: `func (r *RingBuf) Push(v int) bool {
+	if r.count == len(r.buf) {
+		return false
+	}
+	r.buf[r.tail] = v
+	r.tail = (r.tail + 1) % len(r.buf)
+	r.count++
+	return true
+}`,
+		},
+		{
+			name: "tenant_secret_leak",
+			pkg:  "tenant",
+			file: "tenant.go",
+			old: `	if rec.TenantID != req.CallerTenant {
+		return Response{Allowed: false, PublicLen: 0, Value: 0}
+	}`,
+			new: `	if rec.TenantID != req.CallerTenant {
+		return Response{Allowed: false, PublicLen: 0, Value: rec.Secret}
+	}`,
+		},
+		{
+			name: "pipeline_missing_close",
+			pkg:  "pipeline",
+			file: "pipeline.go",
+			old: "\t\tclose(ch)\n",
+			new: "",
+		},
+		{
+			name: "kvmap_wrong_value",
+			pkg:  "kvmap",
+			file: "kvmap.go",
+			old: `	m.entries[slot] = Entry{Key: k, Val: v, Used: true}
+	m.mu.Unlock()`,
+			new: `	m.entries[slot] = Entry{Key: k, Val: v + 1, Used: true}
+	m.mu.Unlock()`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpPkg := copyAcceptancePkg(t, root, tc.pkg)
+
+			targetPath := filepath.Join(tmpPkg, tc.file)
+			data, err := os.ReadFile(targetPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", targetPath, err)
+			}
+			src := string(data)
+			if cnt := strings.Count(src, tc.old); cnt != 1 {
+				t.Fatalf("expected exactly 1 occurrence of mutation target in %s, found %d", tc.file, cnt)
+			}
+			mutated := strings.Replace(src, tc.old, tc.new, 1)
+			if mutated == src {
+				t.Fatalf("mutation did not change %s", tc.file)
+			}
+			if err := os.WriteFile(targetPath, []byte(mutated), 0o644); err != nil {
+				t.Fatalf("write mutated %s: %v", targetPath, err)
+			}
+
+			// Sanity check: the mutated production package must still be valid Go.
+			if buildOut, err := runGo(t, tmpPkg, goBin, nil, "build", "."); err != nil {
+				t.Fatalf("mutated %s failed to compile as standard Go (not a valid bug injection): %v\n%s", tc.pkg, err, buildOut)
+			}
+
+			// 1. CI mode (stale .vcert, no -gen-certs) must reject the mutated code.
+			t0 := time.Now()
+			outCI, errCI := runGo(t, tmpPkg, goBin, nil, "verify", "-mode=prove", "-assume-lock=verify.assumptions.lock", "-json", ".")
+			durCI := time.Since(t0)
+			if errCI == nil {
+				t.Fatalf("CI mode unexpectedly PASSED on injected bug %s (%v):\n%s", tc.name, durCI, outCI)
+			}
+			t.Logf("CI mode failed as expected in %s", durCI.Round(time.Millisecond))
+			assertProofRejected(t, "CI mode", outCI)
+
+			// 2. -gen-certs mode must also reject the mutated code.
+			t1 := time.Now()
+			outGen, errGen := runGo(t, tmpPkg, goBin, nil, "verify", "-mode=prove", "-gen-certs", "-json", ".")
+			durGen := time.Since(t1)
+			if errGen == nil {
+				t.Fatalf("-gen-certs mode unexpectedly PASSED on injected bug %s (%v):\n%s", tc.name, durGen, outGen)
+			}
+			t.Logf("-gen-certs mode failed as expected in %s", durGen.Round(time.Millisecond))
+			assertProofRejected(t, "-gen-certs mode", outGen)
+		})
+	}
+}
+
