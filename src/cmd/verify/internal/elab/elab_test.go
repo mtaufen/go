@@ -168,6 +168,19 @@ func TestElaborateSpecsHelpersAndRungs(t *testing.T) {
 					},
 				},
 			},
+			"example.com/demo.VerifyEventually.func1": {
+				Sym:       "example.com/demo.VerifyEventually.func1",
+				Name:      "func1",
+				IsClosure: true,
+			},
+			"example.com/demo.impl": {
+				Sym:  "example.com/demo.impl",
+				Name: "impl",
+			},
+			"example.com/demo.model": {
+				Sym:  "example.com/demo.model",
+				Name: "model",
+			},
 			"example.com/demo.VerifyRefines": {
 				Sym:    "example.com/demo.VerifyRefines",
 				Name:   "VerifyRefines",
@@ -609,6 +622,14 @@ func TestMultiObligationSiblingTrap8AndTCB(t *testing.T) {
 						}(),
 					},
 				},
+			},
+			"example.com/multi.s": {
+				Sym:  "example.com/multi.s",
+				Name: "s",
+			},
+			"example.com/multi.ni": {
+				Sym:  "example.com/multi.ni",
+				Name: "ni",
 			},
 		},
 	}
@@ -1497,5 +1518,323 @@ func TestWorkloadEmbeddingAssertObserveDeclassify(t *testing.T) {
 		t.Fatalf("VerifyRefines prop failed kernel type-check: %v", err)
 	}
 }
+
+func TestTask13ReviewRound1Fixes(t *testing.T) {
+	env, err := DefaultLogicEnv()
+	if err != nil {
+		t.Fatalf("DefaultLogicEnv: %v", err)
+	}
+
+	// 1. Unresolved impl workload and unresolved Refines model workload MUST error (never silent StmtSkip).
+	t.Run("unresolved impl workload errors", func(t *testing.T) {
+		prog := &coreir.Program{
+			PkgPath: "example.com/unres",
+			PtrSize: 8,
+			Funcs: map[string]*coreir.Func{
+				"example.com/unres.VerifyMissing": {
+					Sym:    "example.com/unres.VerifyMissing",
+					Name:   "VerifyMissing",
+					Params: verifyVParams(),
+					Body: []coreir.Stmt{
+						{
+							Kind: coreir.StmtExpr,
+							Expr: func() *coreir.Expr {
+								c := vCall("Safety", pkgCall("Sequential"), closureExpr("example.com/unres.doesNotExist"))
+								return &c
+							}(),
+						},
+					},
+				},
+			},
+		}
+		if _, _, err := ElaborateProgram(prog, nil); err == nil || !strings.Contains(err.Error(), "unresolved workload") {
+			t.Fatalf("expected unresolved workload error, got: %v", err)
+		}
+	})
+
+	t.Run("unresolved model workload errors", func(t *testing.T) {
+		prog := &coreir.Program{
+			PkgPath: "example.com/unresm",
+			PtrSize: 8,
+			Funcs: map[string]*coreir.Func{
+				"example.com/unresm.impl": {Sym: "example.com/unresm.impl", Name: "impl"},
+				"example.com/unresm.VerifyRefMissing": {
+					Sym:    "example.com/unresm.VerifyRefMissing",
+					Name:   "VerifyRefMissing",
+					Params: verifyVParams(),
+					Body: []coreir.Stmt{
+						{
+							Kind: coreir.StmtExpr,
+							Expr: func() *coreir.Expr {
+								c := vCall("Refines", pkgCall("Sequential"), closureExpr("example.com/unresm.impl"), closureExpr("example.com/unresm.missingModel"))
+								return &c
+							}(),
+						},
+					},
+				},
+			},
+		}
+		if _, _, err := ElaborateProgram(prog, nil); err == nil || !strings.Contains(err.Error(), "unresolved workload") {
+			t.Fatalf("expected unresolved model workload error, got: %v", err)
+		}
+	})
+
+	// 2. Non-vacuous Rung3HyperRefines / Rung123KSafety:
+	//    When tri emits obs=[Val.bool true] and diverges (never terminates),
+	//    a constant stuttering model trace trs _ := InitSysConfig pTerm modelId (obs=[])
+	//    MUST NOT satisfy kOneSideAgree tri trs (disprovable in the kernel!).
+	//    Also, a panicking or UB tri MUST NOT satisfy kOneSideAgree tri trs!
+	t.Run("stuttering model trace cannot match diverging impl observation", func(t *testing.T) {
+		natTy := kernel.Const(opsem.NatType)
+		valTy := kernel.Const(opsem.ValType)
+		valListTy := kernel.App(kernel.Const(opsem.ListType), valTy)
+		gTy := kernel.Const(opsem.GlobalStateType)
+		sysCfgTy := kernel.Const(opsem.SysConfigType)
+		lOne := kernel.Succ(kernel.Zero())
+
+		nilVal := kernel.App(kernel.Const(opsem.ListNil), valTy)
+		oneObs := kApps(kernel.Const(opsem.ListCons), valTy, kernel.App(kernel.Const(opsem.ValBool), kernel.Const(opsem.BoolTrue)), nilVal)
+		mkG := func(obs kernel.Term) kernel.Term {
+			return kApps(kernel.Const(opsem.GlobalStateMk),
+				kernel.App(kernel.Const(opsem.ListNil), kApps(kernel.Const(opsem.ProdType), natTy, valTy)),
+				kernel.App(kernel.Const(opsem.ListNil), kApps(kernel.Const(opsem.ProdType), natTy, kernel.Const(opsem.MutexStateType))),
+				kernel.App(kernel.Const(opsem.ListNil), kApps(kernel.Const(opsem.ProdType), natTy, kernel.Const(opsem.ChanStateType))),
+				kernel.App(kernel.Const(opsem.ListNil), kApps(kernel.Const(opsem.ProdType), natTy, kernel.Const(opsem.VClockType))),
+				kernel.App(kernel.Const(opsem.ListNil), kernel.Const(opsem.AccessType)),
+				kernel.Const(opsem.NatZero),
+				obs,
+			)
+		}
+		mkRun := func(obs kernel.Term) kernel.Term {
+			return kernel.App(kernel.Const(opsem.SysConfigRunning),
+				kApps(kernel.Const(opsem.SysStateMk),
+					kernel.App(kernel.Const(opsem.ListNil), kernel.Const(opsem.ThreadStateType)),
+					mkG(obs),
+				),
+			)
+		}
+		tri := kernel.Lam("_", natTy, mkRun(oneObs))
+		trs := kernel.Lam("_", natTy, mkRun(nilVal))
+		agree := kOneSideAgree(tri, trs)
+
+		// Extract obsMatch at n=0: ∃ m, [true] = []. Discriminate List.cons vs List.nil -> False!
+		listDiscMotive := kernel.Lam("xs", valListTy,
+			kApps(kernel.Const(opsem.ListRec, lOne),
+				valTy,
+				kernel.Lam("_", valListTy, kernel.Prop()),
+				kernel.Const(opsem.FalseType),
+				kernel.Lam("_", valTy, kernel.Lam("_", valListTy, kernel.Lam("_", kernel.Prop(), kernel.Const(opsem.TrueType)))),
+				kernel.Var(0),
+			),
+		)
+		andRight := func(a, b, p kernel.Term) kernel.Term {
+			return kApps(kernel.Const(opsem.AndRec, kernel.Zero()), a, b, kernel.Lam("_", kAnd(a, b), b), kernel.Lam("_", a, kernel.Lam("hb", b, kernel.Var(0))), p)
+		}
+		andLeft := func(a, b, p kernel.Term) kernel.Term {
+			return kApps(kernel.Const(opsem.AndRec, kernel.Zero()), a, b, kernel.Lam("_", kAnd(a, b), a), kernel.Lam("ha", a, kernel.Lam("_", b, kernel.Var(1))), p)
+		}
+
+		noUBTy := kNot(kEq(sysCfgTy, mkRun(oneObs), kernel.Const(opsem.SysConfigUB)))
+		noPanTy := kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, mkRun(oneObs), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0))))))
+		obsMTy := kExists(natTy, kernel.Lam("m", natTy, kEq(valListTy, kSysConfigObs(mkRun(oneObs)), kSysConfigObs(mkRun(nilVal)))))
+		termMTy := kernel.Pi("gA", gTy, kernel.Arrow(
+			kEq(sysCfgTy, mkRun(oneObs), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+			kExists(natTy, kernel.Lam("m", natTy, kExists(gTy, kernel.Lam("gB", gTy,
+				kAnd(
+					kEq(sysCfgTy, mkRun(nilVal), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+					kEq(valListTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(2)), kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+				),
+			)))),
+		))
+
+		hAt0 := kernel.Lam("h", agree, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)))
+		step1 := kernel.Lam("h", agree, andRight(noUBTy, kAnd(noPanTy, kAnd(obsMTy, termMTy)), kernel.App(hAt0, kernel.Var(0))))
+		step2 := kernel.Lam("h", agree, andRight(noPanTy, kAnd(obsMTy, termMTy), kernel.App(step1, kernel.Var(0))))
+		obsH := kernel.Lam("h", agree, andLeft(obsMTy, termMTy, kernel.App(step2, kernel.Var(0))))
+
+		disproof := kernel.Lam("h", agree,
+			kApps(kernel.Const(opsem.ExistsRec, lOne),
+				natTy,
+				kernel.Lam("m", natTy, kEq(valListTy, kSysConfigObs(mkRun(oneObs)), kSysConfigObs(mkRun(nilVal)))),
+				kernel.Lam("_", obsMTy, kernel.Const(opsem.FalseType)),
+				kernel.Lam("m", natTy, kernel.Lam("heq", kEq(valListTy, kSysConfigObs(mkRun(oneObs)), kSysConfigObs(mkRun(nilVal))),
+					kApps(kernel.Const("Eq.rec", lOne, kernel.Zero()),
+						valListTy,
+						oneObs,
+						kernel.Lam("xs", valListTy, kernel.Lam("_", kEq(valListTy, oneObs, kernel.Var(0)), kernel.App(listDiscMotive, kernel.Var(1)))),
+						kernel.Const(opsem.TrueIntro),
+						nilVal,
+						kernel.Var(0),
+					),
+				)),
+				kernel.App(obsH, kernel.Var(0)),
+			),
+		)
+		if _, err := env.Prove("_disprove_vacuous_refines", kernel.Arrow(agree, kernel.Const(opsem.FalseType)), disproof); err != nil {
+			t.Fatalf("stuttering model trace must NOT satisfy kOneSideAgree for diverging obs=[true], got: %v", err)
+		}
+
+		// Also verify a panicking trace cannot satisfy kOneSideAgree.
+		panicCfg := kApps(kernel.Const(opsem.SysConfigPanicked), kernel.App(kernel.Const(opsem.ValBool), kernel.Const(opsem.BoolFalse)), mkG(nilVal))
+		triPanic := kernel.Lam("_", natTy, panicCfg)
+		agreePanic := kOneSideAgree(triPanic, trs)
+		pNoUBTy := kNot(kEq(sysCfgTy, panicCfg, kernel.Const(opsem.SysConfigUB)))
+		pNoPanTy := kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, panicCfg, kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0))))))
+		pRestTy := kAnd(
+			kExists(natTy, kernel.Lam("m", natTy, kEq(valListTy, kSysConfigObs(panicCfg), kSysConfigObs(mkRun(nilVal))))),
+			kernel.Pi("gA", gTy, kernel.Arrow(
+				kEq(sysCfgTy, panicCfg, kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+				kExists(natTy, kernel.Lam("m", natTy, kExists(gTy, kernel.Lam("gB", gTy,
+					kAnd(
+						kEq(sysCfgTy, mkRun(nilVal), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+						kEq(valListTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(2)), kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+					),
+				)))),
+			)),
+		)
+		disproofPanic := kernel.Lam("h", agreePanic,
+			kApps(
+				andLeft(pNoPanTy, pRestTy, andRight(pNoUBTy, kAnd(pNoPanTy, pRestTy), kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero)))),
+				kernel.App(kernel.Const(opsem.ValBool), kernel.Const(opsem.BoolFalse)),
+				mkG(nilVal),
+				kApps(kernel.Const("Eq.refl", lOne), sysCfgTy, panicCfg),
+			),
+		)
+		if _, err := env.Prove("_disprove_panic_refines", kernel.Arrow(agreePanic, kernel.Const(opsem.FalseType)), disproofPanic); err != nil {
+			t.Fatalf("panicking impl trace must NOT satisfy kOneSideAgree, got: %v", err)
+		}
+
+		// And verify a UB trace cannot satisfy kOneSideAgree (or kTraceObsAgree).
+		triUB := kernel.Lam("_", natTy, kernel.Const(opsem.SysConfigUB))
+		agreeUB := kOneSideAgree(triUB, trs)
+		uNoUBTy := kNot(kEq(sysCfgTy, kernel.Const(opsem.SysConfigUB), kernel.Const(opsem.SysConfigUB)))
+		uRestTy := kAnd(
+			kernel.Pi("pv", valTy, kernel.Pi("g", gTy, kNot(kEq(sysCfgTy, kernel.Const(opsem.SysConfigUB), kApps(kernel.Const(opsem.SysConfigPanicked), kernel.Var(1), kernel.Var(0)))))),
+			kAnd(
+				kExists(natTy, kernel.Lam("m", natTy, kEq(valListTy, kSysConfigObs(kernel.Const(opsem.SysConfigUB)), kSysConfigObs(mkRun(nilVal))))),
+				kernel.Pi("gA", gTy, kernel.Arrow(
+					kEq(sysCfgTy, kernel.Const(opsem.SysConfigUB), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+					kExists(natTy, kernel.Lam("m", natTy, kExists(gTy, kernel.Lam("gB", gTy,
+						kAnd(
+							kEq(sysCfgTy, mkRun(nilVal), kernel.App(kernel.Const(opsem.SysConfigTerminated), kernel.Var(0))),
+							kEq(valListTy, kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(2)), kernel.App(kernel.Const(opsem.GlobalObs), kernel.Var(0))),
+						),
+					)))),
+				)),
+			),
+		)
+		disproofUB := kernel.Lam("h", agreeUB,
+			kernel.App(
+				andLeft(uNoUBTy, uRestTy, kernel.App(kernel.Var(0), kernel.Const(opsem.NatZero))),
+				kApps(kernel.Const("Eq.refl", lOne), sysCfgTy, kernel.Const(opsem.SysConfigUB)),
+			),
+		)
+		if _, err := env.Prove("_disprove_ub_refines", kernel.Arrow(agreeUB, kernel.Const(opsem.FalseType)), disproofUB); err != nil {
+			t.Fatalf("UB impl trace must NOT satisfy kOneSideAgree, got: %v", err)
+		}
+
+		// Verify kTraceObsAgree is symmetric and rejects unequal obs (in reverse direction too).
+		symAgree := kTraceObsAgree(trs, tri)
+		if err := env.AddDef("_check_sym_agree", kernel.Prop(), symAgree, nil); err != nil {
+			t.Fatalf("kTraceObsAgree failed kernel type-check: %v", err)
+		}
+		disproofSym := kernel.Lam("h", symAgree,
+			kernel.App(disproof, andRight(kOneSideAgree(trs, tri), agree, kernel.Var(0))),
+		)
+		if _, err := env.Prove("_disprove_sym_ksafety", kernel.Arrow(symAgree, kernel.Const(opsem.FalseType)), disproofSym); err != nil {
+			t.Fatalf("kTraceObsAgree must reject asymmetric observation mismatch, got: %v", err)
+		}
+	})
+
+	// 3. Rung3Liveness Sequential defaults to WeakFair; explicit Concurrent(NoFairness) stays NoFairness.
+	t.Run("Sequential liveness defaults to WeakFair", func(t *testing.T) {
+		prog := &coreir.Program{
+			PkgPath: "example.com/seq",
+			PtrSize: 8,
+			Funcs: map[string]*coreir.Func{
+				"example.com/seq.VerifySeqLive": {
+					Sym:    "example.com/seq.VerifySeqLive",
+					Name:   "VerifySeqLive",
+					Params: verifyVParams(),
+					Body: []coreir.Stmt{
+						{
+							Kind: coreir.StmtExpr,
+							Expr: func() *coreir.Expr {
+								c := vCall("Eventually", pkgCall("Sequential"), closureExpr("example.com/seq.wl"))
+								return &c
+							}(),
+						},
+					},
+				},
+				"example.com/seq.wl": {Sym: "example.com/seq.wl", Name: "wl"},
+			},
+		}
+		_, specs, err := ElaborateProgram(prog, nil)
+		if err != nil {
+			t.Fatalf("ElaborateProgram: %v", err)
+		}
+		if len(specs) != 1 || specs[0].Fairness != "WeakFair" {
+			t.Fatalf("Sequential liveness Fairness = %+v, want WeakFair", specs)
+		}
+		if !strings.Contains(specs[0].Prop.String(), opsem.FairnessWeak) {
+			t.Fatalf("Sequential liveness Prop must use %s, got: %s", opsem.FairnessWeak, specs[0].Prop)
+		}
+	})
+
+	// 4. Non-closure helper containing r.Assert/r.Observe is rewritten cleanly with zero dangling markers.
+	t.Run("non-closure helper Run calls rewritten", func(t *testing.T) {
+		aCall := runCall("Assert", coreir.Expr{Kind: coreir.ExprLit, Lit: &coreir.LitVal{Kind: coreir.LitBool, Bool: true}, Type: coreir.Type{Kind: coreir.TypeBool}})
+		oCall := runCall("Observe", coreir.Expr{Kind: coreir.ExprLit, Lit: &coreir.LitVal{Kind: coreir.LitBool, Bool: false}, Type: coreir.Type{Kind: coreir.TypeBool}})
+		prog := &coreir.Program{
+			PkgPath: "example.com/hlp",
+			PtrSize: 8,
+			Funcs: map[string]*coreir.Func{
+				"example.com/hlp.checkHelper": {
+					Sym:    "example.com/hlp.checkHelper",
+					Name:   "checkHelper",
+					Params: verifyRunParams(),
+					Body: []coreir.Stmt{
+						{Kind: coreir.StmtExpr, Expr: &oCall},
+						{Kind: coreir.StmtExpr, Expr: &aCall},
+					},
+				},
+				"example.com/hlp.VerifyHelper": {
+					Sym:    "example.com/hlp.VerifyHelper",
+					Name:   "VerifyHelper",
+					Params: verifyVParams(),
+					Body: []coreir.Stmt{
+						{
+							Kind: coreir.StmtExpr,
+							Expr: func() *coreir.Expr {
+								c := vCall("Safety", pkgCall("Sequential"), closureExpr("example.com/hlp.wl"))
+								return &c
+							}(),
+						},
+					},
+				},
+				"example.com/hlp.wl": {
+					Sym:    "example.com/hlp.wl",
+					Name:   "wl",
+					Params: verifyRunParams(),
+					Body: []coreir.Stmt{
+						{Kind: coreir.StmtExpr, Expr: &coreir.Expr{Kind: coreir.ExprCall, CallKind: coreir.CallDirect, CalleeSym: "example.com/hlp.checkHelper"}},
+					},
+				},
+			},
+		}
+		emb, _, err := ElaborateProgram(prog, nil)
+		if err != nil {
+			t.Fatalf("ElaborateProgram: %v", err)
+		}
+		s := emb.Term.String()
+		if !strings.Contains(s, opsem.StmtAssert) || !strings.Contains(s, opsem.StmtObserve) {
+			t.Fatalf("expected non-closure helper to be rewritten to StmtAssert/StmtObserve:\n%s", s)
+		}
+		if strings.Contains(s, "__elab_marker_") {
+			t.Fatalf("dangling marker leaked into embedded term:\n%s", s)
+		}
+	})
+}
+
 
 
