@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 )
 
 // CertVersion matches cmd/verify/internal/kernel.CertVersion.
@@ -172,6 +173,146 @@ func shiftTerm(t Term, by, cutoff int) Term {
 	default:
 		return t
 	}
+}
+
+// Scope tracks lexical binder names and resolves them to de Bruijn Var indices.
+type Scope struct {
+	parent *Scope
+	name   string
+	depth  int
+}
+
+// NewScope returns an empty lexical scope.
+func NewScope() *Scope {
+	return &Scope{}
+}
+
+// Bind returns a child scope with name bound as the innermost variable (Var(0)).
+// The receiver scope is not modified.
+func (s *Scope) Bind(name string) *Scope {
+	d := 0
+	if s != nil {
+		d = s.depth + 1
+	}
+	return &Scope{
+		parent: s,
+		name:   name,
+		depth:  d,
+	}
+}
+
+// LookupVar resolves name to its de Bruijn Var index in s, returning
+// (Term{}, false) if name is not bound in s or any enclosing scope.
+func (s *Scope) LookupVar(name string) (Term, bool) {
+	idx := 0
+	for cur := s; cur != nil && cur.depth > 0; cur = cur.parent {
+		if cur.name == name {
+			return Var(idx), true
+		}
+		idx++
+	}
+	return Term{}, false
+}
+
+// Var resolves name to its de Bruijn Var index in s, panicking if unbound.
+func (s *Scope) Var(name string) Term {
+	v, ok := s.LookupVar(name)
+	if !ok {
+		panic(fmt.Sprintf("proof: unbound variable %q", name))
+	}
+	return v
+}
+
+// nextBinderPlaceholder supplies strictly negative sentinel Var indices for
+// named binder closures so nested shadowing cannot accidentally capture.
+// Because shiftTerm only adjusts indices >= cutoff (>= 0), helpers like Arrow
+// leave unresolved placeholders untouched until their enclosing binder closes.
+var nextBinderPlaceholder atomic.Int64
+
+func freshBinderPlaceholder() int {
+	return int(-nextBinderPlaceholder.Add(1))
+}
+
+func abstractPlaceholder(t Term, placeholder, depth int) Term {
+	switch t.Kind {
+	case "var":
+		if t.Index != nil && *t.Index == placeholder {
+			return Var(depth)
+		}
+		return t
+	case "app":
+		if t.Fn == nil || t.Arg == nil {
+			return t
+		}
+		return App(abstractPlaceholder(*t.Fn, placeholder, depth), abstractPlaceholder(*t.Arg, placeholder, depth))
+	case "lam":
+		if t.Type == nil || t.Body == nil {
+			return t
+		}
+		return Lam(t.Name, abstractPlaceholder(*t.Type, placeholder, depth), abstractPlaceholder(*t.Body, placeholder, depth+1))
+	case "pi":
+		if t.Type == nil || t.Body == nil {
+			return t
+		}
+		return Pi(t.Name, abstractPlaceholder(*t.Type, placeholder, depth), abstractPlaceholder(*t.Body, placeholder, depth+1))
+	case "let":
+		if t.Type == nil || t.Val == nil || t.Body == nil {
+			return t
+		}
+		return Let(t.Name,
+			abstractPlaceholder(*t.Type, placeholder, depth),
+			abstractPlaceholder(*t.Val, placeholder, depth),
+			abstractPlaceholder(*t.Body, placeholder, depth+1),
+		)
+	default:
+		return t
+	}
+}
+
+// ForAll constructs a dependent product (∀ name : dom, body) using a fresh
+// binder placeholder so nested shadowing resolves unambiguously to de Bruijn indices.
+func ForAll(name string, dom Term, body func(x Term) Term) Term {
+	ph := freshBinderPlaceholder()
+	b := body(Var(ph))
+	return Pi(name, dom, abstractPlaceholder(b, ph, 0))
+}
+
+// Fun constructs a lambda abstraction (λ name : dom => body) using a fresh
+// binder placeholder so nested shadowing resolves unambiguously to de Bruijn indices.
+func Fun(name string, dom Term, body func(x Term) Term) Term {
+	ph := freshBinderPlaceholder()
+	b := body(Var(ph))
+	return Lam(name, dom, abstractPlaceholder(b, ph, 0))
+}
+
+// LetIn constructs a let-binding (let name : ty := val in body) using a fresh
+// binder placeholder so nested shadowing resolves unambiguously to de Bruijn indices.
+func LetIn(name string, ty, val Term, body func(x Term) Term) Term {
+	ph := freshBinderPlaceholder()
+	b := body(Var(ph))
+	return Let(name, ty, val, abstractPlaceholder(b, ph, 0))
+}
+
+// Arrows returns a right-associated chain of non-dependent function types
+// (tys[0] -> tys[1] -> ... -> tys[n-1]). It panics if no types are provided.
+func Arrows(tys ...Term) Term {
+	if len(tys) == 0 {
+		panic("proof: Arrows requires at least one type")
+	}
+	out := tys[len(tys)-1]
+	for i := len(tys) - 2; i >= 0; i-- {
+		out = Arrow(tys[i], out)
+	}
+	return out
+}
+
+// Shift adjusts all free de Bruijn variable indices in t by delta.
+// Negative placeholder indices used by named binders are left unchanged.
+func Shift(t Term, delta int) Term {
+	if delta == 0 {
+		return t
+	}
+	return shiftTerm(t, delta, 0)
 }
 
 // CtorDecl describes a constructor of an inductive declaration.

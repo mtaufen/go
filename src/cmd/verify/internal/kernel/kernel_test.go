@@ -7,6 +7,7 @@ package kernel
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -1215,5 +1216,189 @@ func TestDecodeCertRejectsOversizedAndOverNested(t *testing.T) {
 	oversized := make([]byte, maxCertBytes+1)
 	if _, err := DecodeCert(oversized); err == nil {
 		t.Fatalf("DecodeCert accepted oversized payload (%d bytes > %d)", len(oversized), maxCertBytes)
+	}
+}
+
+func TestWHNFMemoizationContextSafetyAndSpeed(t *testing.T) {
+	env := NewEnv()
+	addNat(t, env)
+	addNatAdd(t, env)
+	mustAddInductive(t, env, InductiveDecl{
+		Name:      "Bool",
+		NumParams: 0,
+		Type:      Type(Zero()),
+		Ctors: []CtorDecl{
+			{Name: "Bool.false", Type: Const("Bool")},
+			{Name: "Bool.true", Type: Const("Bool")},
+		},
+	})
+	nat := Const("Nat")
+	zero := Const("Nat.zero")
+	succ := Const("Nat.succ")
+	natAdd := Const("Nat.add")
+	one := App(succ, zero)
+	two := App(succ, one)
+	three := App(succ, two)
+
+	// Define a non-trivial closed Nat term helper to double a Nat: double n = add n n.
+	mustAddDef(t, env, "Nat.double",
+		Arrow(nat, nat),
+		Lam("n", nat, App(App(natAdd, Var(0)), Var(0))),
+		nil,
+	)
+	dbl := Const("Nat.double")
+
+	// Define a constant function ignoring its second arg after forcing a heavy closed term
+	// in Nat.rec major position via eq/bool: isZero n = Nat.rec _ Bool.true (fun _ _ => Bool.false) n.
+	mustAddDef(t, env, "Nat.isZero",
+		Arrow(nat, Const("Bool")),
+		Lam("n", nat,
+			App(App(App(App(Const("Nat.rec", Succ(Zero())),
+				Lam("_", nat, Const("Bool"))),
+				Const("Bool.true")),
+				Lam("_", nat, Lam("_", Const("Bool"), Const("Bool.false")))),
+				Var(0))),
+		nil,
+	)
+
+	// 1. Context safety: same Var(0) and open terms under distinct let-bindings of the same ctxLen
+	// must NEVER collide or pollute each other.
+	tc := newTypeChecker(env.decls, nil)
+	ctx1 := localCtx{}.push("x", nat, one)
+	ctx2 := localCtx{}.push("x", nat, two)
+
+	w1, err := tc.whnf(ctx1, Var(0))
+	if err != nil || !alphaEq(w1, one) {
+		t.Fatalf("whnf(ctx1, #0) = (%s, %v), want %s", w1, err, one)
+	}
+	w2, err := tc.whnf(ctx2, Var(0))
+	if err != nil || !alphaEq(w2, two) {
+		t.Fatalf("whnf(ctx2, #0) = (%s, %v), want %s", w2, err, two)
+	}
+	w1Again, err := tc.whnf(ctx1, Var(0))
+	if err != nil || !alphaEq(w1Again, one) {
+		t.Fatalf("whnf(ctx1, #0) second call = (%s, %v), want %s", w1Again, err, one)
+	}
+
+	openAdd := App(App(natAdd, Var(0)), one)
+	oa1, err := tc.whnf(ctx1, openAdd)
+	if err != nil {
+		t.Fatalf("whnf(ctx1, openAdd) error: %v", err)
+	}
+	if eq, err := tc.isDefEq(ctx1, oa1, two); err != nil || !eq {
+		t.Fatalf("ctx1: openAdd = %s, want defeq %s (err=%v)", oa1, two, err)
+	}
+	oa2, err := tc.whnf(ctx2, openAdd)
+	if err != nil {
+		t.Fatalf("whnf(ctx2, openAdd) error: %v", err)
+	}
+	if eq, err := tc.isDefEq(ctx2, oa2, three); err != nil || !eq {
+		t.Fatalf("ctx2: openAdd = %s, want defeq %s (err=%v)", oa2, three, err)
+	}
+	// Re-check ctx1 still equals two and NOT three.
+	if eq, err := tc.isDefEq(ctx1, openAdd, two); err != nil || !eq {
+		t.Fatalf("ctx1: openAdd re-check defeq two = (%v, %v), want (true, nil)", eq, err)
+	}
+	if eq, err := tc.isDefEq(ctx1, openAdd, three); err != nil || eq {
+		t.Fatalf("ctx1: openAdd re-check defeq three = (%v, %v), want (false, nil)", eq, err)
+	}
+
+	// Nested contexts of identical length (2) with differing outer let binding (#1).
+	ctxN1 := localCtx{}.push("x", nat, one).push("y", nat, zero)
+	ctxN2 := localCtx{}.push("x", nat, two).push("y", nat, zero)
+	openNested := App(App(natAdd, Var(1)), Var(0))
+	if eq, err := tc.isDefEq(ctxN1, openNested, one); err != nil || !eq {
+		t.Fatalf("ctxN1: (#1 + #0) defeq one = (%v, %v), want (true, nil)", eq, err)
+	}
+	if eq, err := tc.isDefEq(ctxN2, openNested, two); err != nil || !eq {
+		t.Fatalf("ctxN2: (#1 + #0) defeq two = (%v, %v), want (true, nil)", eq, err)
+	}
+	if eq, err := tc.isDefEq(ctxN1, openNested, two); err != nil || eq {
+		t.Fatalf("ctxN1: (#1 + #0) defeq two = (%v, %v), want (false, nil)", eq, err)
+	}
+
+	// 2. Speed & memoization: shared closed nat/let expression reduces well under maxReductionSteps.
+	tcSpeed := newTypeChecker(env.decls, nil)
+	// Build heavy = natAdd ... (1000) via chained double: 2^6 = 64.
+	var shared Term = one
+	for i := 0; i < 6; i++ {
+		shared = App(dbl, shared)
+	}
+	// Evaluate the exact same closed term `App(Const("Nat.isZero"), shared)` many times.
+	probe := App(Const("Nat.isZero"), shared)
+	firstStepsBefore := tcSpeed.steps
+	res0, err := tcSpeed.whnf(nil, probe)
+	if err != nil || !alphaEq(res0, Const("Bool.false")) {
+		t.Fatalf("whnf(probe) = (%s, %v), want Bool.false", res0, err)
+	}
+	firstCost := tcSpeed.steps - firstStepsBefore
+
+	// Repeated calls must hit the WHNF cache (1 tick per hit instead of firstCost ticks).
+	const repeats = 200
+	secondStepsBefore := tcSpeed.steps
+	for i := 0; i < repeats; i++ {
+		r, err := tcSpeed.whnf(nil, probe)
+		if err != nil || !alphaEq(r, Const("Bool.false")) {
+			t.Fatalf("whnf(probe) repeat %d = (%s, %v), want Bool.false", i, r, err)
+		}
+	}
+	repeatCost := tcSpeed.steps - secondStepsBefore
+	if repeatCost != repeats {
+		t.Fatalf("expected 1 tick per cached WHNF repeat: got %d ticks for %d repeats (first=%d)", repeatCost, repeats, firstCost)
+	}
+	if firstCost <= 1 {
+		t.Fatalf("expected non-trivial first reduction cost, got %d", firstCost)
+	}
+	if len(tcSpeed.whnfCache) == 0 {
+		t.Fatalf("expected non-empty tc.whnfCache after reducing closed term")
+	}
+	if tcSpeed.steps >= maxReductionSteps {
+		t.Fatalf("reduction steps %d exceeded maxReductionSteps %d", tcSpeed.steps, maxReductionSteps)
+	}
+
+	// Build a deeply shared let expression (let x0 := 1; let x1 := x0 + x0; ... let x8 := x7 + x7; x8)
+	// and verify it reduces accurately and well under maxReductionSteps.
+	var deepLet Term = Var(0)
+	const letDepth = 8
+	for i := letDepth - 1; i >= 0; i-- {
+		var val Term
+		if i == 0 {
+			val = one
+		} else {
+			val = App(App(natAdd, Var(0)), Var(0))
+		}
+		deepLet = Let(fmt.Sprintf("x%d", i), nat, val, deepLet)
+	}
+	expected := zero
+	for i := 0; i < 1<<(letDepth-1); i++ {
+		expected = App(succ, expected)
+	}
+	tcLet := newTypeChecker(env.decls, nil)
+	eqLet, err := tcLet.isDefEq(nil, deepLet, expected)
+	if err != nil || !eqLet {
+		t.Fatalf("deepLet defeq 2^%d = (%v, %v), want (true, nil)", letDepth-1, eqLet, err)
+	}
+	if tcLet.steps >= maxReductionSteps {
+		t.Fatalf("deepLet steps %d exceeded maxReductionSteps %d", tcLet.steps, maxReductionSteps)
+	}
+
+	// 3. Concurrency safety: CheckBatch over identical theorems across multiple workers under -race.
+	u1 := Succ(Zero())
+	prop := eqApp(u1, Const("Bool"), probe, Const("Bool.false"))
+	proof := eqRefl(u1, Const("Bool"), Const("Bool.false"))
+	items := make([]ProofItem, 8)
+	for i := range items {
+		items[i] = ProofItem{
+			Name:  fmt.Sprintf("memo_thm_%d", i),
+			Prop:  prop,
+			Proof: proof,
+		}
+	}
+	thms, err := CheckBatch(env, items, 4)
+	if err != nil {
+		t.Fatalf("CheckBatch failed: %v", err)
+	}
+	if len(thms) != len(items) {
+		t.Fatalf("CheckBatch returned %d theorems, want %d", len(thms), len(items))
 	}
 }

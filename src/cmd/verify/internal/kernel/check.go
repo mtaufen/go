@@ -7,10 +7,20 @@ package kernel
 import (
 	"fmt"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 )
 
+// maxReductionSteps bounds total inference/reduction ticks per typeChecker to
+// guard against non-terminating terms while leaving ample headroom for
+// multi-step opsem reductions (especially with per-checker WHNF memoization).
 const maxReductionSteps = 100000
+
+const (
+	maxWHNFCacheEntries = 16384
+	maxWHNFKeyBytes     = 4096
+)
 
 type ctxEntry struct {
 	name string
@@ -36,6 +46,7 @@ type typeChecker struct {
 	allowedLevels map[string]bool
 	steps         int
 	irrelDepth    int
+	whnfCache     map[string]Term
 }
 
 func newTypeChecker(decls map[string]*declEntry, allowedLevels map[string]bool) *typeChecker {
@@ -205,8 +216,190 @@ func (tc *typeChecker) isPropType(ctx localCtx, t Term) (bool, error) {
 	return levelIsZero(lvl), nil
 }
 
+func writeLenString(b *strings.Builder, s string) bool {
+	if b.Len()+len(s)+16 > maxWHNFKeyBytes {
+		return false
+	}
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+	return true
+}
+
+func writeLevelKey(b *strings.Builder, l Level) bool {
+	if b.Len() > maxWHNFKeyBytes {
+		return false
+	}
+	switch l := l.(type) {
+	case nil:
+		b.WriteByte('n')
+		return true
+	case LevelZero:
+		b.WriteByte('0')
+		return true
+	case LevelSucc:
+		b.WriteByte('+')
+		return writeLevelKey(b, l.Inner)
+	case LevelMax:
+		b.WriteByte('M')
+		return writeLevelKey(b, l.Left) && writeLevelKey(b, l.Right)
+	case LevelIMax:
+		b.WriteByte('I')
+		return writeLevelKey(b, l.Left) && writeLevelKey(b, l.Right)
+	case LevelParam:
+		b.WriteByte('p')
+		return writeLenString(b, l.Name)
+	default:
+		return false
+	}
+}
+
+func writeTermKey(b *strings.Builder, t Term, depth int, hasFree *bool) bool {
+	if b.Len() > maxWHNFKeyBytes {
+		return false
+	}
+	switch t := t.(type) {
+	case nil:
+		b.WriteByte('N')
+		return true
+	case SortTerm:
+		b.WriteByte('S')
+		return writeLevelKey(b, t.Level)
+	case VarTerm:
+		if t.Index >= depth {
+			*hasFree = true
+		}
+		b.WriteByte('V')
+		b.WriteString(strconv.Itoa(t.Index))
+		b.WriteByte(';')
+		return true
+	case ConstTerm:
+		b.WriteByte('C')
+		if !writeLenString(b, t.Name) {
+			return false
+		}
+		b.WriteByte('#')
+		b.WriteString(strconv.Itoa(len(t.Levels)))
+		b.WriteByte(';')
+		for _, lv := range t.Levels {
+			if !writeLevelKey(b, lv) {
+				return false
+			}
+		}
+		return true
+	case AppTerm:
+		b.WriteByte('A')
+		return writeTermKey(b, t.Fn, depth, hasFree) && writeTermKey(b, t.Arg, depth, hasFree)
+	case LamTerm:
+		b.WriteByte('L')
+		return writeLenString(b, t.Name) &&
+			writeTermKey(b, t.Type, depth, hasFree) &&
+			writeTermKey(b, t.Body, depth+1, hasFree)
+	case PiTerm:
+		b.WriteByte('P')
+		return writeLenString(b, t.Name) &&
+			writeTermKey(b, t.Type, depth, hasFree) &&
+			writeTermKey(b, t.Body, depth+1, hasFree)
+	case LetTerm:
+		b.WriteByte('E')
+		return writeLenString(b, t.Name) &&
+			writeTermKey(b, t.Type, depth, hasFree) &&
+			writeTermKey(b, t.Val, depth, hasFree) &&
+			writeTermKey(b, t.Body, depth+1, hasFree)
+	default:
+		return false
+	}
+}
+
+// whnfCacheKey returns a collision-free cache key for (ctx, t).
+// Closed terms receive a context-independent "C:..." key so they can be reused
+// across any localCtx. Open terms include the exact let-value bindings from ctx
+// under an "O:..." key so distinct let-bindings never collide.
+func whnfCacheKey(ctx localCtx, t Term) (string, bool) {
+	var termBuf strings.Builder
+	var hasFree bool
+	if !writeTermKey(&termBuf, t, 0, &hasFree) {
+		return "", false
+	}
+	if !hasFree {
+		return "C:" + termBuf.String(), true
+	}
+	var ctxBuf strings.Builder
+	ctxBuf.WriteString("O:")
+	ctxBuf.WriteString(strconv.Itoa(len(ctx)))
+	ctxBuf.WriteByte('[')
+	for _, e := range ctx {
+		if ctxBuf.Len()+termBuf.Len() > maxWHNFKeyBytes {
+			return "", false
+		}
+		if e.val == nil {
+			ctxBuf.WriteByte('_')
+			continue
+		}
+		ctxBuf.WriteByte('=')
+		var dummy bool
+		if !writeTermKey(&ctxBuf, e.val, 0, &dummy) {
+			return "", false
+		}
+	}
+	ctxBuf.WriteByte(']')
+	ctxBuf.WriteString(termBuf.String())
+	return ctxBuf.String(), true
+}
+
 // whnf reduces t to weak head normal form using β, ι, δ, ζ, and Quot.lift rules.
+// Results are memoized strictly on the calling typeChecker instance so
+// CheckBatch remains lock-free, deterministic, and race-free.
 func (tc *typeChecker) whnf(ctx localCtx, t Term) (Term, error) {
+	// Fast exits for immediately normal terms without touching the cache.
+	switch c := t.(type) {
+	case SortTerm, LamTerm, PiTerm:
+		if err := tc.tick(); err != nil {
+			return nil, err
+		}
+		return t, nil
+	case VarTerm:
+		e, err := ctx.lookup(c.Index)
+		if err != nil || e.val == nil {
+			if err := tc.tick(); err != nil {
+				return nil, err
+			}
+			return t, nil
+		}
+	case ConstTerm:
+		d, ok := tc.decls[c.Name]
+		if !ok || d.kind != entryDef || len(c.Levels) != len(d.levelParams) {
+			if err := tc.tick(); err != nil {
+				return nil, err
+			}
+			return t, nil
+		}
+	}
+
+	key, cacheable := whnfCacheKey(ctx, t)
+	if cacheable && tc.whnfCache != nil {
+		if cached, ok := tc.whnfCache[key]; ok {
+			if err := tc.tick(); err != nil {
+				return nil, err
+			}
+			return cached, nil
+		}
+	}
+
+	res, err := tc.whnfUncached(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable && len(tc.whnfCache) < maxWHNFCacheEntries {
+		if tc.whnfCache == nil {
+			tc.whnfCache = make(map[string]Term)
+		}
+		tc.whnfCache[key] = res
+	}
+	return res, nil
+}
+
+func (tc *typeChecker) whnfUncached(ctx localCtx, t Term) (Term, error) {
 	cur := t
 	for {
 		if err := tc.tick(); err != nil {
@@ -444,6 +637,51 @@ func substMultiAt(t Term, extraDepth int, vals []Term) Term {
 	}
 }
 
+// fastAlphaEq checks alpha-equivalence with O(1) fast paths for shared
+// ConstTerm.Levels backing arrays and syntactic level equality before falling
+// back to full semantic levelEq.
+func fastAlphaEq(a, b Term) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch a := a.(type) {
+	case SortTerm:
+		bs, ok := b.(SortTerm)
+		return ok && (levelSyntacticEq(a.Level, bs.Level) || levelEq(a.Level, bs.Level))
+	case VarTerm:
+		bv, ok := b.(VarTerm)
+		return ok && a.Index == bv.Index
+	case ConstTerm:
+		bc, ok := b.(ConstTerm)
+		if !ok || a.Name != bc.Name || len(a.Levels) != len(bc.Levels) {
+			return false
+		}
+		if len(a.Levels) == 0 || &a.Levels[0] == &bc.Levels[0] {
+			return true
+		}
+		for i := range a.Levels {
+			if !levelSyntacticEq(a.Levels[i], bc.Levels[i]) && !levelEq(a.Levels[i], bc.Levels[i]) {
+				return false
+			}
+		}
+		return true
+	case AppTerm:
+		ba, ok := b.(AppTerm)
+		return ok && fastAlphaEq(a.Fn, ba.Fn) && fastAlphaEq(a.Arg, ba.Arg)
+	case LamTerm:
+		bl, ok := b.(LamTerm)
+		return ok && fastAlphaEq(a.Type, bl.Type) && fastAlphaEq(a.Body, bl.Body)
+	case PiTerm:
+		bp, ok := b.(PiTerm)
+		return ok && fastAlphaEq(a.Type, bp.Type) && fastAlphaEq(a.Body, bp.Body)
+	case LetTerm:
+		bl, ok := b.(LetTerm)
+		return ok && fastAlphaEq(a.Type, bl.Type) && fastAlphaEq(a.Val, bl.Val) && fastAlphaEq(a.Body, bl.Body)
+	default:
+		return false
+	}
+}
+
 // isDefEq reports whether a and b are definitionally equal under ctx,
 // including β/ι/δ/ζ/Quot.lift reduction, universe level equivalence,
 // η-equivalence for functions, and proof irrelevance in Prop.
@@ -451,7 +689,7 @@ func (tc *typeChecker) isDefEq(ctx localCtx, a, b Term) (bool, error) {
 	if err := tc.tick(); err != nil {
 		return false, err
 	}
-	if alphaEq(a, b) {
+	if fastAlphaEq(a, b) {
 		return true, nil
 	}
 
@@ -472,7 +710,7 @@ func (tc *typeChecker) isDefEq(ctx localCtx, a, b Term) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if alphaEq(wa, wb) {
+	if fastAlphaEq(wa, wb) {
 		return true, nil
 	}
 
