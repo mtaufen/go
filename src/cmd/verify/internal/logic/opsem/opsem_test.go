@@ -1880,7 +1880,7 @@ func TestTask13BNewStepRules(t *testing.T) {
 		apps(kernel.Const(opsem.Step), p0, mkNat(0),
 			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtForRun), noneExpr, br0, br0), l0, g0),
 			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip), l0, g0)),
-		apps(kernel.Const(opsem.StepForRunBreak), p0, mkNat(0), noneExpr, br0, mkNat(0), l0, g0)); err != nil {
+		apps(kernel.Const(opsem.StepForRunBreak), p0, mkNat(0), noneExpr, br0, l0, g0)); err != nil {
 		t.Fatalf("StepForRunBreak failed: %v", err)
 	}
 
@@ -2043,6 +2043,7 @@ func TestTask13BNewStepRules(t *testing.T) {
 			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
 			apps(kernel.Const(opsem.NoExprGlobalRaceLit), emptyAccs, vc0T1, mkNat(0), apps(kernel.Const(opsem.LitInt), mkBV8(2), mkBool(false))),
 			apps(kernel.Const(opsem.EvalEqLitInt), emptyHeap, emptyHeap, mkBV8(2), mkBool(false)),
+			mkEqRefl(boolTy, mkBool(true)),
 			apps(kernel.Const(opsem.BVToNatEqMk), mkBV8(2)),
 			apps(kernel.Const(opsem.NatToBVEqMk), kernel.Const(opsem.BitWidthW64), mkNat(2), mkBV64(2), mkEqRefl(bvTy, mkBV64(2))),
 			apps(kernel.Const(opsem.ZeroValEqMk), u8IRTy, val0_u8, mkEqRefl(valTy, val0_u8)),
@@ -2113,6 +2114,31 @@ func TestTask13BNewStepRules(t *testing.T) {
 	lhCopy := mkList(heapEntryTy,
 		mkPair(natTy, valTy, mkNat(10), kernel.App(kernel.Const(opsem.ValPtr), mkNat(3))),
 		mkPair(natTy, valTy, mkNat(11), kernel.App(kernel.Const(opsem.ValPtr), mkNat(1))))
+	rAccCopy := mkAcc(mkNat(0), mkNat(1), kernel.Const(opsem.AccRead), mkNat(1))
+	wAccCopy := mkAcc(mkNat(0), mkNat(3), kernel.Const(opsem.AccWrite), mkNat(1))
+	psCopy1 := mkList(accTy, rAccCopy)
+	psCopy2 := mkList(accTy, wAccCopy, rAccCopy)
+	mkConflict := func(vc kernel.Term, t1, a1 int, k1 string, tm1 int, t2, a2 int, k2 string, tm2 int, sameA, sameT bool, seen int, lt bool) kernel.Term {
+		return apps(kernel.Const(opsem.ConflictEqMk),
+			vc,
+			mkNat(t1), mkNat(a1), kernel.Const(k1), mkNat(tm1),
+			mkNat(t2), mkNat(a2), kernel.Const(k2), mkNat(tm2),
+			mkBool(sameA), mkBool(sameT), mkNat(seen), mkBool(lt),
+			apps(kernel.Const(opsem.NatBeqEqMk), mkNat(a1), mkNat(a2)),
+			apps(kernel.Const(opsem.NatBeqEqMk), mkNat(t1), mkNat(t2)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc, mkNat(t1)),
+			apps(kernel.Const(opsem.NatLtbEqMk), mkNat(seen), mkNat(tm1)),
+		)
+	}
+	noCopyRace := apps(kernel.Const(opsem.NoCopySliceRaceCons),
+		emptyAccs, psCopy2, vc0T1, mkNat(0), mkNat(1), mkNat(3), mkNat(1), mkNat(0), mkNat(0), mkNat(3), mkNat(1),
+		apps(kernel.Const(opsem.NatAddEqMk), mkNat(3), mkNat(0)),
+		apps(kernel.Const(opsem.NatAddEqMk), mkNat(1), mkNat(0)),
+		apps(kernel.Const("CoreGo.HasRaceEq.nil"), vc0T1, rAccCopy),
+		apps(kernel.Const("CoreGo.HasRaceEq.cons"), rAccCopy, emptyAccs, vc0T1, wAccCopy, mkBool(false), mkBool(false),
+			mkConflict(vc0T1, 0, 1, opsem.AccRead, 1, 0, 3, opsem.AccWrite, 1, false, true, 1, false),
+			apps(kernel.Const("CoreGo.HasRaceEq.nil"), vc0T1, wAccCopy)),
+		apps(kernel.Const(opsem.NoCopySliceRaceNil), psCopy2, vc0T1, mkNat(0), mkNat(1), mkNat(3), mkNat(1), mkNat(1)))
 	if _, err := env.Prove("step_copy",
 		apps(kernel.Const(opsem.Step), p0, mkNat(0),
 			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCopy), dstSlE, srcSlE),
@@ -2120,13 +2146,13 @@ func TestTask13BNewStepRules(t *testing.T) {
 				mkG(ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(4), emptyObs)),
 			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip),
 				mkLoc(lhCopy, emptyDefers, noPanic, vc0T1, emptyFrames),
-				mkG(ghCopy1, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(4), emptyObs))),
+				mkG(ghCopy1, emptyMutexes, emptyChans, emptyAtomicVC, psCopy2, mkNat(4), emptyObs))),
 		apps(kernel.Const(opsem.StepCopy),
 			p0, mkNat(0), dstSlE, srcSlE,
 			mkNat(2), mkNat(0), mkBV64(1), mkBool(true), mkBV64(1), mkBool(true),
-			mkNat(1), mkNat(1), mkNat(1),
+			mkNat(1), mkNat(1), mkNat(1), mkNat(1),
 			lhCopy, emptyDefers, noPanic, emptyVC, vc0T1, emptyFrames,
-			ghCopy0, ghCopy1, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, emptyAccs, mkNat(4), emptyObs,
+			ghCopy0, ghCopy1, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, emptyAccs, psCopy2, mkNat(4), emptyObs,
 			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
 			apps(kernel.Const(opsem.NoExprGlobalRaceIdent), emptyAccs, vc0T1, mkNat(0), mkNat(10), dstSlTy),
 			apps(kernel.Const(opsem.NoExprGlobalRaceIdent), emptyAccs, vc0T1, mkNat(0), mkNat(11), dstSlTy),
@@ -2137,10 +2163,13 @@ func TestTask13BNewStepRules(t *testing.T) {
 			apps(kernel.Const(opsem.BVToNatEqMk), mkBV64(1)),
 			apps(kernel.Const(opsem.BVToNatEqMk), mkBV64(1)),
 			apps(kernel.Const(opsem.NatMinEqMk), mkNat(1), mkNat(1)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc0T1, mkNat(0)),
+			noCopyRace,
 			apps(kernel.Const(opsem.CopySliceHeapEqMk), ghCopy0, mkNat(3), mkNat(1), mkNat(1)),
 		)); err != nil {
 		t.Fatalf("StepCopy failed: %v", err)
 	}
+	_ = psCopy1
 
 	// 8. StepAtomicLoadPtr & StepAtomicAddPtr.
 	ghAtom0 := mkList(heapEntryTy, mkPair(natTy, valTy, mkNat(2), val0_64))
@@ -2211,6 +2240,197 @@ func TestTask13BNewStepRules(t *testing.T) {
 			apps(kernel.Const(opsem.VCMapSetEqMk), emptyAtomicVC, mkNat(2), vc0T1),
 		)); err != nil {
 		t.Fatalf("StepAtomicAddPtr failed: %v", err)
+	}
+
+	// 9. Signed Go truncated remainder: (-1)%4==-1, (-7)%3==-1, 7%(-3)==1 (8-bit signed).
+	mkSigned8 := func(n int) kernel.Term {
+		return apps(kernel.Const(opsem.ValInt), mkBV8(int(uint8(n))), mkBool(true))
+	}
+	for _, tc := range []struct {
+		name    string
+		a, b, r int
+	}{
+		{"smod_neg1_4_eq_neg1", -1, 4, -1},
+		{"smod_neg7_3_eq_neg1", -7, 3, -1},
+		{"smod_7_neg3_eq_1", 7, -3, 1},
+	} {
+		va, vb, vr := mkSigned8(tc.a), mkSigned8(tc.b), mkSigned8(tc.r)
+		if _, err := env.Prove(tc.name,
+			apps(kernel.Const(opsem.EvalBinOpEq), kernel.Const(opsem.BinOpMod), va, vb, mkOptSome(valTy, vr)),
+			apps(kernel.Const(opsem.EvalBinOpEqMod), va, vb, mkOptSome(valTy, vr), mkEqRefl(optValTy, mkOptSome(valTy, vr)))); err != nil {
+			t.Fatalf("%s failed: %v", tc.name, err)
+		}
+	}
+
+	// 10. StepMakeSliceNegPanic (signed -1 length panics).
+	negLenE := apps(kernel.Const(opsem.ExprLit), apps(kernel.Const(opsem.LitInt), mkBV8(0xff), mkBool(true)))
+	if _, err := env.Prove("step_make_slice_neg_panic",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtMakeSlice), mkNat(7), negLenE, u8IRTy), l0, g0),
+			apps(kernel.Const(opsem.ConfigRunning),
+				kernel.App(kernel.Const(opsem.StmtPanic), kernel.App(kernel.Const(opsem.ExprLit), kernel.App(kernel.Const(opsem.LitString), mkNat(0)))),
+				mkLoc(emptyHeap, emptyDefers, noPanic, vc0T1, emptyFrames), g0)),
+		apps(kernel.Const(opsem.StepMakeSliceNegPanic),
+			p0, mkNat(0), mkNat(7), negLenE, u8IRTy, mkBV8(0xff),
+			emptyHeap, emptyDefers, noPanic, emptyVC, vc0T1, emptyFrames,
+			emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, mkNat(0), emptyObs,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceLit), emptyAccs, vc0T1, mkNat(0), apps(kernel.Const(opsem.LitInt), mkBV8(0xff), mkBool(true))),
+			apps(kernel.Const(opsem.EvalEqLitInt), emptyHeap, emptyHeap, mkBV8(0xff), mkBool(true)),
+			mkEqRefl(boolTy, mkBool(true)),
+		)); err != nil {
+		t.Fatalf("StepMakeSliceNegPanic failed: %v", err)
+	}
+
+	// 11. StepForRunBreak must NOT swallow non-zero label (StmtBranch 1).
+	br1 := kernel.App(kernel.Const(opsem.StmtBranch), mkNat(1))
+	if _, err := env.Prove("step_for_run_break_label_rejected",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtForRun), noneExpr, br1, br1), l0, g0),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip), l0, g0)),
+		apps(kernel.Const(opsem.StepForRunBreak), p0, mkNat(0), noneExpr, br1, l0, g0)); err == nil {
+		t.Fatalf("StepForRunBreak unexpectedly swallowed non-zero label StmtBranch 1")
+	}
+
+	// 12. StepCopyNilDst and StepCopyNilSrc.
+	if _, err := env.Prove("step_copy_nil_dst",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCopy), nilSliceExpr, srcSlE),
+				mkLoc(lhCopy, emptyDefers, noPanic, emptyVC, emptyFrames),
+				mkG(ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(4), emptyObs)),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip),
+				mkLoc(lhCopy, emptyDefers, noPanic, vc0T1, emptyFrames),
+				mkG(ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(4), emptyObs))),
+		apps(kernel.Const(opsem.StepCopyNilDst),
+			p0, mkNat(0), nilSliceExpr, srcSlE,
+			lhCopy, emptyDefers, noPanic, emptyVC, vc0T1, emptyFrames,
+			ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, emptyAccs, mkNat(4), emptyObs,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceNil), emptyAccs, vc0T1, mkNat(0), kernel.App(kernel.Const(opsem.TypeSlice), u8IRTy)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceIdent), emptyAccs, vc0T1, mkNat(0), mkNat(11), dstSlTy),
+			apps(kernel.Const(opsem.EvalEqNil), lhCopy, ghCopy0, kernel.App(kernel.Const(opsem.TypeSlice), u8IRTy)),
+		)); err != nil {
+		t.Fatalf("StepCopyNilDst failed: %v", err)
+	}
+	if _, err := env.Prove("step_copy_nil_src",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCopy), dstSlE, nilSliceExpr),
+				mkLoc(lhCopy, emptyDefers, noPanic, emptyVC, emptyFrames),
+				mkG(ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(4), emptyObs)),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.Const(opsem.StmtSkip),
+				mkLoc(lhCopy, emptyDefers, noPanic, vc0T1, emptyFrames),
+				mkG(ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, mkNat(4), emptyObs))),
+		apps(kernel.Const(opsem.StepCopyNilSrc),
+			p0, mkNat(0), dstSlE, nilSliceExpr,
+			lhCopy, emptyDefers, noPanic, emptyVC, vc0T1, emptyFrames,
+			ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, emptyAccs, emptyAccs, emptyAccs, mkNat(4), emptyObs,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceIdent), emptyAccs, vc0T1, mkNat(0), mkNat(10), dstSlTy),
+			apps(kernel.Const(opsem.NoExprGlobalRaceNil), emptyAccs, vc0T1, mkNat(0), kernel.App(kernel.Const(opsem.TypeSlice), u8IRTy)),
+			apps(kernel.Const(opsem.EvalEqNil), lhCopy, ghCopy0, kernel.App(kernel.Const(opsem.TypeSlice), u8IRTy)),
+		)); err != nil {
+		t.Fatalf("StepCopyNilSrc failed: %v", err)
+	}
+
+	// 13. StepCopyElemRace -> ConfigUB (concurrent write by tid 1 on src[0] at addr 1).
+	raceWrSrc0 := mkAcc(mkNat(1), mkNat(1), kernel.Const(opsem.AccWrite), mkNat(1))
+	psRaceSrc0 := mkList(accTy, raceWrSrc0)
+	hasCopyRace := apps(kernel.Const(opsem.HasCopySliceRaceHeadRead),
+		psRaceSrc0, vc0T1, mkNat(0), mkNat(1), mkNat(3), mkNat(1), mkNat(0), mkNat(0), mkNat(1),
+		apps(kernel.Const(opsem.NatAddEqMk), mkNat(1), mkNat(0)),
+		apps(kernel.Const("CoreGo.HasRaceEq.cons"), raceWrSrc0, emptyAccs, vc0T1, rAccCopy, mkBool(true), mkBool(false),
+			mkConflict(vc0T1, 1, 1, opsem.AccWrite, 1, 0, 1, opsem.AccRead, 1, true, false, 0, true),
+			apps(kernel.Const("CoreGo.HasRaceEq.nil"), vc0T1, rAccCopy)))
+	if _, err := env.Prove("step_copy_elem_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCopy), dstSlE, srcSlE),
+				mkLoc(lhCopy, emptyDefers, noPanic, emptyVC, emptyFrames),
+				mkG(ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, psRaceSrc0, mkNat(4), emptyObs)),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepCopyElemRace),
+			p0, mkNat(0), dstSlE, srcSlE,
+			mkNat(2), mkNat(0), mkBV64(1), mkBool(true), mkBV64(1), mkBool(true),
+			mkNat(1), mkNat(1), mkNat(1), mkNat(1),
+			lhCopy, emptyDefers, noPanic, emptyVC, vc0T1, emptyFrames,
+			ghCopy0, emptyMutexes, emptyChans, emptyAtomicVC, psRaceSrc0, psRaceSrc0, psRaceSrc0, mkNat(4), emptyObs,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.NoExprGlobalRaceIdent), psRaceSrc0, vc0T1, mkNat(0), mkNat(10), dstSlTy),
+			apps(kernel.Const(opsem.NoExprGlobalRaceIdent), psRaceSrc0, vc0T1, mkNat(0), mkNat(11), dstSlTy),
+			apps(kernel.Const(opsem.EvalEqIdent), lhCopy, ghCopy0, mkNat(10), dstSlTy),
+			apps(kernel.Const(opsem.EvalEqIdent), lhCopy, ghCopy0, mkNat(11), dstSlTy),
+			apps(kernel.Const(opsem.HeapLookupEqMk), ghCopy0, mkNat(2)),
+			apps(kernel.Const(opsem.HeapLookupEqMk), ghCopy0, mkNat(0)),
+			apps(kernel.Const(opsem.BVToNatEqMk), mkBV64(1)),
+			apps(kernel.Const(opsem.BVToNatEqMk), mkBV64(1)),
+			apps(kernel.Const(opsem.NatMinEqMk), mkNat(1), mkNat(1)),
+			apps(kernel.Const(opsem.VCGetEqMk), vc0T1, mkNat(0)),
+			hasCopyRace,
+		)); err != nil {
+		t.Fatalf("StepCopyElemRace failed: %v", err)
+	}
+
+	// 14. Missing *Race -> ConfigUB rules:
+	// StepInitMutexBRace, StepMakeSliceLRace, StepLenRace, StepCopyDRace, StepCopySRace, StepReturnDoneRace.
+	globRaceE := apps(kernel.Const(opsem.ExprGlobal), mkNat(5), i64IRTy)
+	raceWrG5 := mkAcc(mkNat(1), mkNat(5), kernel.Const(opsem.AccWrite), mkNat(1))
+	psRaceG5 := mkList(accTy, raceWrG5)
+	gRaceG5 := mkG(emptyHeap, emptyMutexes, emptyChans, emptyAtomicVC, psRaceG5, mkNat(6), emptyObs)
+	rdG5 := mkAcc(mkNat(0), mkNat(5), kernel.Const(opsem.AccRead), mkNat(0))
+	rdG5T1 := mkAcc(mkNat(0), mkNat(5), kernel.Const(opsem.AccRead), mkNat(1))
+	hasGlobRaceVC0 := apps(kernel.Const(opsem.HasExprGlobalRaceGlob), psRaceG5, emptyVC, mkNat(0), mkNat(5), i64IRTy, mkNat(0),
+		apps(kernel.Const(opsem.VCGetEqMk), emptyVC, mkNat(0)),
+		apps(kernel.Const("CoreGo.HasRaceEq.cons"), raceWrG5, emptyAccs, emptyVC, rdG5, mkBool(true), mkBool(false),
+			mkConflict(emptyVC, 1, 5, opsem.AccWrite, 1, 0, 5, opsem.AccRead, 0, true, false, 0, true),
+			apps(kernel.Const("CoreGo.HasRaceEq.nil"), emptyVC, rdG5)))
+	hasGlobRaceVC1 := apps(kernel.Const(opsem.HasExprGlobalRaceGlob), psRaceG5, vc0T1, mkNat(0), mkNat(5), i64IRTy, mkNat(1),
+		apps(kernel.Const(opsem.VCGetEqMk), vc0T1, mkNat(0)),
+		apps(kernel.Const("CoreGo.HasRaceEq.cons"), raceWrG5, emptyAccs, vc0T1, rdG5T1, mkBool(true), mkBool(false),
+			mkConflict(vc0T1, 1, 5, opsem.AccWrite, 1, 0, 5, opsem.AccRead, 1, true, false, 0, true),
+			apps(kernel.Const("CoreGo.HasRaceEq.nil"), vc0T1, rdG5T1)))
+	if _, err := env.Prove("step_init_mutex_base_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtInitMutex), globRaceE, mkNat(0)), l0, gRaceG5),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepInitMutexBRace), p0, mkNat(0), globRaceE, mkNat(0), l0, gRaceG5, hasGlobRaceVC0)); err != nil {
+		t.Fatalf("StepInitMutexBRace failed: %v", err)
+	}
+	if _, err := env.Prove("step_make_slice_len_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtMakeSlice), mkNat(7), globRaceE, u8IRTy), l0, gRaceG5),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepMakeSliceLRace), p0, mkNat(0), mkNat(7), globRaceE, u8IRTy, l0, gRaceG5, hasGlobRaceVC0)); err != nil {
+		t.Fatalf("StepMakeSliceLRace failed: %v", err)
+	}
+	if _, err := env.Prove("step_len_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtLen), mkNat(8), globRaceE), l0, gRaceG5),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepLenRace), p0, mkNat(0), mkNat(8), globRaceE, l0, gRaceG5, hasGlobRaceVC0)); err != nil {
+		t.Fatalf("StepLenRace failed: %v", err)
+	}
+	if _, err := env.Prove("step_copy_dst_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCopy), globRaceE, srcSlE), l0, gRaceG5),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepCopyDRace), p0, mkNat(0), globRaceE, srcSlE, l0, gRaceG5, hasGlobRaceVC0)); err != nil {
+		t.Fatalf("StepCopyDRace failed: %v", err)
+	}
+	if _, err := env.Prove("step_copy_src_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), apps(kernel.Const(opsem.StmtCopy), dstSlE, globRaceE), l0, gRaceG5),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepCopySRace), p0, mkNat(0), dstSlE, globRaceE, l0, gRaceG5, hasGlobRaceVC0)); err != nil {
+		t.Fatalf("StepCopySRace failed: %v", err)
+	}
+	if _, err := env.Prove("step_return_done_race",
+		apps(kernel.Const(opsem.Step), p0, mkNat(0),
+			apps(kernel.Const(opsem.ConfigRunning), kernel.App(kernel.Const(opsem.StmtReturnRun), mkList(exprTy, globRaceE)), l0, gRaceG5),
+			kernel.Const(opsem.ConfigUB)),
+		apps(kernel.Const(opsem.StepReturnDoneRace),
+			p0, mkNat(0), globRaceE, mkList(exprTy), emptyHeap, emptyVC, vc0T1, gRaceG5,
+			apps(kernel.Const(opsem.VCTickEqMk), emptyVC, mkNat(0)),
+			apps(kernel.Const(opsem.HasExprListGlobalRaceHead), psRaceG5, vc0T1, mkNat(0), globRaceE, mkList(exprTy), hasGlobRaceVC1))); err != nil {
+		t.Fatalf("StepReturnDoneRace failed: %v", err)
 	}
 
 	assertOnlyFoundationAxioms(t, env, env.Axioms())

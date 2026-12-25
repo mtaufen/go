@@ -775,8 +775,13 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 
 			calledIDs := make(map[int]int)
 			goIDs := make(map[int]int)
-			closureCallsPopOrPush := false
+			closureCallsPush := false
+			closureCallsPop := false
 			funcCalls := make(map[int][]int)
+			assertCount := make(map[int]int)
+			observeCount := make(map[int]int)
+			exprInvalid := 0
+			typeInvalid := 0
 
 			for fid, body := range progFuncs {
 				walkTerm(body, func(tm kernel.Term) {
@@ -786,15 +791,34 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 						return
 					}
 					switch name {
+					case opsem.ExprInvalid:
+						exprInvalid++
+					case opsem.TypeInvalid:
+						typeInvalid++
+					case opsem.StmtAssert:
+						assertCount[fid]++
+					case opsem.StmtObserve:
+						observeCount[fid]++
 					case opsem.StmtCall:
 						if len(a) == 3 {
-							if target, ok := decodeNatTerm(a[1]); ok {
-								calledIDs[target]++
-								funcCalls[fid] = append(funcCalls[fid], target)
-								symName := idToSym[fid]
-								targetName := idToSym[target]
-								if strings.Contains(symName, ".func") && (strings.HasSuffix(targetName, ".Pop") || strings.HasSuffix(targetName, ".Push")) {
-									closureCallsPopOrPush = true
+							target, ok := decodeNatTerm(a[1])
+							if !ok || target == 0 {
+								t.Errorf("Stmt.call with zero/invalid funcId in %s (sym=%q)", tc.pkg, idToSym[fid])
+								return
+							}
+							calledIDs[target]++
+							funcCalls[fid] = append(funcCalls[fid], target)
+							if _, exists := progFuncs[target]; !exists {
+								t.Errorf("Stmt.call targets missing funcId %d (%q) from %q", target, idToSym[target], idToSym[fid])
+							}
+							symName := idToSym[fid]
+							targetName := idToSym[target]
+							if strings.Contains(symName, ".func") {
+								if strings.HasSuffix(targetName, ".Push") {
+									closureCallsPush = true
+								}
+								if strings.HasSuffix(targetName, ".Pop") {
+									closureCallsPop = true
 								}
 							}
 						}
@@ -813,6 +837,13 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 						}
 					}
 				})
+			}
+
+			if exprInvalid > 0 {
+				t.Errorf("found %d CoreGo.Expr.invalid terms in %s", exprInvalid, tc.pkg)
+			}
+			if typeInvalid > 0 {
+				t.Logf("note: %d CoreGo.Type.invalid terms in %s", typeInvalid, tc.pkg)
 			}
 
 			matchSym := func(short string) (int, string, bool) {
@@ -851,8 +882,18 @@ func TestAcceptanceFaithfulness(t *testing.T) {
 			if tc.requireGo && len(goIDs) == 0 {
 				t.Errorf("expected at least one non-zero Stmt.go in %s", tc.pkg)
 			}
-			if tc.checkClosures && !closureCallsPopOrPush {
-				t.Errorf("expected ringbuf closure to call Push or Pop")
+			if tc.checkClosures && (!closureCallsPush || !closureCallsPop) {
+				t.Errorf("expected ringbuf closures to call BOTH Push (%v) and Pop (%v)", closureCallsPush, closureCallsPop)
+			}
+
+			if len(specs) == 0 {
+				t.Errorf("expected non-empty specs for %s", tc.pkg)
+			}
+			for _, s := range specs {
+				t.Logf("entry %d (%s): assert=%d observe=%d", s.EntryFuncID, idToSym[s.EntryFuncID], assertCount[s.EntryFuncID], observeCount[s.EntryFuncID])
+				if s.ModelEntryFuncID > 0 {
+					t.Logf("model entry %d (%s): assert=%d observe=%d", s.ModelEntryFuncID, idToSym[s.ModelEntryFuncID], assertCount[s.ModelEntryFuncID], observeCount[s.ModelEntryFuncID])
+				}
 			}
 
 			// Verify entry funcs for kvmap actually call RunImplScenario / RunModelScenario.
