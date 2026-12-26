@@ -132,6 +132,7 @@ type CmdFlags struct {
 	ErrorURL           bool         "help:\"print explanatory URL with error message if applicable\""
 	VerifyIR           string       "help:\"write full typed Unified IR to `file` for formal verification\""
 	VerifyIROnly       bool         "flag:\"verifyir-only\" help:\"exit after writing -verifyir output without emitting object files\""
+	VerifyCheck        bool         "help:\"enable controlled-concurrency verification instrumentation\""
 
 	// Configuration derived from flags; not a flag itself.
 	Cfg struct {

@@ -175,6 +175,10 @@ func InitConfig(config *ssa.Config) {
 	ir.Syms.Racereadrange = typecheck.LookupRuntimeFunc("racereadrange")
 	ir.Syms.Racewrite = typecheck.LookupRuntimeFunc("racewrite")
 	ir.Syms.Racewriterange = typecheck.LookupRuntimeFunc("racewriterange")
+	if base.Flag.VerifyCheck {
+		ir.Syms.VerifycheckRead = typecheck.LookupRuntimeFunc("verifycheckRead")
+		ir.Syms.VerifycheckWrite = typecheck.LookupRuntimeFunc("verifycheckWrite")
+	}
 	ir.Syms.TypeAssert = typecheck.LookupRuntimeFunc("typeAssert")
 	ir.Syms.WBZero = typecheck.LookupRuntimeFunc("wbZero")
 	ir.Syms.WBMove = typecheck.LookupRuntimeFunc("wbMove")
@@ -1576,6 +1580,16 @@ func (s *state) instrument2(t *types.Type, addr, addr2 *ssa.Value, kind instrume
 			fn = ir.Syms.Asanread
 		case instrumentWrite:
 			fn = ir.Syms.Asanwrite
+		default:
+			panic("unreachable")
+		}
+		needWidth = true
+	} else if base.Flag.VerifyCheck {
+		switch kind {
+		case instrumentRead:
+			fn = ir.Syms.VerifycheckRead
+		case instrumentWrite:
+			fn = ir.Syms.VerifycheckWrite
 		default:
 			panic("unreachable")
 		}

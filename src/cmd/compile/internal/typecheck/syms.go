@@ -84,6 +84,49 @@ func InitRuntime() {
 			base.Fatalf("unhandled declaration tag %v", d.tag)
 		}
 	}
+	if base.Flag.VerifyCheck {
+		initVerifyCheckRuntime()
+	}
+}
+
+func initVerifyCheckRuntime() {
+	bytePtr := types.NewPtr(types.ByteType)
+	anyType := types.Types[types.TANY]
+	anyPtr := types.NewPtr(anyType)
+	uintptrType := types.Types[types.TUINTPTR]
+	uintptrPtr := types.NewPtr(uintptrType)
+	unsafePtr := types.Types[types.TUNSAFEPTR]
+	uint32Type := types.Types[types.TUINT32]
+	intType := types.Types[types.TINT]
+	boolType := types.Types[types.TBOOL]
+	funcVoid := newSig(nil, nil)
+
+	decls := []struct {
+		name string
+		typ  *types.Type
+	}{
+		{"verifycheckPoint", newSig(params(uint32Type), nil)},
+		{"verifycheckBlock", newSig(nil, nil)},
+		{"verifycheckGo", newSig(params(funcVoid), params(funcVoid))},
+		{"verifycheckRead", newSig(params(uintptrType, uintptrType), nil)},
+		{"verifycheckWrite", newSig(params(uintptrType, uintptrType), nil)},
+		{"verifycheckAlloc", newSig(params(unsafePtr, uintptrType), nil)},
+		{"verifycheckChanSendPre", newSig(params(unsafePtr), nil)},
+		{"verifycheckChanSendPost", newSig(params(unsafePtr), nil)},
+		{"verifycheckChanRecvPre", newSig(params(unsafePtr), nil)},
+		{"verifycheckChanRecvPost", newSig(params(unsafePtr), nil)},
+		{"verifycheckChanClosePre", newSig(params(unsafePtr), nil)},
+		{"verifycheckChanClosePost", newSig(params(unsafePtr), nil)},
+		{"verifycheckSelectGo", newSig(params(bytePtr, bytePtr, uintptrPtr, intType, intType, boolType), params(intType, boolType))},
+		{"verifycheckMapIterStart", newSig(params(bytePtr, types.NewMap(anyType, anyType), anyPtr), nil)},
+		{"verifycheckMapRead", newSig(params(unsafePtr), nil)},
+		{"verifycheckMapWrite", newSig(params(unsafePtr), nil)},
+		{"verifycheckAtomicPre", newSig(params(unsafePtr, uint32Type), nil)},
+		{"verifycheckAtomicPost", newSig(params(unsafePtr, uint32Type), nil)},
+	}
+	for _, d := range decls {
+		importfunc(ir.Pkgs.Runtime.Lookup(d.name), d.typ)
+	}
 }
 
 // LookupRuntimeFunc looks up Go function name in package runtime. This function

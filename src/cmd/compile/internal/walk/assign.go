@@ -550,6 +550,9 @@ func (w *walkState) appendSlice(n *ir.CallExpr, init *ir.Nodes) ir.Node {
 		fn := typecheck.LookupRuntime("typedslicecopy", l1.Type().Elem(), l2.Type().Elem())
 		ptr1, len1 := w.backingArrayPtrLen(w.cheapExpr(slice, &nodes))
 		ptr2, len2 := w.backingArrayPtrLen(l2)
+		if w.verifyCheckEnabled() {
+			w.emitVerifyCheckCopyRange(&nodes, ptr1, len1, ptr2, len2, elemtype.Size())
+		}
 		ncopy = w.mkcall1(fn, types.Types[types.TINT], &nodes, reflectdata.AppendElemRType(w.curfunc, base.Pos, n), ptr1, len1, ptr2, len2)
 	} else if base.Flag.Cfg.Instrumenting && !base.Flag.CompilingRuntime {
 		// rely on runtime to instrument:
@@ -561,6 +564,9 @@ func (w *walkState) appendSlice(n *ir.CallExpr, init *ir.Nodes) ir.Node {
 
 		ptr1, len1 := w.backingArrayPtrLen(w.cheapExpr(slice, &nodes))
 		ptr2, len2 := w.backingArrayPtrLen(l2)
+		if w.verifyCheckEnabled() {
+			w.emitVerifyCheckCopyRange(&nodes, ptr1, len1, ptr2, len2, elemtype.Size())
+		}
 
 		fn := typecheck.LookupRuntime("slicecopy", ptr1.Type().Elem(), ptr2.Type().Elem())
 		ncopy = w.mkcall1(fn, types.Types[types.TINT], &nodes, ptr1, len1, ptr2, len2, ir.NewInt(base.Pos, elemtype.Size()))

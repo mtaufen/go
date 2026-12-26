@@ -250,6 +250,9 @@ func (w *walkState) walkRange(nrange *ir.RangeStmt) ir.Node {
 		keysym := th.Field(0).Sym
 		elemsym := th.Field(1).Sym // ditto
 		iterInit := "mapIterStart"
+		if w.verifyCheckEnabled() {
+			iterInit = "verifycheckMapIterStart"
+		}
 		iterNext := "mapIterNext"
 
 		fn := typecheck.LookupRuntime(iterInit, t.Key(), t.Elem(), th)
@@ -285,7 +288,14 @@ func (w *walkState) walkRange(nrange *ir.RangeStmt) ir.Node {
 		rhs := []ir.Node{ir.NewUnaryExpr(base.Pos, ir.ORECV, ha)}
 		a := ir.NewAssignListStmt(base.Pos, ir.OAS2RECV, lhs, rhs)
 		a.SetTypecheck(1)
-		nfor.Cond = ir.InitExpr([]ir.Node{a}, nfor.Cond)
+		condInit := []ir.Node{a}
+		if w.verifyCheckEnabled() {
+			chPtr := typecheck.ConvNop(w.curfunc, ha, types.Types[types.TUNSAFEPTR])
+			pre := w.mkcallstmt1(typecheck.LookupRuntime("verifycheckChanRecvPre"), chPtr)
+			post := w.mkcallstmt1(typecheck.LookupRuntime("verifycheckChanRecvPost"), chPtr)
+			condInit = []ir.Node{pre, a, post}
+		}
+		nfor.Cond = ir.InitExpr(condInit, nfor.Cond)
 		if v1 == nil {
 			body = nil
 		} else {

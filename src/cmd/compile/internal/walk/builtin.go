@@ -175,6 +175,9 @@ func (w *walkState) walkCopy(n *ir.BinaryExpr, init *ir.Nodes, runtimecall bool)
 		ptrL, lenL := w.backingArrayPtrLen(n.X)
 		n.Y = w.cheapExpr(n.Y, init)
 		ptrR, lenR := w.backingArrayPtrLen(n.Y)
+		if w.verifyCheckEnabled() {
+			w.emitVerifyCheckCopyRange(init, ptrL, lenL, ptrR, lenR, n.X.Type().Elem().Size())
+		}
 		return w.mkcall1(fn, n.Type(), init, reflectdata.CopyElemRType(w.curfunc, base.Pos, n), ptrL, lenL, ptrR, lenR)
 	}
 
@@ -187,6 +190,9 @@ func (w *walkState) walkCopy(n *ir.BinaryExpr, init *ir.Nodes, runtimecall bool)
 		ptrL, lenL := w.backingArrayPtrLen(n.X)
 		n.Y = w.cheapExpr(n.Y, init)
 		ptrR, lenR := w.backingArrayPtrLen(n.Y)
+		if w.verifyCheckEnabled() {
+			w.emitVerifyCheckCopyRange(init, ptrL, lenL, ptrR, lenR, n.X.Type().Elem().Size())
+		}
 
 		fn := typecheck.LookupRuntime("slicecopy", ptrL.Type().Elem(), ptrR.Type().Elem())
 
@@ -386,12 +392,20 @@ func (w *walkState) walkMakeMap(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
 			rand := w.mkcall("rand", types.Types[types.TUINT64], init)
 			seedSym := mapType.Field(1).Sym // m.seed see reflectdata/map.go
 			w.appendWalkStmt(init, ir.NewAssignStmt(base.Pos, ir.NewSelectorExpr(base.Pos, ir.ODOT, m, seedSym), typecheck.Conv(w.curfunc, rand, types.Types[types.TUINTPTR])))
-			return typecheck.ConvNop(w.curfunc, m, t)
+			res := typecheck.ConvNop(w.curfunc, m, t)
+			if w.verifyCheckEnabled() {
+				w.emitVerifyCheckAlloc(init, res, ir.NewInt(base.Pos, mapType.Size()))
+			}
+			return res
 		}
 		// Call runtime.makemap_small to allocate a
 		// map on the heap and initialize the map's seed field.
 		fn := typecheck.LookupRuntime("makemap_small", t.Key(), t.Elem())
-		return w.mkcall1(fn, n.Type(), init)
+		res := w.mkcall1(fn, n.Type(), init)
+		if w.verifyCheckEnabled() {
+			return w.emitVerifyCheckAllocTemp(init, res, ir.NewInt(base.Pos, mapType.Size()))
+		}
+		return res
 	}
 
 	if n.Esc() != ir.EscNone {
@@ -418,7 +432,11 @@ func (w *walkState) walkMakeMap(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
 	}
 
 	fn := typecheck.LookupRuntime(fnname, mapType, t.Key(), t.Elem())
-	return w.mkcall1(fn, n.Type(), init, reflectdata.MakeMapRType(w.curfunc, base.Pos, n), typecheck.Conv(w.curfunc, hint, argtype), m)
+	res := w.mkcall1(fn, n.Type(), init, reflectdata.MakeMapRType(w.curfunc, base.Pos, n), typecheck.Conv(w.curfunc, hint, argtype), m)
+	if w.verifyCheckEnabled() {
+		return w.emitVerifyCheckAllocTemp(init, res, ir.NewInt(base.Pos, mapType.Size()))
+	}
+	return res
 }
 
 // walkMakeSlice walks an OMAKESLICE node.
@@ -464,6 +482,9 @@ func (w *walkState) walkMakeSlice(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
 			arr := typecheck.TempAt(base.Pos, w.curfunc, t)
 			w.appendWalkStmt(init, ir.NewAssignStmt(base.Pos, arr, nil))  // zero temp
 			s := ir.NewSliceExpr(base.Pos, ir.OSLICE, arr, nil, len, nil) // arr[:len]
+			if w.verifyCheckEnabled() {
+				w.emitVerifyCheckAlloc(init, typecheck.NodAddr(w.curfunc, arr), ir.NewInt(base.Pos, t.Size()))
+			}
 			// The conv is necessary in case n.Type is named.
 			return w.walkExpr(typecheck.Expr(w.curfunc, typecheck.Conv(w.curfunc, s, n.Type())), init)
 		}
@@ -544,6 +565,10 @@ func (w *walkState) walkMakeSlice(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
 	cap = typecheck.Conv(w.curfunc, cap, types.Types[types.TINT])
 	s := ir.NewSliceHeaderExpr(base.Pos, t, ptr, len, cap)
 	w.appendWalkStmt(init, ir.NewAssignStmt(base.Pos, slice, s))
+	if w.verifyCheckEnabled() {
+		sz := ir.NewBinaryExpr(base.Pos, ir.OMUL, typecheck.Conv(w.curfunc, cap, types.Types[types.TUINTPTR]), ir.NewInt(base.Pos, t.Elem().Size()))
+		w.emitVerifyCheckAlloc(init, ir.NewUnaryExpr(base.Pos, ir.OSPTR, slice), sz)
+	}
 
 	return slice
 }
@@ -609,10 +634,17 @@ func (w *walkState) walkNew(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
 		if t.Size() > ir.MaxImplicitStackVarSize {
 			base.Fatalf("large ONEW with EscNone: %v", n)
 		}
-		return w.stackTempAddr(init, t)
+		res := w.stackTempAddr(init, t)
+		if w.verifyCheckEnabled() {
+			w.emitVerifyCheckAlloc(init, res, ir.NewInt(base.Pos, t.Size()))
+		}
+		return res
 	}
 	types.CalcSize(t)
 	n.MarkNonNil()
+	if w.verifyCheckEnabled() {
+		return w.emitVerifyCheckAllocTemp(init, n, ir.NewInt(base.Pos, t.Size()))
+	}
 	return n
 }
 
@@ -983,4 +1015,41 @@ func isByteCount(n ir.Node) bool {
 // is a correctness rewrite, not an optimization.
 func isChanLenCap(n ir.Node) bool {
 	return (n.Op() == ir.OLEN || n.Op() == ir.OCAP) && n.(*ir.UnaryExpr).X.Type().IsChan()
+}
+
+func (w *walkState) verifyCheckEnabled() bool {
+	return base.Flag.VerifyCheck && w.curfunc != nil && w.curfunc.Pragma&ir.Norace == 0 && !w.curfunc.ABIWrapper()
+}
+
+func (w *walkState) emitVerifyCheckAlloc(init *ir.Nodes, ptr, size ir.Node) {
+	uptr := typecheck.ConvNop(w.curfunc, typecheck.Expr(w.curfunc, ptr), types.Types[types.TUNSAFEPTR])
+	usz := typecheck.Conv(w.curfunc, typecheck.Expr(w.curfunc, size), types.Types[types.TUINTPTR])
+	w.appendWalkStmt(init, w.mkcallstmt1(typecheck.LookupRuntime("verifycheckAlloc"), uptr, usz))
+}
+
+func (w *walkState) emitVerifyCheckAllocTemp(init *ir.Nodes, expr, size ir.Node) ir.Node {
+	tmp := typecheck.TempAt(base.Pos, w.curfunc, expr.Type())
+	init.Append(typecheck.Stmt(w.curfunc, ir.NewAssignStmt(base.Pos, tmp, expr)))
+	w.emitVerifyCheckAlloc(init, tmp, size)
+	return tmp
+}
+
+func (w *walkState) emitVerifyCheckCopyRange(init *ir.Nodes, dstPtr, dstLen, srcPtr, srcLen ir.Node, elemSize int64) {
+	if elemSize == 0 {
+		return
+	}
+	nlen := typecheck.TempAt(base.Pos, w.curfunc, types.Types[types.TINT])
+	w.appendWalkStmt(init, ir.NewAssignStmt(base.Pos, nlen, dstLen))
+
+	nifMin := ir.NewIfStmt(base.Pos, ir.NewBinaryExpr(base.Pos, ir.OGT, nlen, srcLen), nil, nil)
+	nifMin.Body.Append(ir.NewAssignStmt(base.Pos, nlen, srcLen))
+	w.appendWalkStmt(init, nifMin)
+
+	nifPos := ir.NewIfStmt(base.Pos, ir.NewBinaryExpr(base.Pos, ir.OGT, nlen, ir.NewInt(base.Pos, 0)), nil, nil)
+	nbytes := ir.NewBinaryExpr(base.Pos, ir.OMUL, typecheck.Conv(w.curfunc, nlen, types.Types[types.TUINTPTR]), ir.NewInt(base.Pos, elemSize))
+	srcAddr := typecheck.ConvNop(w.curfunc, typecheck.ConvNop(w.curfunc, srcPtr, types.Types[types.TUNSAFEPTR]), types.Types[types.TUINTPTR])
+	dstAddr := typecheck.ConvNop(w.curfunc, typecheck.ConvNop(w.curfunc, dstPtr, types.Types[types.TUNSAFEPTR]), types.Types[types.TUINTPTR])
+	nifPos.Body.Append(w.mkcallstmt1(typecheck.LookupRuntime("verifycheckRead"), srcAddr, nbytes))
+	nifPos.Body.Append(w.mkcallstmt1(typecheck.LookupRuntime("verifycheckWrite"), dstAddr, nbytes))
+	w.appendWalkStmt(init, nifPos)
 }

@@ -36,13 +36,16 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 
 	// optimization: zero-case select
 	if ncas == 0 {
+		if w.verifyCheckEnabled() {
+			return []ir.Node{w.mkcallstmt("verifycheckBlock")}
+		}
 		return []ir.Node{w.mkcallstmt("block")}
 	}
 
 	// optimization: one-case select: single op.
 	lno := base.Pos
 	defer func() { base.Pos = lno }()
-	if ncas == 1 {
+	if ncas == 1 && (!w.verifyCheckEnabled() || cases[0].Comm == nil) {
 		cas := cases[0]
 		ir.SetPos(cas)
 		l := cas.Init()
@@ -99,7 +102,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 	}
 
 	// optimization: two-case select but one is default: single non-blocking op.
-	if ncas == 2 && dflt != nil {
+	if ncas == 2 && dflt != nil && !w.verifyCheckEnabled() {
 		cas := cases[0]
 		if cas == dflt {
 			cas = cases[1]
@@ -228,6 +231,9 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 	r := ir.NewAssignListStmt(base.Pos, ir.OAS2, nil, nil)
 	r.Lhs = []ir.Node{chosen, recvOK}
 	fn := typecheck.LookupRuntime("selectgo")
+	if w.verifyCheckEnabled() {
+		fn = typecheck.LookupRuntime("verifycheckSelectGo")
+	}
 	var fnInit ir.Nodes
 	r.Rhs = []ir.Node{w.mkcall1(fn, fn.Type().ResultsTuple(), &fnInit, bytePtrToIndex(w.curfunc, selv, 0), bytePtrToIndex(w.curfunc, order, 0), pc0, ir.NewInt(base.Pos, int64(nsends)), ir.NewInt(base.Pos, int64(nrecvs)), ir.NewBool(base.Pos, dflt == nil))}
 	init = append(init, fnInit...)

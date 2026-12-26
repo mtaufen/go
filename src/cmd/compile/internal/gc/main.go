@@ -31,6 +31,7 @@ import (
 	"cmd/compile/internal/stats"
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
+	"cmd/compile/internal/verifycheck"
 	"cmd/compile/internal/verifyir"
 	"cmd/internal/dwarf"
 	"cmd/internal/obj"
@@ -44,6 +45,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strings"
 )
 
 // handlePanic ensures that we print out an "internal compiler error" for any panic
@@ -178,10 +180,18 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		base.Flag.MSan = false
 		base.Flag.ASan = false
 	}
+	if base.Flag.VerifyCheck {
+		pkg := base.Ctxt.Pkgpath
+		if base.Flag.Std || base.Flag.CompilingRuntime || objabi.LookupPkgSpecial(pkg).NoInstrument ||
+			pkg == "github.com/mtaufen/go-verify" || pkg == "github.com/mtaufen/go-verify/checkrt" ||
+			strings.HasPrefix(pkg, "github.com/mtaufen/go-verify/checkrt/") {
+			base.Flag.VerifyCheck = false
+		}
+	}
 
 	ssagen.Arch.LinkArch.Init(base.Ctxt)
 	startProfile()
-	if base.Flag.Race || base.Flag.MSan || base.Flag.ASan {
+	if base.Flag.Race || base.Flag.MSan || base.Flag.ASan || base.Flag.VerifyCheck {
 		base.Flag.Cfg.Instrumenting = true
 	}
 	if base.Flag.Dwarf {
@@ -307,6 +317,10 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	var transformed []loopvar.VarAndLoop
 	for _, fn := range typecheck.Target.Funcs {
 		transformed = append(transformed, loopvar.ForCapture(fn)...)
+	}
+
+	if base.Flag.VerifyCheck {
+		verifycheck.Instrument(typecheck.Target)
 	}
 
 	// Build init task, if needed.
