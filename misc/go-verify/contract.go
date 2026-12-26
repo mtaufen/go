@@ -8,6 +8,16 @@ type Qualifier struct {
 	args []int
 }
 
+// Kind returns the qualifier kind name.
+func (q Qualifier) Kind() string {
+	return q.kind
+}
+
+// Args returns a copy of the qualifier argument indices.
+func (q Qualifier) Args() []int {
+	return slices.Clone(q.args)
+}
+
 // Pure qualifies a function as having no observable side effects.
 func Pure() Qualifier {
 	return Qualifier{kind: "pure"}
@@ -52,15 +62,21 @@ type RelContract struct {
 
 // AssumeContract assumes contract c holds for function fn.
 func AssumeContract(fn any, c Contract) {
-	_, _ = fn, c
+	if d := activeCheckDriver(); d != nil {
+		d.AssumeContract(fn, c)
+	}
 }
 
 // AssumeRelContract assumes relational contract c holds for function fn.
 func AssumeRelContract(fn any, c RelContract) {
-	_, _ = fn, c
+	if d := activeCheckDriver(); d != nil {
+		d.AssumeRelContract(fn, c)
+	}
 }
 
 // RefModel declares modelFn as a reference specification model for realFn.
 func RefModel(realFn, modelFn any) {
-	_, _ = realFn, modelFn
+	if d := activeCheckDriver(); d != nil {
+		d.RefModel(realFn, modelFn)
+	}
 }

@@ -30,10 +30,41 @@ const (
 )
 
 // DiskModel configures crash-consistency storage semantics.
-type DiskModel struct{}
+type DiskModel struct {
+	CrashOnWrite  bool
+	DropUnsynced  bool
+	ReorderWrites bool
+}
+
+// CrashOnFsyncDisk returns a DiskModel modeling crash-on-write, dropping
+// unsynced writes on crash, and write reordering before fsync.
+func CrashOnFsyncDisk() DiskModel {
+	return DiskModel{
+		CrashOnWrite:  true,
+		DropUnsynced:  true,
+		ReorderWrites: true,
+	}
+}
 
 // NetModel configures adversarial network delivery semantics.
-type NetModel struct{}
+type NetModel struct {
+	Drop             bool
+	Reorder          bool
+	Duplicate        bool
+	Partition        bool
+	EventualDelivery bool
+}
+
+// LossyNet returns a NetModel modeling message drops, reordering, duplication,
+// and network partitions without guaranteed eventual delivery.
+func LossyNet() NetModel {
+	return NetModel{
+		Drop:      true,
+		Reorder:   true,
+		Duplicate: true,
+		Partition: true,
+	}
+}
 
 // Env describes the execution model under which a verification property is
 // checked. Env values compose via With.
@@ -128,4 +159,52 @@ func (e Env) With(others ...Env) Env {
 		}
 	}
 	return out
+}
+
+// IsConcurrent reports whether e enables concurrent execution.
+func (e Env) IsConcurrent() bool {
+	return e.concurrent
+}
+
+// Fairness returns the configured scheduler fairness for e.
+func (e Env) Fairness() Fairness {
+	return e.fairness
+}
+
+// IsAtomic reports whether e enables atomic indivisible step semantics.
+func (e Env) IsAtomic() bool {
+	return e.atomic
+}
+
+// IsCrashable reports whether e enables crash/recovery storage semantics.
+func (e Env) IsCrashable() bool {
+	return e.crashable
+}
+
+// DiskModel returns the configured crash-consistency DiskModel for e.
+func (e Env) DiskModel() DiskModel {
+	return e.disk
+}
+
+// IsAdversarialNet reports whether e enables adversarial network semantics.
+func (e Env) IsAdversarialNet() bool {
+	return e.adversarialNet
+}
+
+// NetModel returns the configured adversarial NetModel for e.
+func (e Env) NetModel() NetModel {
+	return e.net
+}
+
+// IsCostTracked reports whether e enables execution cost/trace metric tracking.
+func (e Env) IsCostTracked() bool {
+	return e.costTracked
+}
+
+// HasMetric reports whether metric m is enabled in e.
+func (e Env) HasMetric(m Metric) bool {
+	if m < 0 || m >= 64 {
+		return false
+	}
+	return (e.metrics & (1 << uint(m))) != 0
 }
