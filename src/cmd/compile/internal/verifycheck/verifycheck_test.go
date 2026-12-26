@@ -229,6 +229,22 @@ func MultiWordRW(s []int, str string, iface any) ([]int, string, any) {
 	return GlobalSlice, GlobalStr, GlobalIface
 }
 
+func SelectMapLHS(ch chan int, m map[string]int, k string) {
+	select {
+	case m[k] = <-ch:
+		GlobalInt = 1
+	default:
+	}
+}
+
+func DeferMapFun(m map[string]func(), k string) {
+	defer m[k]()
+}
+
+func NestedAtomic(p, q *int64) {
+	atomic.StoreInt64(p, atomic.LoadInt64(q))
+}
+
 //go:norace
 func NoRaceFunc(p *int64) int64 {
 	*p = 123
@@ -328,6 +344,39 @@ func TestVerifyCheckEmitsAllHooks(t *testing.T) {
 	noRaceAsm := extractFuncAsm(asm, "NoRaceFunc")
 	if strings.Contains(noRaceAsm, "runtime.verifycheck") {
 		t.Errorf("NoRaceFunc should not contain any runtime.verifycheck calls:\n%s", noRaceAsm)
+	}
+
+	// Regression: select { case m[k] = <-ch: ... } must emit verifycheckMapWrite
+	// exactly once and strictly before the mapassign call (no nil mTmp / double instrumentation).
+	selMapAsm := extractFuncAsm(asm, "SelectMapLHS")
+	if count := strings.Count(selMapAsm, "runtime.verifycheckMapWrite("); count != 1 {
+		t.Errorf("SelectMapLHS expected exactly 1 runtime.verifycheckMapWrite call, got %d:\n%s", count, selMapAsm)
+	}
+	mwIdx := strings.Index(selMapAsm, "runtime.verifycheckMapWrite(")
+	maIdx := strings.Index(selMapAsm, "runtime.mapassign")
+	if mwIdx < 0 || maIdx < 0 || mwIdx > maIdx {
+		t.Errorf("SelectMapLHS expected runtime.verifycheckMapWrite before runtime.mapassign (mwIdx=%d, maIdx=%d):\n%s", mwIdx, maIdx, selMapAsm)
+	}
+
+	// Regression: defer m[k]() must instrument the map read on m[k].
+	deferMapAsm := extractFuncAsm(asm, "DeferMapFun")
+	if !strings.Contains(deferMapAsm, "runtime.verifycheckMapRead(") {
+		t.Errorf("DeferMapFun expected runtime.verifycheckMapRead:\n%s", deferMapAsm)
+	}
+
+	// Regression: atomic.StoreInt64(p, atomic.LoadInt64(q)) must not nest AtomicPre(p)
+	// around AtomicPre(q)..AtomicPost(q): order must be Pre, Post, Pre, Post.
+	nestedAsm := extractFuncAsm(asm, "NestedAtomic")
+	var atomicSeq []string
+	for _, line := range strings.Split(nestedAsm, "\n") {
+		if strings.Contains(line, "runtime.verifycheckAtomicPre(") {
+			atomicSeq = append(atomicSeq, "Pre")
+		} else if strings.Contains(line, "runtime.verifycheckAtomicPost(") {
+			atomicSeq = append(atomicSeq, "Post")
+		}
+	}
+	if got := strings.Join(atomicSeq, ","); got != "Pre,Post,Pre,Post" {
+		t.Errorf("NestedAtomic expected atomic hook sequence Pre,Post,Pre,Post, got %q:\n%s", got, nestedAsm)
 	}
 
 	// Verify excluded packages (-std and checkrt) do not emit verifycheck hooks.

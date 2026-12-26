@@ -185,10 +185,16 @@ func (in *fnInstrumenter) instrumentStmt(n ir.Node) []ir.Node {
 						recv.X = in.instrumentExpr(recv.X)
 					}
 					for i, lhs := range comm.Lhs {
-						var pre []ir.Node
-						comm.Lhs[i], pre = in.instrumentLHS(lhs)
-						if len(pre) > 0 {
-							cas.Body = append(pre, cas.Body...)
+						if lhs != nil && lhs.Op() == ir.OINDEXMAP {
+							idx := lhs.(*ir.IndexExpr)
+							idxPos := idx.Pos()
+							idx.X = in.instrumentExpr(idx.X)
+							idx.Index = in.instrumentExpr(idx.Index)
+							mTmp, mAs := in.tempAssign(idxPos, idx.X)
+							hook := in.mkRuntimeCall(idxPos, "verifycheckMapWrite", in.toUnsafePtr(idxPos, mTmp))
+							idx.X = ir.InitExpr([]ir.Node{mAs, hook}, mTmp)
+						} else {
+							comm.Lhs[i], _ = in.instrumentLHS(lhs)
 						}
 					}
 				}
@@ -198,9 +204,9 @@ func (in *fnInstrumenter) instrumentStmt(n ir.Node) []ir.Node {
 		return []ir.Node{n}
 
 	case *ir.GoDeferStmt:
-		if n.Op() == ir.OGO {
-			if call, ok := n.Call.(*ir.CallExpr); ok && call.Op() == ir.OCALLFUNC {
-				call.Fun = in.instrumentExpr(call.Fun)
+		if call, ok := n.Call.(*ir.CallExpr); ok && call.Op() == ir.OCALLFUNC {
+			call.Fun = in.instrumentExpr(call.Fun)
+			if n.Op() == ir.OGO {
 				goFn := typecheck.LookupRuntime("verifycheckGo")
 				arg := call.Fun
 				funcSig := types.NewSignature(nil, nil, nil)
@@ -269,12 +275,17 @@ func (in *fnInstrumenter) instrumentStmt(n ir.Node) []ir.Node {
 			n.Args[i] = in.instrumentExpr(a)
 		}
 		if op, ok := syncAtomicOp(n); ok {
-			arg0Tmp, arg0As := in.tempAssign(pos, n.Args[0])
-			n.Args[0] = arg0Tmp
+			out := make([]ir.Node, 0, len(n.Args)+3)
+			for i, a := range n.Args {
+				tmp, as := in.tempAssign(pos, a)
+				n.Args[i] = tmp
+				out = append(out, as)
+			}
+			arg0Tmp := n.Args[0]
 			opLit := ir.NewBasicLit(pos, types.Types[types.TUINT32], constant.MakeUint64(uint64(op)))
 			pre := in.mkRuntimeCall(pos, "verifycheckAtomicPre", in.toUnsafePtr(pos, arg0Tmp), opLit)
 			post := in.mkRuntimeCall(pos, "verifycheckAtomicPost", in.toUnsafePtr(pos, arg0Tmp), opLit)
-			return []ir.Node{arg0As, pre, n, post}
+			return append(out, pre, n, post)
 		}
 		return []ir.Node{n}
 
@@ -432,13 +443,19 @@ func (in *fnInstrumenter) instrumentExpr(n ir.Node) ir.Node {
 			n.Args[i] = in.instrumentExpr(a)
 		}
 		if op, ok := syncAtomicOp(n); ok && n.Type() != nil && !n.Type().IsTuple() {
-			arg0Tmp, arg0As := in.tempAssign(pos, n.Args[0])
-			n.Args[0] = arg0Tmp
+			stmts := make([]ir.Node, 0, len(n.Args)+3)
+			for i, a := range n.Args {
+				tmp, as := in.tempAssign(pos, a)
+				n.Args[i] = tmp
+				stmts = append(stmts, as)
+			}
+			arg0Tmp := n.Args[0]
 			opLit := ir.NewBasicLit(pos, types.Types[types.TUINT32], constant.MakeUint64(uint64(op)))
 			pre := in.mkRuntimeCall(pos, "verifycheckAtomicPre", in.toUnsafePtr(pos, arg0Tmp), opLit)
 			resTmp, resAs := in.tempAssign(pos, n)
 			post := in.mkRuntimeCall(pos, "verifycheckAtomicPost", in.toUnsafePtr(pos, arg0Tmp), opLit)
-			res = ir.InitExpr([]ir.Node{arg0As, pre, resAs, post}, resTmp)
+			stmts = append(stmts, pre, resAs, post)
+			res = ir.InitExpr(stmts, resTmp)
 		} else {
 			res = n
 		}
