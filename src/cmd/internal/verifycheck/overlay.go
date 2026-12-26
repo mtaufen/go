@@ -308,7 +308,7 @@ func VerifyCheckUntrackCurrent() {
 		// Backward-shift deletion preserves linear-probing chains with zero tombstones.
 		hole := found
 		j := (found + 1) & vcTableMask
-		for vcTable[j].gptr != 0 {
+		for j != found && vcTable[j].gptr != 0 {
 			k := vcHash(vcTable[j].gptr)
 			if (j > hole && (k <= hole || k > j)) || (j < hole && (k <= hole && k > j)) {
 				vcTable[hole] = vcTable[j]
