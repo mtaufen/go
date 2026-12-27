@@ -328,3 +328,63 @@ func TestScheduleJSONRoundTrip(t *testing.T) {
 		t.Fatalf("expected oracle-less Exists status=skipped, got %+v", results[1])
 	}
 }
+
+func TestDPORWithSelectAndForcedSteps(t *testing.T) {
+	// Interleave ChooseSelect and RecordForcedStep with ChooseGoroutine to
+	// verify dporDepth stays aligned and DPOR still discovers the conflict bug.
+	foundBug := false
+	exp := checkrt.NewDPORExplorer(checkrt.ExploreConfig{
+		MaxSchedules: 40,
+		Seed:         1,
+		EnableDPOR:   true,
+	})
+	for exp.NextSchedule() {
+		// Forced single-ready root step before concurrency begins.
+		exp.RecordForcedStep(1)
+		exp.ChooseSelect(1, []int{0})
+		exp.RecordAccess(1, checkrt.AccessKey{ObjID: 50, Offset: 0}, true)
+
+		p1, p2 := 0, 0
+		shared := 0
+		for p1 < 1 || p2 < 2 {
+			var ready []uint64
+			if p1 < 1 {
+				ready = append(ready, 1)
+			}
+			if p2 < 2 {
+				ready = append(ready, 2)
+			}
+			var chosen uint64
+			if len(ready) == 1 {
+				chosen = ready[0]
+				exp.RecordForcedStep(chosen)
+			} else {
+				chosen = exp.ChooseGoroutine(ready)
+			}
+			if chosen == 1 {
+				exp.ChooseSelect(1, []int{0, 1})
+				exp.RecordAccess(1, checkrt.AccessKey{ObjID: 77, Offset: 0}, true)
+				shared = 1
+				p1++
+			} else {
+				if p2 == 0 {
+					exp.RecordAccess(2, checkrt.AccessKey{ObjID: 77, Offset: 0}, true)
+					shared = 2
+				} else {
+					exp.RecordAccess(2, checkrt.AccessKey{ObjID: 77, Offset: 0}, false)
+					if shared != 2 {
+						foundBug = true
+					}
+				}
+				p2++
+			}
+		}
+		exp.FinishSchedule()
+		if foundBug {
+			break
+		}
+	}
+	if !foundBug {
+		t.Fatal("DPOR failed to find conflict bug when ChooseSelect and RecordForcedStep were interleaved")
+	}
+}

@@ -105,6 +105,7 @@ type chanState struct {
 	ptr         uintptr
 	cap         int
 	closed      bool
+	sendCount   int
 	closeVC     VClock
 	bufSendVCs  []VClock
 	bufRecvVCs  []VClock
@@ -271,6 +272,9 @@ func (s *Scheduler) recordFailureLocked(kind, msg string, gid uint64) {
 // FailAssertion records an assertion failure from verify.Run.Assert(false) and
 // aborts the current schedule cleanly.
 func (s *Scheduler) FailAssertion(msg string) {
+	if enterHook() {
+		defer exitHook()
+	}
 	gid, _ := currentTrackedGID()
 	s.recordFailure("assertion_failed", msg, gid)
 	panic(abortRunSentinel{})
@@ -364,6 +368,7 @@ func (s *Scheduler) scheduleNextLocked(selfGID uint64, site uint32) bool {
 	var nextGID uint64
 	if len(ready) == 1 {
 		nextGID = ready[0]
+		s.explorer.RecordForcedStep(nextGID)
 	} else {
 		nextGID = s.explorer.ChooseGoroutineAtSite(ready, site)
 	}
@@ -377,46 +382,59 @@ func (s *Scheduler) scheduleNextLocked(selfGID uint64, site uint32) bool {
 	return false
 }
 
-// waitForTurn releases s.mu, waits until g is woken or aborted, and panics
-// with abortRunSentinel if the run was aborted.
+// waitForTurn waits until g holds the scheduler token, enters a rendezvous,
+// or the run is aborted, looping so spurious wakeups cannot break single-token
+// execution.
 func (s *Scheduler) waitForTurn(g *schedG) {
-	select {
-	case <-g.wakeCh:
-	case <-s.abortCh:
-	}
-	s.mu.Lock()
-	aborted := s.aborted
-	s.mu.Unlock()
-	if aborted {
-		panic(abortRunSentinel{})
+	for {
+		select {
+		case <-g.wakeCh:
+		case <-s.abortCh:
+		}
+		s.mu.Lock()
+		if s.aborted {
+			s.mu.Unlock()
+			panic(abortRunSentinel{})
+		}
+		if s.currentGID == g.gid || g.inRendezvous {
+			select {
+			case <-g.wakeCh:
+			default:
+			}
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
 	}
 }
 
 func (s *Scheduler) waitForFirstTurn(gid uint64) bool {
-	enterHook()
-	defer exitHook()
+	if enterHook() {
+		defer exitHook()
+	}
 
-	s.mu.Lock()
-	g, ok := s.goroutines[gid]
-	if !ok || s.aborted {
+	for {
+		s.mu.Lock()
+		g, ok := s.goroutines[gid]
+		if !ok || s.aborted {
+			s.mu.Unlock()
+			return false
+		}
+		if s.currentGID == gid || g.inRendezvous {
+			select {
+			case <-g.wakeCh:
+			default:
+			}
+			s.mu.Unlock()
+			return true
+		}
 		s.mu.Unlock()
-		return false
-	}
-	if s.currentGID == gid {
-		s.mu.Unlock()
-		return true
-	}
-	s.mu.Unlock()
 
-	select {
-	case <-g.wakeCh:
-	case <-s.abortCh:
+		select {
+		case <-g.wakeCh:
+		case <-s.abortCh:
+		}
 	}
-
-	s.mu.Lock()
-	aborted := s.aborted
-	s.mu.Unlock()
-	return !aborted
 }
 
 func (s *Scheduler) onGoroutineExit(gid uint64) {
@@ -547,10 +565,35 @@ func (s *Scheduler) OnGo(fn func()) func() {
 	}
 }
 
+func purgeAddrMap[V any](m map[uintptr]V, start, end uintptr) {
+	if len(m) == 0 {
+		return
+	}
+	for k := range m {
+		if k >= start && k < end {
+			delete(m, k)
+		}
+	}
+}
+
 func (s *Scheduler) OnAlloc(ptr, size uintptr) {
 	s.mu.Lock()
 	if !s.aborted {
 		s.races.Alloc(ptr, size)
+		if ptr != 0 {
+			sz := size
+			if sz == 0 {
+				sz = 1
+			}
+			end := ptr + sz
+			purgeAddrMap(s.mutexes, ptr, end)
+			purgeAddrMap(s.rwMutexes, ptr, end)
+			purgeAddrMap(s.conds, ptr, end)
+			purgeAddrMap(s.wgs, ptr, end)
+			purgeAddrMap(s.onces, ptr, end)
+			purgeAddrMap(s.chans, ptr, end)
+			purgeAddrMap(s.atomicVCs, ptr, end)
+		}
 		s.allocCount++
 	}
 	s.mu.Unlock()
@@ -986,19 +1029,19 @@ func (s *Scheduler) OnRWMutexUnlock(addr uintptr) bool {
 	g.vc.Tick(g.gid)
 	m.writer = false
 	m.writerOwner = 0
-	if len(m.readWaiters) > 0 {
+	if len(m.writeWaiters) > 0 {
+		wGID := m.writeWaiters[0]
+		m.writeWaiters = m.writeWaiters[1:]
+		if wg, ok := s.goroutines[wGID]; ok && wg.state == stateBlocked {
+			wg.state = stateRunnable
+		}
+	} else if len(m.readWaiters) > 0 {
 		for _, rGID := range m.readWaiters {
 			if rg, ok := s.goroutines[rGID]; ok && rg.state == stateBlocked {
 				rg.state = stateRunnable
 			}
 		}
 		m.readWaiters = m.readWaiters[:0]
-	} else if len(m.writeWaiters) > 0 {
-		wGID := m.writeWaiters[0]
-		m.writeWaiters = m.writeWaiters[1:]
-		if wg, ok := s.goroutines[wGID]; ok && wg.state == stateBlocked {
-			wg.state = stateRunnable
-		}
 	}
 	s.mu.Unlock()
 	return true
@@ -1435,8 +1478,9 @@ func (s *Scheduler) OnChanSendPre(info ChanInfo) {
 		}
 		if curInfo.Cap > 0 {
 			if curInfo.QCount < curInfo.Cap {
-				// Non-blocking buffered send.
-				if len(c.bufRecvVCs) > 0 {
+				// Non-blocking buffered send: k-th recv HB (k+Cap)-th send.
+				c.sendCount++
+				if c.sendCount > curInfo.Cap && len(c.bufRecvVCs) > 0 {
 					g.vc.Join(c.bufRecvVCs[0])
 					c.bufRecvVCs = c.bufRecvVCs[1:]
 				}
@@ -1668,7 +1712,8 @@ func (s *Scheduler) OnSelect(cases []ChanInfo, hasDefault bool) int {
 					return chosen
 				}
 				if ci.Cap > 0 {
-					if len(c.bufRecvVCs) > 0 {
+					c.sendCount++
+					if c.sendCount > ci.Cap && len(c.bufRecvVCs) > 0 {
 						g.vc.Join(c.bufRecvVCs[0])
 						c.bufRecvVCs = c.bufRecvVCs[1:]
 					}

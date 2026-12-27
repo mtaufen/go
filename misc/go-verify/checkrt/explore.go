@@ -114,6 +114,7 @@ type Explorer struct {
 	dporPrefix     []uint64
 	dporHasNext    bool
 	dporExhausted  bool
+	dporDepth      int
 	dporCurStepIdx int
 
 	// Coverage bitmap from verifycheckPoint(site)
@@ -186,6 +187,7 @@ func (e *Explorer) startRun(seed, inputSeed uint64) {
 	e.replayIdx = 0
 	e.mapSeedIdx = 0
 	e.usedInputs = false
+	e.dporDepth = 0
 	e.dporCurStepIdx = -1
 
 	// Initialize PCT priorities and priority-change points for this schedule.
@@ -311,14 +313,14 @@ func (e *Explorer) ChooseGoroutineAtSite(ready []uint64, site uint32) uint64 {
 
 	// 2. DPOR mode (while backtrack tree is active).
 	if chosen == 0 && e.cfg.EnableDPOR && e.dporHasNext {
-		stepIdx := e.step
-		if stepIdx < len(e.dporPrefix) && slices.Contains(sorted, e.dporPrefix[stepIdx]) {
-			chosen = e.dporPrefix[stepIdx]
+		depth := e.dporDepth
+		if depth < len(e.dporPrefix) && slices.Contains(sorted, e.dporPrefix[depth]) {
+			chosen = e.dporPrefix[depth]
 		} else {
 			// Pick first ready goroutine not in sleep set (if node exists).
 			chosen = sorted[0]
-			if stepIdx < len(e.dporStack) {
-				node := e.dporStack[stepIdx]
+			if depth < len(e.dporStack) {
+				node := e.dporStack[depth]
 				for _, g := range sorted {
 					if !node.done[g] && !node.sleep[g] {
 						chosen = g
@@ -328,9 +330,9 @@ func (e *Explorer) ChooseGoroutineAtSite(ready []uint64, site uint32) uint64 {
 			}
 		}
 
-		// Ensure dporStack has a node at stepIdx.
-		if stepIdx < len(e.dporStack) {
-			node := e.dporStack[stepIdx]
+		// Ensure dporStack has a node at depth.
+		if depth < len(e.dporStack) {
+			node := e.dporStack[depth]
 			node.ready = sorted
 			node.chosen = chosen
 			node.accesses = node.accesses[:0]
@@ -344,7 +346,8 @@ func (e *Explorer) ChooseGoroutineAtSite(ready []uint64, site uint32) uint64 {
 			}
 			e.dporStack = append(e.dporStack, node)
 		}
-		e.dporCurStepIdx = stepIdx
+		e.dporCurStepIdx = depth
+		e.dporDepth++
 	}
 
 	// 3. PCT depth-d priority-change scheduler.
@@ -361,6 +364,35 @@ func (e *Explorer) ChooseGoroutineAtSite(ready []uint64, site uint32) uint64 {
 	})
 	e.step++
 	return chosen
+}
+
+// RecordForcedStep records a non-branching single-ready scheduling transition
+// so DPOR attributes subsequent accesses to gid rather than the previous GID.
+func (e *Explorer) RecordForcedStep(gid uint64) {
+	if !e.cfg.EnableDPOR || !e.dporHasNext || gid == 0 {
+		return
+	}
+	if e.dporCurStepIdx >= 0 && e.dporCurStepIdx < len(e.dporStack) && e.dporStack[e.dporCurStepIdx].chosen == gid {
+		return
+	}
+	depth := e.dporDepth
+	if depth < len(e.dporStack) {
+		node := e.dporStack[depth]
+		node.ready = []uint64{gid}
+		node.chosen = gid
+		node.accesses = node.accesses[:0]
+	} else {
+		node := &dporNode{
+			ready:     []uint64{gid},
+			chosen:    gid,
+			done:      make(map[uint64]bool),
+			backtrack: make(map[uint64]bool),
+			sleep:     make(map[uint64]bool),
+		}
+		e.dporStack = append(e.dporStack, node)
+	}
+	e.dporCurStepIdx = depth
+	e.dporDepth++
 }
 
 func (e *Explorer) choosePCT(sorted []uint64) uint64 {
@@ -439,12 +471,9 @@ func (e *Explorer) RecordAccess(gid uint64, key AccessKey, isWrite bool) {
 	// Scan backward for the nearest conflicting transition executed by a different goroutine.
 	for j := e.dporCurStepIdx - 1; j >= 0; j-- {
 		prev := e.dporStack[j]
-		if prev.chosen == gid {
-			continue
-		}
 		conflict := false
 		for _, a := range prev.accesses {
-			if a.key == key && (isWrite || a.isWrite) {
+			if a.gid != gid && a.key == key && (isWrite || a.isWrite) {
 				conflict = true
 				break
 			}
@@ -486,9 +515,9 @@ func (e *Explorer) FinishSchedule() Schedule {
 	}
 
 	if e.cfg.EnableDPOR && e.dporHasNext {
-		// Trim stack to actual length of this run.
-		if e.dporCurStepIdx+1 < len(e.dporStack) {
-			e.dporStack = e.dporStack[:e.dporCurStepIdx+1]
+		// Trim stack to actual DPOR depth of this run.
+		if e.dporDepth < len(e.dporStack) {
+			e.dporStack = e.dporStack[:e.dporDepth]
 		}
 		// Mark the leaf's chosen gid as done and backtrack up the stack.
 		e.dporHasNext = false

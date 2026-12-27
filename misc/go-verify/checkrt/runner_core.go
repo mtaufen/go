@@ -3,6 +3,7 @@ package checkrt
 import (
 	"fmt"
 	"slices"
+	"sync"
 
 	verify "github.com/mtaufen/go-verify"
 )
@@ -96,6 +97,7 @@ func (r *Runner) Check(spec verify.PropSpec) {
 
 // runDriver implements verify.RunDriver for a single scheduled run.
 type runDriver struct {
+	mu           sync.Mutex
 	sched        *Scheduler
 	exp          *Explorer
 	secretPRNG   *splitMix64
@@ -119,28 +121,58 @@ func (d *runDriver) Assert(cond bool) {
 }
 
 func (d *runDriver) Observe(vals ...any) {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.observations = append(d.observations, fmt.Sprint(vals...))
 }
 
 func (d *runDriver) Requires(pred verify.Pred) {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if pred != nil {
 		d.reqPreds = append(d.reqPreds, pred)
 	}
 }
 
 func (d *runDriver) Int(min, max int) int {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.exp.InputInt(min, max)
 }
 
 func (d *runDriver) Bool() bool {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.exp.InputBool()
 }
 
 func (d *runDriver) Bytes(maxLen int) []byte {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.exp.InputBytes(maxLen)
 }
 
 func (d *runDriver) SecretInt(min, max int) int {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if max <= min {
 		return min
 	}
@@ -149,6 +181,11 @@ func (d *runDriver) SecretInt(min, max int) int {
 }
 
 func (d *runDriver) SecretBytes(maxLen int) []byte {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if maxLen <= 0 {
 		return nil
 	}
@@ -164,6 +201,9 @@ func (d *runDriver) Disk() verify.VirtualFS { return nil }
 func (d *runDriver) Net() verify.VirtualNet { return nil }
 
 func (d *runDriver) Metrics() verify.TraceMetrics {
+	if enterHook() {
+		defer exitHook()
+	}
 	d.sched.mu.Lock()
 	defer d.sched.mu.Unlock()
 	m := verify.TraceMetrics{
@@ -185,6 +225,11 @@ func (d *runDriver) Metrics() verify.TraceMetrics {
 }
 
 func (d *runDriver) StepState(hash uint64) {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.stateHashes = append(d.stateHashes, hash)
 }
 

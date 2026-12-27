@@ -463,4 +463,106 @@ func TestScenario6_DirtyGlobalsDetection(t *testing.T) {
 		t.Fatalf("expected DirtyGlobals == true after writing package global, got %+v", checked)
 	}
 }
+
+func TestScenario7_ReviewRegressions(t *testing.T) {
+	cfg := checkrt.ExploreConfig{MaxSchedules: 25, Seed: 9, PCTDepth: 2, EnableDPOR: true}
+
+	t.Run("rwmutex_mixed_reader_writer_waiters", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyRWMutexMixedWaiters", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var rw sync.RWMutex
+				val := 0
+				rw.Lock()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				// Reader waiting while writer holds lock.
+				go func() {
+					defer wg.Done()
+					rw.RLock()
+					_ = val
+					rw.RUnlock()
+				}()
+				// Second writer also waiting while first writer holds lock.
+				go func() {
+					defer wg.Done()
+					rw.Lock()
+					val = 2
+					rw.Unlock()
+				}()
+				// Yield via a small loop so both reader & writer queue up before Unlock.
+				for range 3 {
+					val = 1
+				}
+				rw.Unlock()
+				wg.Wait()
+				r.Assert(val == 2)
+			})
+		})
+		requireChecked(t, res)
+	})
+
+	t.Run("buffered_chan_cap2_no_spurious_hb", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyBufferedCap2Race", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				ch := make(chan int, 2)
+				shared := 0
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					ch <- 1
+					// 2nd send on Cap=2 does NOT happen-after 1st recv in Go's memory model.
+					ch <- 2
+					_ = shared
+				}()
+				go func() {
+					defer wg.Done()
+					<-ch
+					shared = 42
+				}()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "data_race")
+	})
+
+	t.Run("run_driver_methods_under_verifycheck", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyRunDriverMethods", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					n := r.Int(1, 5)
+					r.Observe("g1", n)
+					m := r.Metrics()
+					r.Assert(m.Steps >= 0)
+				}()
+				go func() {
+					defer wg.Done()
+					b := r.Bool()
+					r.Observe("g2", b)
+					m := r.Metrics()
+					r.Assert(m.Allocs >= 0)
+				}()
+				wg.Wait()
+			})
+		})
+		requireChecked(t, res)
+
+		failRes := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyRunDriverAssertFail", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					r.Observe("about-to-fail")
+					r.Assert(false)
+				}()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, failRes, "assertion_failed")
+	})
+}
 `
