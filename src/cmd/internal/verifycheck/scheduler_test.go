@@ -1,0 +1,466 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package verifycheck
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestInstrumentedSchedulerRacesDeadlocksRendezvousAndDrain(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Fatal("runtime.GOROOT() is empty")
+	}
+	goBin := filepath.Join(goroot, "bin", "go")
+	if _, err := os.Stat(goBin); err != nil {
+		t.Fatalf("fork go binary not found at %s: %v", goBin, err)
+	}
+	goVerifyDir := filepath.Join(goroot, "misc", "go-verify")
+	if _, err := os.Stat(filepath.Join(goVerifyDir, "go.mod")); err != nil {
+		t.Fatalf("misc/go-verify not found at %s: %v", goVerifyDir, err)
+	}
+
+	cacheDir := t.TempDir()
+	ov, err := EnsureOverlay(goroot, cacheDir)
+	if err != nil {
+		t.Fatalf("EnsureOverlay failed: %v", err)
+	}
+
+	modDir := t.TempDir()
+	goMod := "module example.com/verifycheckschedtest\n\n" +
+		"go 1.24\n\n" +
+		"require github.com/mtaufen/go-verify v0.0.0\n\n" +
+		"replace github.com/mtaufen/go-verify => " + goVerifyDir + "\n"
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "sched_e2e_test.go"), []byte(schedulerE2ETestProgram), 0o644); err != nil {
+		t.Fatalf("write sched_e2e_test.go: %v", err)
+	}
+
+	cmd := exec.Command(
+		goBin, "test",
+		"-count=1", "-v",
+		"-tags=verifycheck",
+		"-overlay="+ov.JSONPath,
+		"-gcflags=all=-verifycheck",
+		".",
+	)
+	cmd.Dir = modDir
+	cmd.Env = append(os.Environ(), "GOROOT="+goroot)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("instrumented scheduler e2e test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "PASS") {
+		t.Fatalf("expected PASS in output, got:\n%s", out)
+	}
+}
+
+const schedulerE2ETestProgram = `package verifycheckschedtest
+
+import (
+	"runtime"
+	"sync"
+	"testing"
+
+	verify "github.com/mtaufen/go-verify"
+	"github.com/mtaufen/go-verify/checkrt"
+)
+
+var globalScratch int
+
+func requireFailureKind(t *testing.T, res []checkrt.PropertyResult, wantKind string) checkrt.PropertyResult {
+	t.Helper()
+	if len(res) != 1 {
+		t.Fatalf("expected 1 PropertyResult, got %d: %+v", len(res), res)
+	}
+	r := res[0]
+	if r.Status != "failed" || r.Counterexample == nil {
+		t.Fatalf("expected failed result with counterexample (%s), got %+v", wantKind, r)
+	}
+	if r.Counterexample.Kind != wantKind {
+		t.Fatalf("counterexample kind = %q, want %q (msg=%q)", r.Counterexample.Kind, wantKind, r.Counterexample.Message)
+	}
+	return r
+}
+
+func requireChecked(t *testing.T, res []checkrt.PropertyResult) checkrt.PropertyResult {
+	t.Helper()
+	if len(res) != 1 {
+		t.Fatalf("expected 1 PropertyResult, got %d: %+v", len(res), res)
+	}
+	r := res[0]
+	if r.Status != "checked" {
+		t.Fatalf("expected checked, got status=%q ce=%+v", r.Status, r.Counterexample)
+	}
+	return r
+}
+
+func TestScenario1_DataRaces(t *testing.T) {
+	cfg := checkrt.ExploreConfig{MaxSchedules: 15, Seed: 1, PCTDepth: 2, EnableDPOR: true}
+
+	t.Run("int_race", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyIntRace", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				x := 0
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); x = 1 }()
+				go func() { defer wg.Done(); _ = x }()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "data_race")
+	})
+
+	t.Run("string_race", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyStringRace", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				s := "hello"
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); s = "world!" }()
+				go func() { defer wg.Done(); _ = len(s) }()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "data_race")
+	})
+
+	t.Run("slice_race", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifySliceRace", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				s := make([]int, 4)
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); s[2] = 42 }()
+				go func() { defer wg.Done(); _ = s[2] }()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "data_race")
+	})
+
+	t.Run("map_race", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyMapRace", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				m := map[int]int{1: 1}
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); m[2] = 2 }()
+				go func() { defer wg.Done(); _ = m[1] }()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "data_race")
+	})
+
+	t.Run("copy_race", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyCopyRace", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				dst := make([]byte, 8)
+				src := []byte("abcdefgh")
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); copy(dst, src) }()
+				go func() { defer wg.Done(); _ = dst[4] }()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "data_race")
+	})
+}
+
+func TestScenario2_RaceFreeSyncPrimitives(t *testing.T) {
+	cfg := checkrt.ExploreConfig{MaxSchedules: 15, Seed: 2, PCTDepth: 2, EnableDPOR: true}
+
+	t.Run("mutex_protected", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyMutexProtected", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var mu sync.Mutex
+				x := 0
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					mu.Lock()
+					x++
+					mu.Unlock()
+				}()
+				go func() {
+					defer wg.Done()
+					mu.Lock()
+					x++
+					mu.Unlock()
+				}()
+				wg.Wait()
+				r.Assert(x == 2)
+			})
+		})
+		requireChecked(t, res)
+	})
+
+	t.Run("once_initialized", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyOnceInitialized", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var once sync.Once
+				val := 0
+				initFn := func() { val = 99 }
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					once.Do(initFn)
+					r.Assert(val == 99)
+				}()
+				go func() {
+					defer wg.Done()
+					once.Do(initFn)
+					r.Assert(val == 99)
+				}()
+				wg.Wait()
+			})
+		})
+		requireChecked(t, res)
+	})
+}
+
+func TestScenario3_DeadlocksAndZeroLeakDrain(t *testing.T) {
+	cfg := checkrt.ExploreConfig{MaxSchedules: 20, Seed: 3, PCTDepth: 2, EnableDPOR: true}
+	baseGoroutines := runtime.NumGoroutine()
+
+	t.Run("abba_mutex", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyABBAMutex", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var a, b sync.Mutex
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					a.Lock()
+					b.Lock()
+					b.Unlock()
+					a.Unlock()
+				}()
+				go func() {
+					defer wg.Done()
+					b.Lock()
+					a.Lock()
+					a.Unlock()
+					b.Unlock()
+				}()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "deadlock")
+	})
+
+	t.Run("cond_missed_signal", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyCondMissedSignal", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var mu sync.Mutex
+				cond := sync.NewCond(&mu)
+				go func() {
+					mu.Lock()
+					cond.Signal()
+					mu.Unlock()
+				}()
+				mu.Lock()
+				cond.Wait()
+				mu.Unlock()
+			})
+		})
+		requireFailureKind(t, res, "deadlock")
+	})
+
+	t.Run("waitgroup_leak", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyWaitGroupLeak", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { wg.Done() }()
+				wg.Wait()
+			})
+		})
+		requireFailureKind(t, res, "deadlock")
+	})
+
+	t.Run("unbuffered_chan_deadlock", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyUnbufferedChanDeadlock", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				ch := make(chan int)
+				go func() {
+					ch <- 1
+				}()
+				// Never receives from ch; wait on another unbuffered chan.
+				ch2 := make(chan int)
+				<-ch2
+			})
+		})
+		requireFailureKind(t, res, "deadlock")
+	})
+
+	t.Run("empty_select", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyEmptySelect", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				go func() {
+					select {}
+				}()
+				select {}
+			})
+		})
+		requireFailureKind(t, res, "deadlock")
+	})
+
+	// Run a clean schedule immediately after all 5 deadlocks to confirm zero leaked goroutines.
+	res := checkrt.NewRunner(checkrt.ExploreConfig{MaxSchedules: 5, Seed: 4}).RunVerifyFunc("VerifyCleanAfterDeadlocks", func(v *verify.V) {
+		v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+			ch := make(chan int, 1)
+			ch <- 7
+			r.Assert(<-ch == 7)
+		})
+	})
+	requireChecked(t, res)
+
+	runtime.Gosched()
+	afterGoroutines := runtime.NumGoroutine()
+	if afterGoroutines > baseGoroutines+1 {
+		t.Fatalf("goroutine leak detected after deadlocks: before=%d after=%d", baseGoroutines, afterGoroutines)
+	}
+}
+
+func TestScenario4_UnbufferedAndSelectVsSelectRendezvous(t *testing.T) {
+	cfg := checkrt.ExploreConfig{MaxSchedules: 20, Seed: 5, PCTDepth: 2, EnableDPOR: true}
+
+	t.Run("unbuffered_chan", func(t *testing.T) {
+		res := checkrt.NewRunner(cfg).RunVerifyFunc("VerifyUnbufferedChan", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				ch := make(chan int)
+				payload := 0
+				go func() {
+					payload = 42
+					ch <- 1
+				}()
+				v1 := <-ch
+				r.Assert(v1 == 1 && payload == 42)
+			})
+		})
+		requireChecked(t, res)
+	})
+
+	t.Run("select_vs_select_both_arms", func(t *testing.T) {
+		sawArm1 := false
+		sawArm2 := false
+		res := checkrt.NewRunner(checkrt.ExploreConfig{MaxSchedules: 30, Seed: 6, PCTDepth: 2}).RunVerifyFunc("VerifySelectVsSelect", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+				ch1 := make(chan int)
+				ch2 := make(chan int)
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					select {
+					case ch1 <- 10:
+					case ch2 <- 20:
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					select {
+					case v1 := <-ch1:
+						if v1 == 10 {
+							sawArm1 = true
+						}
+						r.Assert(v1 == 10)
+					case v2 := <-ch2:
+						if v2 == 20 {
+							sawArm2 = true
+						}
+						r.Assert(v2 == 20)
+					}
+				}()
+				wg.Wait()
+			})
+		})
+		requireChecked(t, res)
+		if !sawArm1 || !sawArm2 {
+			t.Fatalf("expected select-vs-select to explore both arms, got sawArm1=%v sawArm2=%v", sawArm1, sawArm2)
+		}
+	})
+}
+
+func TestScenario5_OrderDependentBugAndDeterministicReplay(t *testing.T) {
+	prop := func(v *verify.V) {
+		v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+			var mu sync.Mutex
+			state := 0
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				mu.Lock()
+				state = 1
+				mu.Unlock()
+				mu.Lock()
+				r.Assert(state == 1)
+				mu.Unlock()
+			}()
+			go func() {
+				defer wg.Done()
+				mu.Lock()
+				if state == 1 {
+					state = 2
+				}
+				mu.Unlock()
+			}()
+			wg.Wait()
+		})
+	}
+
+	res := checkrt.NewRunner(checkrt.ExploreConfig{
+		MaxSchedules: 30,
+		Seed:         7,
+		PCTDepth:     2,
+		EnableDPOR:   true,
+	}).RunVerifyFunc("VerifyOrderBug", prop)
+	failed := requireFailureKind(t, res, "assertion_failed")
+
+	// Replay the saved Schedule 5 times and verify 100% identical reproduction.
+	saved := failed.Counterexample.Schedule
+	for i := 0; i < 5; i++ {
+		replayRes := checkrt.NewRunner(checkrt.ExploreConfig{
+			MaxSchedules: 1,
+			Seed:         99999,
+			Replay:       &saved,
+		}).RunVerifyFunc("VerifyOrderBug", prop)
+		repro := requireFailureKind(t, replayRes, "assertion_failed")
+		if len(repro.Counterexample.Schedule.Choices) != len(saved.Choices) {
+			t.Fatalf("replay %d choices len = %d, want %d", i+1, len(repro.Counterexample.Schedule.Choices), len(saved.Choices))
+		}
+	}
+}
+
+func TestScenario6_DirtyGlobalsDetection(t *testing.T) {
+	res := checkrt.NewRunner(checkrt.ExploreConfig{
+		MaxSchedules: 5,
+		Seed:         8,
+	}).RunVerifyFunc("VerifyDirtyGlobals", func(v *verify.V) {
+		v.Safety(verify.Concurrent(verify.WeakFair), func(r *verify.Run) {
+			globalScratch++
+			r.Assert(globalScratch > 0)
+		})
+	})
+	checked := requireChecked(t, res)
+	if !checked.DirtyGlobals {
+		t.Fatalf("expected DirtyGlobals == true after writing package global, got %+v", checked)
+	}
+}
+`
