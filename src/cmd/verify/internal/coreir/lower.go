@@ -52,14 +52,22 @@ func Lower(pkg *verifyir.Package) (*Program, error) {
 		if err := l.checkSym(td.Sym, "type "+td.Sym); err != nil {
 			return nil, err
 		}
-		t, err := l.lowerType(td.Underlying, "type "+td.Sym, false)
+		isExternal := pkg.PkgPath != "" && strings.Contains(td.Sym, ".") && !strings.HasPrefix(td.Sym, pkg.PkgPath+".")
+		t, err := l.lowerType(td.Underlying, "type "+td.Sym, isExternal)
 		if err != nil {
+			if isExternal {
+				l.prog.Types[td.Sym] = Type{Kind: TypeInvalid, Sym: td.Sym}
+				continue
+			}
 			return nil, err
 		}
 		t.Sym = td.Sym
 		for _, m := range td.Methods {
 			ms, err := l.lowerMethodSig(m, "type "+td.Sym)
 			if err != nil {
+				if isExternal {
+					continue
+				}
 				return nil, err
 			}
 			t.Methods = append(t.Methods, ms)
@@ -396,6 +404,21 @@ func (l *lowerer) lowerFunc(fd verifyir.FuncDecl) (*Func, error) {
 			return nil, err
 		}
 		fn.Results = append(fn.Results, lr)
+	}
+	if strings.HasPrefix(fd.Sym, "github.com/mtaufen/go-verify.Declassify[") && len(fn.Params) > 0 {
+		// Stenciled verify.Declassify[T](v T) T is a pure identity marker in
+		// Core Go IR; strip Rung 1 CheckDriver harness plumbing so proof
+		// propositions remain invariant across Rung 1 runtime hooks.
+		vParam := fn.Params[len(fn.Params)-1]
+		fn.Body = []Stmt{{
+			Kind: StmtReturn,
+			Results: []Expr{{
+				Kind: ExprIdent,
+				Name: vParam.Name,
+				Type: vParam.Type,
+			}},
+		}}
+		return fn, nil
 	}
 	for _, loc := range fd.Locals {
 		ll, err := l.lowerVar(loc, ctx, false)

@@ -21,6 +21,7 @@ import (
 	"slices"
 
 	"cmd/internal/objabi"
+	"cmd/internal/verifycheck"
 	"cmd/internal/verifyir"
 	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/elab"
@@ -43,6 +44,11 @@ type Config struct {
 	TCBReport       bool
 	JSON            bool
 	OutVSum         string
+	CheckSchedules  int
+	CheckSeed       uint64
+	Replay          string
+	CheckIsolate    bool
+	CheckReportPath string
 }
 
 type obligationSummary struct {
@@ -53,14 +59,17 @@ type obligationSummary struct {
 }
 
 type result struct {
-	PkgPath     string              `json:"pkgPath"`
-	Mode        string              `json:"mode"`
-	Status      string              `json:"status"`
-	Obligations []obligationSummary `json:"obligations,omitempty"`
-	Theorems    []string            `json:"theorems,omitempty"`
-	Diagnostics []elab.Diagnostic   `json:"diagnostics,omitempty"`
-	Report      string              `json:"report,omitempty"`
-	VSum        *tcb.VSum           `json:"vsum,omitempty"`
+	PkgPath         string                       `json:"pkgPath"`
+	Mode            string                       `json:"mode"`
+	Status          string                       `json:"status"`
+	Obligations     []obligationSummary          `json:"obligations,omitempty"`
+	Theorems        []string                     `json:"theorems,omitempty"`
+	CheckResults    []verifycheck.PropertyResult `json:"checkResults,omitempty"`
+	Counterexamples []verifycheck.Counterexample `json:"counterexamples,omitempty"`
+	Warnings        []string                     `json:"warnings,omitempty"`
+	Diagnostics     []elab.Diagnostic            `json:"diagnostics,omitempty"`
+	Report          string                       `json:"report,omitempty"`
+	VSum            *tcb.VSum                    `json:"vsum,omitempty"`
 }
 
 func emitFailure(cfg Config, err error) {
@@ -159,102 +168,113 @@ func main() {
 		if err != nil {
 			emitFailure(cfg, fmt.Errorf("read verifyir %s: %w", cfg.VIRPath, err))
 		}
+		var lowerUnsupported bool
 		prog, err = coreir.Lower(virPkg)
 		if err != nil {
-			emitFailure(cfg, err)
+			if cfg.Mode == "check" && *emitTargetInfo == "" {
+				if _, ok := err.(*coreir.UnsupportedError); ok {
+					lowerUnsupported = true
+					ptrSize = virPkg.PtrSize
+				}
+			}
+			if !lowerUnsupported {
+				emitFailure(cfg, err)
+			}
 		}
-		ptrSize = prog.PtrSize
+		if !lowerUnsupported {
+			ptrSize = prog.PtrSize
 
-		// Merge transparent dependency IRs so helpers inside transparent
-		// packages can be unfolded statically.
-		for _, depPkg := range slices.Sorted(maps.Keys(cfg.TransparentVIRs)) {
-			tPath := cfg.TransparentVIRs[depPkg]
-			if tPath == "" {
-				continue
+			// Merge transparent dependency IRs so helpers inside transparent
+			// packages can be unfolded statically.
+			for _, depPkg := range slices.Sorted(maps.Keys(cfg.TransparentVIRs)) {
+				tPath := cfg.TransparentVIRs[depPkg]
+				if tPath == "" {
+					continue
+				}
+				tvir, err := verifyir.Read(tPath)
+				if err != nil {
+					emitFailure(cfg, fmt.Errorf("read transparent verifyir %s (%s): %w", depPkg, tPath, err))
+				}
+				tprog, err := coreir.Lower(tvir)
+				if err != nil {
+					emitFailure(cfg, err)
+				}
+				for k, fn := range tprog.Funcs {
+					if _, exists := prog.Funcs[k]; !exists {
+						prog.Funcs[k] = fn
+					}
+				}
+				for k, g := range tprog.Globals {
+					if _, exists := prog.Globals[k]; !exists {
+						prog.Globals[k] = g
+					}
+				}
 			}
-			tvir, err := verifyir.Read(tPath)
-			if err != nil {
-				emitFailure(cfg, fmt.Errorf("read transparent verifyir %s (%s): %w", depPkg, tPath, err))
-			}
-			tprog, err := coreir.Lower(tvir)
+
+			embProg, allSpecs, err := elab.ElaborateProgram(prog, depVSums)
 			if err != nil {
 				emitFailure(cfg, err)
 			}
-			for k, fn := range tprog.Funcs {
-				if _, exists := prog.Funcs[k]; !exists {
-					prog.Funcs[k] = fn
+			for _, s := range allSpecs {
+				if runRe != nil && !runRe.MatchString(s.Name) {
+					continue
 				}
+				specs = append(specs, s)
 			}
-			for k, g := range tprog.Globals {
-				if _, exists := prog.Globals[k]; !exists {
-					prog.Globals[k] = g
+			if *emitTargetInfo != "" {
+				natTerm := func(n int) kernel.Term {
+					t := kernel.Const(opsem.NatZero)
+					for range n {
+						t = kernel.App(kernel.Const(opsem.NatSucc), t)
+					}
+					return t
 				}
-			}
-		}
-
-		embProg, allSpecs, err := elab.ElaborateProgram(prog, depVSums)
-		if err != nil {
-			emitFailure(cfg, err)
-		}
-		for _, s := range allSpecs {
-			if runRe != nil && !runRe.MatchString(s.Name) {
-				continue
-			}
-			specs = append(specs, s)
-		}
-		if *emitTargetInfo != "" {
-			natTerm := func(n int) kernel.Term {
-				t := kernel.Const(opsem.NatZero)
-				for range n {
-					t = kernel.App(kernel.Const(opsem.NatSucc), t)
-				}
-				return t
-			}
-			decls := make([]kernel.Decl, 0, 1+3*len(specs))
-			decls = append(decls, kernel.Decl{
-				Kind: kernel.DeclDef,
-				Name: "__target_program",
-				Type: kernel.Const(opsem.ProgramType),
-				Val:  embProg.Term,
-			})
-			for _, s := range specs {
+				decls := make([]kernel.Decl, 0, 1+3*len(specs))
 				decls = append(decls, kernel.Decl{
 					Kind: kernel.DeclDef,
-					Name: s.Name,
-					Type: kernel.Prop(),
-					Val:  s.Prop,
+					Name: "__target_program",
+					Type: kernel.Const(opsem.ProgramType),
+					Val:  embProg.Term,
 				})
-				decls = append(decls, kernel.Decl{
-					Kind: kernel.DeclDef,
-					Name: "__entry_func_id:" + s.Name,
-					Type: kernel.Const(opsem.NatType),
-					Val:  natTerm(s.EntryFuncID),
-				})
-				if s.ModelEntryFuncID > 0 {
+				for _, s := range specs {
 					decls = append(decls, kernel.Decl{
 						Kind: kernel.DeclDef,
-						Name: "__model_entry_func_id:" + s.Name,
-						Type: kernel.Const(opsem.NatType),
-						Val:  natTerm(s.ModelEntryFuncID),
+						Name: s.Name,
+						Type: kernel.Prop(),
+						Val:  s.Prop,
 					})
+					decls = append(decls, kernel.Decl{
+						Kind: kernel.DeclDef,
+						Name: "__entry_func_id:" + s.Name,
+						Type: kernel.Const(opsem.NatType),
+						Val:  natTerm(s.EntryFuncID),
+					})
+					if s.ModelEntryFuncID > 0 {
+						decls = append(decls, kernel.Decl{
+							Kind: kernel.DeclDef,
+							Name: "__model_entry_func_id:" + s.Name,
+							Type: kernel.Const(opsem.NatType),
+							Val:  natTerm(s.ModelEntryFuncID),
+						})
+					}
 				}
+				envCert := kernel.Certificate{
+					Version:    kernel.CertVersion,
+					KernelHash: kernel.KernelHash(),
+					Decls:      decls,
+				}
+				encoded, err := kernel.EncodeCert(envCert)
+				if err != nil {
+					emitFailure(cfg, fmt.Errorf("encode target-info certificate: %w", err))
+				}
+				if err := os.WriteFile(*emitTargetInfo, encoded, 0o600); err != nil {
+					emitFailure(cfg, fmt.Errorf("write target-info %s: %w", *emitTargetInfo, err))
+				}
+				return
 			}
-			envCert := kernel.Certificate{
-				Version:    kernel.CertVersion,
-				KernelHash: kernel.KernelHash(),
-				Decls:      decls,
+			if err := elab.ValidateAnchors(prog, specs); err != nil {
+				emitFailure(cfg, err)
 			}
-			encoded, err := kernel.EncodeCert(envCert)
-			if err != nil {
-				emitFailure(cfg, fmt.Errorf("encode target-info certificate: %w", err))
-			}
-			if err := os.WriteFile(*emitTargetInfo, encoded, 0o600); err != nil {
-				emitFailure(cfg, fmt.Errorf("write target-info %s: %w", *emitTargetInfo, err))
-			}
-			return
-		}
-		if err := elab.ValidateAnchors(prog, specs); err != nil {
-			emitFailure(cfg, err)
 		}
 	}
 	if *emitTargetInfo != "" {
@@ -365,15 +385,79 @@ func main() {
 		}
 	}
 
+	var (
+		checkResults    []verifycheck.PropertyResult
+		counterexamples []verifycheck.Counterexample
+		warnings        []string
+		checkFailed     bool
+		checkBounded    bool
+		allSkipped      = true
+	)
+	if (cfg.Mode == "check" || cfg.Mode == "all") && cfg.CheckReportPath != "" {
+		creport, err := verifycheck.ReadReport(cfg.CheckReportPath)
+		if err != nil {
+			emitFailure(cfg, err)
+		}
+		checkResults = creport.Properties
+		if len(checkResults) == 0 {
+			allSkipped = false
+		}
+		for i := range checkResults {
+			pr := &checkResults[i]
+			if pr.DirtyGlobals {
+				warnings = append(warnings, fmt.Sprintf("warning: %s mutated package-level global state across schedules; re-run with -check-isolate for full isolation", pr.Name))
+			}
+			if pr.Status != "skipped" {
+				allSkipped = false
+			}
+			if pr.Status == "bounded_check" || pr.Bounded {
+				checkBounded = true
+			}
+			if pr.Status == "failed" || pr.Counterexample != nil {
+				checkFailed = true
+				if pr.Counterexample != nil {
+					ce := *pr.Counterexample
+					if ce.Property == "" {
+						ce.Property = pr.Name
+					}
+					if ce.ReplayHint == "" {
+						ce.ReplayHint = "save counterexample JSON and run: go verify -mode=check -replay=<file.json> ."
+					}
+					pr.Counterexample = &ce
+					counterexamples = append(counterexamples, ce)
+				}
+			}
+		}
+	}
+
+	overallStatus := "ok"
+	if cfg.Mode == "check" {
+		switch {
+		case checkFailed:
+			overallStatus = "failed"
+		case checkBounded:
+			overallStatus = "bounded_check"
+		case len(checkResults) > 0 && allSkipped:
+			overallStatus = "skipped"
+		default:
+			overallStatus = "checked"
+		}
+	} else if checkFailed {
+		overallStatus = "failed"
+	}
+
 	if cfg.JSON {
 		res := result{
-			PkgPath:     cfg.PkgPath,
-			Mode:        cfg.Mode,
-			Status:      "ok",
-			Obligations: obSummaries,
-			Theorems:    theoremNames,
-			Report:      report,
-			VSum:        vsum,
+			PkgPath:         cfg.PkgPath,
+			Mode:            cfg.Mode,
+			Status:          overallStatus,
+			Obligations:     obSummaries,
+			Theorems:        theoremNames,
+			CheckResults:    checkResults,
+			Counterexamples: counterexamples,
+			Warnings:        warnings,
+			Report:          report,
+			VSum:            vsum,
 		}
 		out, err := json.Marshal(res)
 		if err != nil {
@@ -381,5 +465,18 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("%s\n", out)
+	} else {
+		for _, w := range warnings {
+			fmt.Fprintln(os.Stderr, w)
+		}
+		for _, ce := range counterexamples {
+			fmt.Fprintf(os.Stderr, "FAIL %s [%s]: %s\n", ce.Property, ce.Kind, ce.Message)
+			if ce.ReplayHint != "" {
+				fmt.Fprintf(os.Stderr, "  replay: %s\n", ce.ReplayHint)
+			}
+		}
+	}
+	if overallStatus == "failed" {
+		os.Exit(1)
 	}
 }

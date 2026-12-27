@@ -1589,6 +1589,11 @@ type VerifyConfig struct {
 	TCBReport       bool
 	JSON            bool
 	OutVSum         string
+	CheckSchedules  int
+	CheckSeed       uint64
+	Replay          string
+	CheckIsolate    bool
+	CheckReportPath string
 }
 
 // A vetModule describes the module to which a package belongs, in the
@@ -2340,6 +2345,11 @@ func (b *Builder) verify(ctx context.Context, a *Action) error {
 		TCBReport:       opts.TCBReport,
 		JSON:            opts.JSON,
 		OutVSum:         outVSum,
+		CheckSchedules:  opts.CheckSchedules,
+		CheckSeed:       opts.CheckSeed,
+		Replay:          opts.Replay,
+		CheckIsolate:    opts.CheckIsolate,
+		CheckReportPath: opts.CheckReportPath,
 	}
 	for _, a1 := range a.Deps {
 		if a1.Mode == "verifyir" && a1.Package != nil && a1.built != "" {
@@ -2364,6 +2374,18 @@ func (b *Builder) verify(ctx context.Context, a *Action) error {
 		if sum, err := cache.FileHash(vcfg.AssumeLock); err == nil {
 			fmt.Fprintf(h, "assumelock-hash %s\n", buildid.HashToString(sum))
 		}
+	}
+	fmt.Fprintf(h, "checkschedules %d\n", vcfg.CheckSchedules)
+	fmt.Fprintf(h, "checkseed %d\n", vcfg.CheckSeed)
+	fmt.Fprintf(h, "replay %s\n", vcfg.Replay)
+	if vcfg.Replay != "" {
+		if sum, err := cache.FileHash(vcfg.Replay); err == nil {
+			fmt.Fprintf(h, "replay-hash %s\n", buildid.HashToString(sum))
+		}
+	}
+	fmt.Fprintf(h, "checkisolate %v\n", vcfg.CheckIsolate)
+	if vcfg.CheckReportPath != "" {
+		fmt.Fprintf(h, "checkreport %s\n", b.fileHash(vcfg.CheckReportPath))
 	}
 	if vcfg.VIRPath != "" {
 		fmt.Fprintf(h, "vir %s\n", b.fileHash(vcfg.VIRPath))

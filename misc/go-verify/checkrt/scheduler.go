@@ -1446,6 +1446,9 @@ func (s *Scheduler) finishRendezvousOrBufferedPost(g *schedG) {
 func (s *Scheduler) OnChanSendPre(info ChanInfo) {
 	s.yieldAtPoint(0)
 	curInfo := info
+	if curInfo.Ptr != 0 {
+		curInfo = inspectChan(curInfo.Ptr, true)
+	}
 	for {
 		s.mu.Lock()
 		if s.aborted {
@@ -1537,6 +1540,9 @@ func (s *Scheduler) OnChanSendPost(info ChanInfo) {
 func (s *Scheduler) OnChanRecvPre(info ChanInfo) {
 	s.yieldAtPoint(0)
 	curInfo := info
+	if curInfo.Ptr != 0 {
+		curInfo = inspectChan(curInfo.Ptr, false)
+	}
 	for {
 		s.mu.Lock()
 		if s.aborted {
@@ -1669,7 +1675,13 @@ func (s *Scheduler) OnChanClosePost(info ChanInfo) {
 func (s *Scheduler) OnSelect(cases []ChanInfo, hasDefault bool) int {
 	s.yieldAtPoint(0)
 	curCases := make([]ChanInfo, len(cases))
-	copy(curCases, cases)
+	for i, ci := range cases {
+		if ci.Ptr != 0 {
+			curCases[i] = inspectChan(ci.Ptr, ci.IsSend)
+		} else {
+			curCases[i] = ci
+		}
+	}
 
 	for {
 		s.mu.Lock()

@@ -897,16 +897,21 @@ func (b *Builder) vetAction(p *load.Package) *Action {
 
 // VerifyOptions configures a verify action constructed by Builder.VerifyAction.
 type VerifyOptions struct {
-	Mode       string            // "prove", "check", or "all"
-	RunPattern string            // optional regexp matching property names
-	JSON       bool              // emit JSON output
-	TCBReport  bool              // emit TCB report
-	AssumeLock string            // optional assumptions lockfile path
-	Include    []string          // packages explicitly marked transparent via -verify-include
-	GenCerts   bool              // compile and run *_proof.go proof builders
-	CertPaths  []string          // optional certificate paths
-	DepVSums   map[string]string // optional precomputed dependency vsum paths
-	OutVSum    string            // optional override for output vsum path
+	Mode            string            // "prove", "check", or "all"
+	RunPattern      string            // optional regexp matching property names
+	JSON            bool              // emit JSON output
+	TCBReport       bool              // emit TCB report
+	AssumeLock      string            // optional assumptions lockfile path
+	Include         []string          // packages explicitly marked transparent via -verify-include
+	GenCerts        bool              // compile and run *_proof.go proof builders
+	CertPaths       []string          // optional certificate paths
+	DepVSums        map[string]string // optional precomputed dependency vsum paths
+	OutVSum         string            // optional override for output vsum path
+	CheckSchedules  int               // max schedules per property in -mode=check (default 64)
+	CheckSeed       uint64            // base PRNG seed in -mode=check (default 1)
+	Replay          string            // optional counterexample/schedule JSON path for -replay
+	CheckIsolate    bool              // run each schedule in a fresh subprocess
+	CheckReportPath string            // optional path to CheckReport JSON produced by Rung 1
 }
 
 // VerifyAction returns the action for running formal verification (cmd/verify)
@@ -941,7 +946,7 @@ func (b *Builder) VerifyAction(p *load.Package, opts VerifyOptions) *Action {
 		}
 
 		// Always emit .vir for the target package itself.
-		act.Deps = append(act.Deps, b.verifyIRAction(p))
+		act.Deps = append(act.Deps, b.VerifyIRAction(p))
 
 		// Opaque-by-default dependency policy: only include packages explicitly
 		// listed in -verify-include or marked with verify.Transparent(...).
@@ -982,7 +987,7 @@ func (b *Builder) VerifyAction(p *load.Package, opts VerifyOptions) *Action {
 			for _, dep := range allDeps {
 				if transparent[dep.ImportPath] && !addedVIR[dep] {
 					addedVIR[dep] = true
-					act.Deps = append(act.Deps, b.verifyIRAction(dep))
+					act.Deps = append(act.Deps, b.VerifyIRAction(dep))
 					for _, nested := range discoverTransparentPackages(dep) {
 						if !transparent[nested] {
 							transparent[nested] = true
@@ -996,6 +1001,12 @@ func (b *Builder) VerifyAction(p *load.Package, opts VerifyOptions) *Action {
 		return act
 	})
 	return a
+}
+
+// VerifyIRAction returns the action that lowers package p to a .vir snapshot
+// without invoking cmd/verify or Rung 1 checking.
+func (b *Builder) VerifyIRAction(p *load.Package) *Action {
+	return b.verifyIRAction(p)
 }
 
 func (b *Builder) verifyIRAction(p *load.Package) *Action {

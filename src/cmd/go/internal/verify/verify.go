@@ -31,7 +31,7 @@ import (
 )
 
 var CmdVerify = &base.Command{
-	UsageLine: "go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [packages]",
+	UsageLine: "go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [-check-schedules=N] [-check-seed=N] [-replay=file] [-check-isolate] [packages]",
 	Short:     "formally verify packages",
 	Long: `
 Verify runs formal verification (cmd/verify) on the named packages.
@@ -58,19 +58,31 @@ It supports these flags:
 		transparently (may be repeated)
 	-gen-certs
 		compile and run *_proof.go proof builders to emit certificates
+	-check-schedules N
+		maximum schedules to explore per property in check mode (default 64)
+	-check-seed N
+		base PRNG seed for schedule and input exploration in check mode (default 1)
+	-replay file
+		deterministically replay a counterexample or schedule JSON file in check mode
+	-check-isolate
+		run each schedule in a fresh subprocess for complete global-state isolation
 
 For more about specifying packages, see 'go help packages'.
 	`,
 }
 
 var (
-	verifyMode       string
-	verifyRun        string
-	verifyJSON       bool
-	verifyTCBReport  bool
-	verifyAssumeLock string
-	verifyInclude    includeFlag
-	verifyGenCerts   bool
+	verifyMode           string
+	verifyRun            string
+	verifyJSON           bool
+	verifyTCBReport      bool
+	verifyAssumeLock     string
+	verifyInclude        includeFlag
+	verifyGenCerts       bool
+	verifyCheckSchedules int
+	verifyCheckSeed      uint64
+	verifyReplay         string
+	verifyCheckIsolate   bool
 )
 
 type includeFlag []string
@@ -100,6 +112,10 @@ func init() {
 	CmdVerify.Flag.StringVar(&verifyAssumeLock, "assume-lock", "", "assumptions lock `file`")
 	CmdVerify.Flag.Var(&verifyInclude, "verify-include", "comma-separated list of transparent dependency `packages`")
 	CmdVerify.Flag.BoolVar(&verifyGenCerts, "gen-certs", false, "compile and run proof builders to emit certificates")
+	CmdVerify.Flag.IntVar(&verifyCheckSchedules, "check-schedules", 64, "maximum schedules per property in check mode")
+	CmdVerify.Flag.Uint64Var(&verifyCheckSeed, "check-seed", 1, "base PRNG seed in check mode")
+	CmdVerify.Flag.StringVar(&verifyReplay, "replay", "", "counterexample or schedule JSON `file` to replay")
+	CmdVerify.Flag.BoolVar(&verifyCheckIsolate, "check-isolate", false, "run each schedule in a fresh subprocess")
 
 	work.AddBuildFlags(CmdVerify, work.OmitJSONFlag)
 }
@@ -114,6 +130,9 @@ func validateOptions(opts work.VerifyOptions) error {
 		if _, err := regexp.Compile(opts.RunPattern); err != nil {
 			return fmt.Errorf("invalid -run regexp %q: %w", opts.RunPattern, err)
 		}
+	}
+	if opts.CheckSchedules <= 0 {
+		return fmt.Errorf("invalid -check-schedules %d: must be > 0", opts.CheckSchedules)
 	}
 	return nil
 }
@@ -131,6 +150,10 @@ func parseFlags(args []string) (work.VerifyOptions, []string, error) {
 	fs.StringVar(&opts.AssumeLock, "assume-lock", "", "assumptions lock file")
 	fs.Var(&inc, "verify-include", "comma-separated list of transparent dependency packages")
 	fs.BoolVar(&opts.GenCerts, "gen-certs", false, "compile and run proof builders to emit certificates")
+	fs.IntVar(&opts.CheckSchedules, "check-schedules", 64, "maximum schedules per property in check mode")
+	fs.Uint64Var(&opts.CheckSeed, "check-seed", 1, "base PRNG seed in check mode")
+	fs.StringVar(&opts.Replay, "replay", "", "counterexample or schedule JSON file to replay")
+	fs.BoolVar(&opts.CheckIsolate, "check-isolate", false, "run each schedule in a fresh subprocess")
 	if err := fs.Parse(args); err != nil {
 		return work.VerifyOptions{}, nil, err
 	}
@@ -146,13 +169,17 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 	moduleLoader.InitWorkfile()
 
 	opts := work.VerifyOptions{
-		Mode:       verifyMode,
-		RunPattern: verifyRun,
-		JSON:       verifyJSON,
-		TCBReport:  verifyTCBReport,
-		AssumeLock: verifyAssumeLock,
-		Include:    slices.Clone(verifyInclude),
-		GenCerts:   verifyGenCerts,
+		Mode:           verifyMode,
+		RunPattern:     verifyRun,
+		JSON:           verifyJSON,
+		TCBReport:      verifyTCBReport,
+		AssumeLock:     verifyAssumeLock,
+		Include:        slices.Clone(verifyInclude),
+		GenCerts:       verifyGenCerts,
+		CheckSchedules: verifyCheckSchedules,
+		CheckSeed:      verifyCheckSeed,
+		Replay:         verifyReplay,
+		CheckIsolate:   verifyCheckIsolate,
 	}
 	if err := validateOptions(opts); err != nil {
 		base.Fatalf("go verify: %v", err)
@@ -245,6 +272,16 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 		batchVSumDir = dir
 	}
 
+	var checkReportDir string
+	if opts.Mode == "check" || opts.Mode == "all" {
+		dir, err := os.MkdirTemp("", "go-verify-check-reports-*")
+		if err != nil {
+			base.Fatalf("go verify: create temp check report dir: %v", err)
+		}
+		defer os.RemoveAll(dir)
+		checkReportDir = dir
+	}
+
 	vsumByPkg := make(map[string]*work.Action, len(ordered))
 	for _, p := range ordered {
 		// Decision 2A: without -gen-certs, never compile or execute *_proof.go.
@@ -277,6 +314,15 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 			pkgOpts.CertPaths = append(pkgOpts.CertPaths, generated...)
 		} else if len(pkgOpts.CertPaths) == 0 && (pkgOpts.Mode == "prove" || pkgOpts.Mode == "all") {
 			pkgOpts.CertPaths = discoverCertFiles(p.Dir)
+		}
+
+		if pkgOpts.Mode == "check" || pkgOpts.Mode == "all" {
+			reportPath, err := runCheck(ctx, p, pkgOpts, checkReportDir)
+			if err != nil {
+				base.Errorf("go verify -mode=%s %s: %v", pkgOpts.Mode, p.ImportPath, err)
+				continue
+			}
+			pkgOpts.CheckReportPath = reportPath
 		}
 
 		var depActs []*work.Action
@@ -492,26 +538,46 @@ func runGenCerts(ctx context.Context, moduleLoader *modload.Loader, p *load.Pack
 
 	bInfo := work.NewBuilder("", moduleLoader.VendorDirOrEmpty)
 	defer func() { _ = bInfo.Close() }()
-	infoOpts := work.VerifyOptions{
-		Mode:       "check",
-		RunPattern: opts.RunPattern,
-		Include:    slices.Clone(opts.Include),
-		DepVSums:   maps.Clone(opts.DepVSums),
-		OutVSum:    filepath.Join(tmpDir, "info.vsum"),
+	virRoot := &work.Action{Mode: "verifyir-gencerts"}
+	virRoot.Deps = append(virRoot.Deps, bInfo.VerifyIRAction(p))
+	if len(opts.Include) > 0 {
+		incSet := make(map[string]bool, len(opts.Include))
+		for _, pkgPath := range opts.Include {
+			if pkgPath != "" {
+				incSet[pkgPath] = true
+			}
+		}
+		seenDep := map[*load.Package]bool{p: true}
+		var walkDeps func(cur *load.Package)
+		walkDeps = func(cur *load.Package) {
+			if cur == nil {
+				return
+			}
+			for _, dep := range cur.Internal.Imports {
+				if dep == nil || seenDep[dep] {
+					continue
+				}
+				seenDep[dep] = true
+				if incSet[dep.ImportPath] {
+					virRoot.Deps = append(virRoot.Deps, bInfo.VerifyIRAction(dep))
+				}
+				walkDeps(dep)
+			}
+		}
+		walkDeps(p)
 	}
-	infoAct := bInfo.VerifyAction(p, infoOpts)
-	bInfo.Do(ctx, infoAct)
-	if infoAct.Failed != nil {
+	bInfo.Do(ctx, virRoot)
+	if virRoot.Failed != nil {
 		return nil, fmt.Errorf("build verifyir for %s failed", p.ImportPath)
 	}
 	vcfg := work.VerifyConfig{
 		PkgPath:         p.ImportPath,
-		Mode:            "check",
+		Mode:            "prove",
 		RunPattern:      opts.RunPattern,
 		TransparentVIRs: make(map[string]string),
 		DepVSums:        maps.Clone(opts.DepVSums),
 	}
-	for _, a1 := range infoAct.Deps {
+	for _, a1 := range virRoot.Deps {
 		if a1.Mode == "verifyir" && a1.Package != nil && a1.BuiltTarget() != "" {
 			if a1.Package == p || a1.Package.ImportPath == p.ImportPath {
 				vcfg.VIRPath = a1.BuiltTarget()

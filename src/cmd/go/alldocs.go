@@ -1785,7 +1785,7 @@
 //
 // Usage:
 //
-//	go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [packages]
+//	go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [-check-schedules=N] [-check-seed=N] [-replay=file] [-check-isolate] [packages]
 //
 // Verify runs formal verification (cmd/verify) on the named packages.
 //
@@ -1811,6 +1811,14 @@
 //		transparently (may be repeated)
 //	-gen-certs
 //		compile and run *_proof.go proof builders to emit certificates
+//	-check-schedules N
+//		maximum schedules to explore per property in check mode (default 64)
+//	-check-seed N
+//		base PRNG seed for schedule and input exploration in check mode (default 1)
+//	-replay file
+//		deterministically replay a counterexample or schedule JSON file in check mode
+//	-check-isolate
+//		run each schedule in a fresh subprocess for complete global-state isolation
 //
 // For more about specifying packages, see 'go help packages'.
 //
