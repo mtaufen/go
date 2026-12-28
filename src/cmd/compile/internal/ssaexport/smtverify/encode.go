@@ -582,9 +582,9 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		}
 		reach[bid] = reachName
 
-		// Encode values in block order.
-		for i := range b.Values {
-			v := &b.Values[i]
+		// Encode values in intra-block dependency order (values are unordered before schedule).
+		orderedVals := topoSortBlockValues(b.Values)
+		for _, v := range orderedVals {
 			vr, pCond, err := e.encodeValue(v, b, fn, params, initMem, closureCtx, vals, reach, edgeCond, addrSym)
 			if err != nil {
 				return funcOut{}, fmt.Errorf("%s b%d v%d (%s): %w", fn.Name, bid, v.ID, v.Op, err)
@@ -711,6 +711,45 @@ func topoSortBlocks(entryID int, blocksByID map[int]*ssaexport.BlockDesc) ([]int
 		post[i], post[j] = post[j], post[i]
 	}
 	return post, nil
+}
+
+// topoSortBlockValues orders a block's values so every intra-block argument is
+// encoded before its consumer (Generic SSA values are unordered before schedule).
+func topoSortBlockValues(values []ssaexport.ValueDesc) []*ssaexport.ValueDesc {
+	inBlock := make(map[int]*ssaexport.ValueDesc, len(values))
+	for i := range values {
+		v := &values[i]
+		inBlock[v.ID] = v
+	}
+	visited := make(map[int]bool, len(values))
+	out := make([]*ssaexport.ValueDesc, 0, len(values))
+
+	// Encode Phis first (their args come from predecessor blocks).
+	for i := range values {
+		v := &values[i]
+		if v.Op == "Phi" {
+			visited[v.ID] = true
+			out = append(out, v)
+		}
+	}
+
+	var visit func(v *ssaexport.ValueDesc)
+	visit = func(v *ssaexport.ValueDesc) {
+		if visited[v.ID] {
+			return
+		}
+		visited[v.ID] = true
+		for _, aid := range v.Args {
+			if dep, ok := inBlock[aid]; ok && !visited[dep.ID] {
+				visit(dep)
+			}
+		}
+		out = append(out, v)
+	}
+	for i := range values {
+		visit(&values[i])
+	}
+	return out
 }
 
 func (e *funcEncoder) bindParam(v *ssaexport.ValueDesc, params []paramInput) (valRep, error) {
@@ -906,6 +945,21 @@ func (e *funcEncoder) encodeValue(
 	case "SubPtr":
 		vr := e.defineVal(v, fmt.Sprintf("(bvsub %s %s)", arg(0).expr, arg(1).expr), false, false, 64)
 		return vr, "", nil
+	case "PtrIndex":
+		// PtrIndex(ptr, idx) => ptr + idx * sizeof(*v.Type).
+		elemSize := int64(1)
+		if td.Kind == "ptr" {
+			if et, ok := e.typesByID[td.Elem]; ok && et.Size >= 0 {
+				elemSize = et.Size
+			}
+		}
+		idx := arg(1)
+		idx64 := idx.expr
+		if idx.width < 64 {
+			idx64 = fmt.Sprintf("((_ sign_extend %d) %s)", 64-idx.width, idx.expr)
+		}
+		expr := fmt.Sprintf("(bvadd %s (bvmul %s %s))", arg(0).expr, idx64, bvHex64(uint64(elemSize)))
+		return e.defineVal(v, expr, false, false, 64), "", nil
 
 	case "NilCheck":
 		ptr := arg(0)
@@ -1066,8 +1120,13 @@ func (e *funcEncoder) encodeValue(
 		return e.encodePhi(v, b, vals, reach, edgeCond)
 
 	case "CondSelect":
-		c, tVal, fVal := arg(0), arg(1), arg(2)
+		// Go Generic SSA: CondSelect(x, y, cond) => cond ? x : y.
+		tVal, fVal, c := arg(0), arg(1), arg(2)
 		return e.defineVal(v, fmt.Sprintf("(ite %s %s %s)", c.expr, tVal.expr, fVal.expr), tVal.isBool, tVal.isMem, tVal.width), "", nil
+
+	case "PanicBounds", "PanicExtend":
+		memArg := arg(len(v.Args) - 1)
+		return memArg, "true", nil
 
 	case "Not":
 		return e.defineVal(v, fmt.Sprintf("(not %s)", arg(0).expr), true, false, 1), "", nil
