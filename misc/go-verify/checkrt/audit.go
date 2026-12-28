@@ -327,8 +327,24 @@ func (s *inputSynth) synthValue(t reflect.Type, trial int, depth int) reflect.Va
 	}
 }
 
-// deepCloneValue returns an independent deep copy of v for synthesizable/clonable types.
+type visitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
+type eqVisitKey struct {
+	aPtr uintptr
+	bPtr uintptr
+	typ  reflect.Type
+}
+
+// deepCloneValue returns an independent deep copy of v for synthesizable/clonable
+// types, breaking pointer/slice/map cycles cleanly.
 func deepCloneValue(v reflect.Value) reflect.Value {
+	return deepCloneValueRec(v, make(map[visitKey]reflect.Value))
+}
+
+func deepCloneValueRec(v reflect.Value, seen map[visitKey]reflect.Value) reflect.Value {
 	if !v.IsValid() {
 		return v
 	}
@@ -348,16 +364,24 @@ func deepCloneValue(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return reflect.Zero(t)
 		}
-		cp := reflect.MakeSlice(t, v.Len(), v.Len())
-		for i := 0; i < v.Len(); i++ {
-			cp.Index(i).Set(deepCloneValue(v.Index(i)))
+		if v.Len() > 0 {
+			key := visitKey{ptr: v.Pointer(), typ: t}
+			if existing, ok := seen[key]; ok && existing.Len() == v.Len() {
+				return existing
+			}
+			cp := reflect.MakeSlice(t, v.Len(), v.Len())
+			seen[key] = cp
+			for i := 0; i < v.Len(); i++ {
+				cp.Index(i).Set(deepCloneValueRec(v.Index(i), seen))
+			}
+			return cp
 		}
-		return cp
+		return reflect.MakeSlice(t, 0, 0)
 
 	case reflect.Array:
 		cp := reflect.New(t).Elem()
 		for i := 0; i < v.Len(); i++ {
-			cp.Index(i).Set(deepCloneValue(v.Index(i)))
+			cp.Index(i).Set(deepCloneValueRec(v.Index(i), seen))
 		}
 		return cp
 
@@ -365,10 +389,15 @@ func deepCloneValue(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return reflect.Zero(t)
 		}
+		key := visitKey{ptr: v.Pointer(), typ: t}
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
 		cp := reflect.MakeMapWithSize(t, v.Len())
+		seen[key] = cp
 		iter := v.MapRange()
 		for iter.Next() {
-			cp.SetMapIndex(deepCloneValue(iter.Key()), deepCloneValue(iter.Value()))
+			cp.SetMapIndex(deepCloneValueRec(iter.Key(), seen), deepCloneValueRec(iter.Value(), seen))
 		}
 		return cp
 
@@ -376,8 +405,13 @@ func deepCloneValue(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return reflect.Zero(t)
 		}
+		key := visitKey{ptr: v.Pointer(), typ: t}
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
 		cp := reflect.New(t.Elem())
-		cp.Elem().Set(deepCloneValue(v.Elem()))
+		seen[key] = cp
+		cp.Elem().Set(deepCloneValueRec(v.Elem(), seen))
 		return cp
 
 	case reflect.Struct:
@@ -385,13 +419,20 @@ func deepCloneValue(v reflect.Value) reflect.Value {
 		cp.Set(v)
 		for i := 0; i < t.NumField(); i++ {
 			if t.Field(i).IsExported() {
-				cp.Field(i).Set(deepCloneValue(v.Field(i)))
+				cp.Field(i).Set(deepCloneValueRec(v.Field(i), seen))
 			}
 		}
 		return cp
 
+	case reflect.Interface:
+		if v.IsNil() {
+			return reflect.Zero(t)
+		}
+		cp := reflect.New(t).Elem()
+		cp.Set(deepCloneValueRec(v.Elem(), seen))
+		return cp
+
 	default:
-		// Best-effort shallow copy for interfaces/other return types.
 		cp := reflect.New(t).Elem()
 		cp.Set(v)
 		return cp
@@ -399,25 +440,143 @@ func deepCloneValue(v reflect.Value) reflect.Value {
 }
 
 func deepCloneValues(vals []reflect.Value) []reflect.Value {
+	seen := make(map[visitKey]reflect.Value)
 	cp := make([]reflect.Value, len(vals))
 	for i, v := range vals {
-		cp[i] = deepCloneValue(v)
+		cp[i] = deepCloneValueRec(v, seen)
 	}
 	return cp
+}
+
+func floatsEqual(a, b float64) bool {
+	return a == b || (math.IsNaN(a) && math.IsNaN(b))
+}
+
+func complexEqual(a, b complex128) bool {
+	return floatsEqual(real(a), real(b)) && floatsEqual(imag(a), imag(b))
+}
+
+// valueDeepEqual compares two reflect.Values deeply, treating NaN == NaN
+// (including inside composite types and complex numbers) and breaking pointer,
+// slice, and map cycles cleanly.
+func valueDeepEqual(a, b reflect.Value, seen map[eqVisitKey]bool) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return floatsEqual(a.Float(), b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		return complexEqual(a.Complex(), b.Complex())
+	case reflect.String:
+		return a.String() == b.String()
+
+	case reflect.Pointer:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		key := eqVisitKey{aPtr: a.Pointer(), bPtr: b.Pointer(), typ: a.Type()}
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
+		return valueDeepEqual(a.Elem(), b.Elem(), seen)
+
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		return valueDeepEqual(a.Elem(), b.Elem(), seen)
+
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Len() == 0 {
+			return true
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		key := eqVisitKey{aPtr: a.Pointer(), bPtr: b.Pointer(), typ: a.Type()}
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
+		for i := 0; i < a.Len(); i++ {
+			if !valueDeepEqual(a.Index(i), b.Index(i), seen) {
+				return false
+			}
+		}
+		return true
+
+	case reflect.Array:
+		for i := 0; i < a.Len(); i++ {
+			if !valueDeepEqual(a.Index(i), b.Index(i), seen) {
+				return false
+			}
+		}
+		return true
+
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Len() == 0 {
+			return true
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		key := eqVisitKey{aPtr: a.Pointer(), bPtr: b.Pointer(), typ: a.Type()}
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
+		iter := a.MapRange()
+		for iter.Next() {
+			bv := b.MapIndex(iter.Key())
+			if !bv.IsValid() || !valueDeepEqual(iter.Value(), bv, seen) {
+				return false
+			}
+		}
+		return true
+
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if !valueDeepEqual(a.Field(i), b.Field(i), seen) {
+				return false
+			}
+		}
+		return true
+
+	default:
+		if a.CanInterface() && b.CanInterface() {
+			return reflect.DeepEqual(a.Interface(), b.Interface())
+		}
+		return a.Pointer() == b.Pointer()
+	}
 }
 
 func valuesDeepEqual(a, b []reflect.Value) bool {
 	if len(a) != len(b) {
 		return false
 	}
+	seen := make(map[eqVisitKey]bool)
 	for i := range a {
-		if !a[i].IsValid() && !b[i].IsValid() {
-			continue
-		}
-		if !a[i].IsValid() || !b[i].IsValid() {
-			return false
-		}
-		if !reflect.DeepEqual(a[i].Interface(), b[i].Interface()) {
+		if !valueDeepEqual(a[i], b[i], seen) {
 			return false
 		}
 	}
@@ -452,7 +611,12 @@ func mutateScalarInPlace(v reflect.Value) bool {
 		v.SetUint(v.Uint() ^ 0x5A)
 		return true
 	case reflect.Float32, reflect.Float64:
-		v.SetFloat(v.Float() + 1.0)
+		f := v.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			v.SetFloat(1.0)
+		} else {
+			v.SetFloat(f + 1.0)
+		}
 		return true
 	case reflect.String:
 		v.SetString(v.String() + "_mut")
@@ -464,8 +628,12 @@ func mutateScalarInPlace(v reflect.Value) bool {
 
 // mutateValueInPlace mutates caller-owned mutable buffers (slices, maps,
 // pointers, or structs containing them) in place and reports whether any
-// mutation occurred.
+// mutation occurred, breaking pointer/slice/map cycles cleanly.
 func mutateValueInPlace(v reflect.Value) bool {
+	return mutateValueInPlaceRec(v, make(map[visitKey]bool))
+}
+
+func mutateValueInPlaceRec(v reflect.Value, seen map[visitKey]bool) bool {
 	if !v.IsValid() {
 		return false
 	}
@@ -474,10 +642,15 @@ func mutateValueInPlace(v reflect.Value) bool {
 		if v.IsNil() || v.Len() == 0 {
 			return false
 		}
+		key := visitKey{ptr: v.Pointer(), typ: v.Type()}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
 		mutated := false
 		for i := 0; i < v.Len(); i++ {
 			elem := v.Index(i)
-			if mutateScalarInPlace(elem) || mutateValueInPlace(elem) {
+			if mutateScalarInPlace(elem) || mutateValueInPlaceRec(elem, seen) {
 				mutated = true
 			}
 		}
@@ -487,11 +660,16 @@ func mutateValueInPlace(v reflect.Value) bool {
 		if v.IsNil() || v.Len() == 0 {
 			return false
 		}
+		key := visitKey{ptr: v.Pointer(), typ: v.Type()}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
 		mutated := false
 		keys := v.MapKeys()
 		for _, k := range keys {
 			val := deepCloneValue(v.MapIndex(k))
-			if mutateScalarInPlace(val) || mutateValueInPlace(val) {
+			if mutateScalarInPlace(val) || mutateValueInPlaceRec(val, seen) {
 				v.SetMapIndex(k, val)
 				mutated = true
 			} else {
@@ -505,17 +683,22 @@ func mutateValueInPlace(v reflect.Value) bool {
 		if v.IsNil() {
 			return false
 		}
+		key := visitKey{ptr: v.Pointer(), typ: v.Type()}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
 		elem := v.Elem()
 		if mutateScalarInPlace(elem) {
 			return true
 		}
-		return mutateValueInPlace(elem)
+		return mutateValueInPlaceRec(elem, seen)
 
 	case reflect.Array:
 		mutated := false
 		for i := 0; i < v.Len(); i++ {
 			elem := v.Index(i)
-			if mutateScalarInPlace(elem) || mutateValueInPlace(elem) {
+			if mutateScalarInPlace(elem) || mutateValueInPlaceRec(elem, seen) {
 				mutated = true
 			}
 		}
@@ -526,7 +709,8 @@ func mutateValueInPlace(v reflect.Value) bool {
 		t := v.Type()
 		for i := 0; i < t.NumField(); i++ {
 			if t.Field(i).IsExported() {
-				if mutateValueInPlace(v.Field(i)) {
+				field := v.Field(i)
+				if mutateScalarInPlace(field) || mutateValueInPlaceRec(field, seen) {
 					mutated = true
 				}
 			}
@@ -539,9 +723,10 @@ func mutateValueInPlace(v reflect.Value) bool {
 }
 
 func mutateValuesInPlace(vals []reflect.Value) bool {
+	seen := make(map[visitKey]bool)
 	mutated := false
 	for _, v := range vals {
-		if mutateValueInPlace(v) {
+		if mutateValueInPlaceRec(v, seen) {
 			mutated = true
 		}
 	}

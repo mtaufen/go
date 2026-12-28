@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -425,3 +426,139 @@ func TestAuditRefModel(t *testing.T) {
 		t.Fatalf("JSON round-trip mismatch: got %+v, want %+v", decoded, failRes)
 	}
 }
+
+type cyclicNode struct {
+	Val  int
+	Next *cyclicNode
+}
+
+type floatHolder struct {
+	V float64
+}
+
+func TestAuditReviewRegressions(t *testing.T) {
+	cfg := checkrt.ExploreConfig{MaxSchedules: 32, Seed: 53}
+
+	t.Run("nan_returning_pure_and_refmodel_no_false_positive", func(t *testing.T) {
+		sqrtFn := func(x float64) float64 {
+			return math.Sqrt(x) // returns NaN for negative x
+		}
+		pureRes := checkrt.AuditContract(cfg, sqrtFn, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.Pure()},
+		})
+		if pureRes.Status != "passed" {
+			t.Fatalf("expected NaN-returning Pure function to pass, got %+v", pureRes)
+		}
+
+		// Also verify NaN inside a struct under RefModel.
+		realStruct := func(x float64) floatHolder { return floatHolder{V: math.Sqrt(x)} }
+		modelStruct := func(x float64) floatHolder {
+			if x < 0 {
+				return floatHolder{V: math.NaN()}
+			}
+			return floatHolder{V: math.Sqrt(x)}
+		}
+		refRes := checkrt.AuditRefModel(cfg, realStruct, modelStruct)
+		if refRes.Status != "passed" {
+			t.Fatalf("expected NaN-returning RefModel to pass, got %+v", refRes)
+		}
+
+		// NoAliasRetain on NaN-returning function taking slice must not false-positive.
+		noAliasNaN := func(xs []float64) float64 {
+			if len(xs) == 0 {
+				return 0
+			}
+			return math.NaN()
+		}
+		naRes := checkrt.AuditContract(cfg, noAliasNaN, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.NoAliasRetain()},
+		})
+		if naRes.Status != "passed" {
+			t.Fatalf("expected NaN-returning NoAliasRetain to pass, got %+v", naRes)
+		}
+	})
+
+	t.Run("no_alias_retain_catches_aliased_struct_ptr_and_struct_slice", func(t *testing.T) {
+		// Aliased *exportedPoint (scalar fields X, Y) MUST fail NoAliasRetain.
+		aliasedPtr := func(p *exportedPoint) *exportedPoint { return p }
+		ptrFail := checkrt.AuditContract(cfg, aliasedPtr, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.NoAliasRetain()},
+		})
+		if ptrFail.Status != "failed" || ptrFail.Counterexample == nil || ptrFail.Counterexample.Kind != "contract_violation" {
+			t.Fatalf("expected aliased *exportedPoint to fail NoAliasRetain, got %+v", ptrFail)
+		}
+
+		// Defensively copied *exportedPoint MUST pass NoAliasRetain.
+		clonedPtr := func(p *exportedPoint) *exportedPoint {
+			if p == nil {
+				return nil
+			}
+			cp := *p
+			return &cp
+		}
+		ptrPass := checkrt.AuditContract(cfg, clonedPtr, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.NoAliasRetain()},
+		})
+		if ptrPass.Status != "passed" {
+			t.Fatalf("expected cloned *exportedPoint to pass NoAliasRetain, got %+v", ptrPass)
+		}
+
+		// Aliased []exportedPoint (slice of structs with scalar fields) MUST fail NoAliasRetain.
+		aliasedSlice := func(ps []exportedPoint) []exportedPoint { return ps }
+		slFail := checkrt.AuditContract(cfg, aliasedSlice, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.NoAliasRetain()},
+		})
+		if slFail.Status != "failed" || slFail.Counterexample == nil || slFail.Counterexample.Kind != "contract_violation" {
+			t.Fatalf("expected aliased []exportedPoint to fail NoAliasRetain, got %+v", slFail)
+		}
+
+		// Defensively copied []exportedPoint MUST pass NoAliasRetain.
+		clonedSlice := func(ps []exportedPoint) []exportedPoint { return slices.Clone(ps) }
+		slPass := checkrt.AuditContract(cfg, clonedSlice, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.NoAliasRetain()},
+		})
+		if slPass.Status != "passed" {
+			t.Fatalf("expected cloned []exportedPoint to pass NoAliasRetain, got %+v", slPass)
+		}
+	})
+
+	t.Run("cyclic_pointer_graph_does_not_stack_overflow", func(t *testing.T) {
+		// Function that returns a fresh self-cyclic *cyclicNode (no alias to input).
+		makeFreshCycle := func(n *cyclicNode) *cyclicNode {
+			out := &cyclicNode{Val: 7}
+			if n != nil {
+				out.Val = n.Val
+			}
+			out.Next = out // self-cycle
+			return out
+		}
+		pureRes := checkrt.AuditContract(cfg, makeFreshCycle, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.Pure(), verify.NoAliasRetain()},
+		})
+		if pureRes.Status != "passed" {
+			t.Fatalf("expected fresh cyclic *cyclicNode to pass Pure+NoAliasRetain without stack overflow, got %+v", pureRes)
+		}
+
+		// Function that creates a cycle in the caller's node and returns it (aliased!).
+		mutatingCycle := func(n *cyclicNode) *cyclicNode {
+			if n == nil {
+				return nil
+			}
+			n.Next = n // self-cycle on caller-owned pointer
+			return n
+		}
+		aliasFail := checkrt.AuditContract(cfg, mutatingCycle, verify.Contract{
+			Qualifiers: []verify.Qualifier{verify.NoAliasRetain()},
+		})
+		if aliasFail.Status != "failed" || aliasFail.Counterexample == nil || aliasFail.Counterexample.Kind != "contract_violation" {
+			t.Fatalf("expected aliased cyclic *cyclicNode to fail NoAliasRetain cleanly, got %+v", aliasFail)
+		}
+
+		// RefModel comparing two functions returning structurally identical cyclic graphs.
+		refRes := checkrt.AuditRefModel(cfg, makeFreshCycle, makeFreshCycle)
+		if refRes.Status != "passed" {
+			t.Fatalf("expected cyclic RefModel to pass cleanly, got %+v", refRes)
+		}
+	})
+}
+
