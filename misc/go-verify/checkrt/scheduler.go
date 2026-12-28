@@ -5,8 +5,16 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
+
+var activeSchedulerPtr atomic.Pointer[Scheduler]
+
+// ActiveScheduler returns the currently executing Scheduler, if any.
+func ActiveScheduler() *Scheduler {
+	return activeSchedulerPtr.Load()
+}
 
 // abortRunSentinel is panicked inside blocked/running goroutines when a
 // schedule is aborted (e.g., on deadlock, race, panic, or assertion failure)
@@ -132,10 +140,11 @@ type Scheduler struct {
 	explorer *Explorer
 	races    *RaceDetector
 
-	nextGID    uint64
-	nextSyncID uint64
-	currentGID uint64
-	steps      int
+	nextGID          uint64
+	nextSyncID       uint64
+	currentGID       uint64
+	currentGIDAtomic atomic.Uint64
+	steps            int
 
 	goroutines map[uint64]*schedG
 	mutexes    map[uintptr]*mutexState
@@ -207,7 +216,10 @@ func (s *Scheduler) Run(fn func()) *RunFailure {
 	}
 	s.goroutines[rootGID] = rootG
 	s.currentGID = rootGID
+	s.currentGIDAtomic.Store(rootGID)
 
+	activeSchedulerPtr.Store(s)
+	defer activeSchedulerPtr.Store(nil)
 	installSchedulerHooks(s)
 	defer uninstallSchedulerHooks()
 
@@ -486,6 +498,7 @@ func (s *Scheduler) scheduleNextLocked(selfGID uint64, site uint32) bool {
 		nextGID = s.explorer.ChooseGoroutineAtSite(ready, site)
 	}
 	s.currentGID = nextGID
+	s.currentGIDAtomic.Store(nextGID)
 	if nextGID == selfGID {
 		return true
 	}

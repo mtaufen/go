@@ -8,7 +8,14 @@ func trackCurrentGoroutine(gid uint64) {}
 
 func untrackCurrentGoroutine() {}
 
-func currentTrackedGID() (uint64, bool) { return 1, true }
+func currentTrackedGID() (uint64, bool) {
+	if s := activeSchedulerPtr.Load(); s != nil {
+		if gid := s.currentGIDAtomic.Load(); gid != 0 {
+			return gid, true
+		}
+	}
+	return 1, true
+}
 
 func enterHook() bool { return true }
 

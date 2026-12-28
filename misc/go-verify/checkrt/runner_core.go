@@ -13,12 +13,14 @@ import (
 // deterministic scheduling, race detection, virtual disk/network fault
 // injection, cost tracking, bounded lasso liveness, and coupled k-safety.
 type Runner struct {
-	mu           sync.Mutex
-	cfg          ExploreConfig
-	currentName  string
-	results      []PropertyResult
-	assumedFalse bool
-	activeRun    *runDriver
+	mu            sync.Mutex
+	cfg           ExploreConfig
+	currentName   string
+	results       []PropertyResult
+	auditResults  []AuditResult
+	pendingAudits []auditSpec
+	assumedFalse  bool
+	activeRun     *runDriver
 }
 
 // NewRunner creates a Runner configured by cfg.
@@ -27,10 +29,14 @@ func NewRunner(cfg ExploreConfig) *Runner {
 }
 
 // RunVerifyFunc invokes fn with a verify.V bound to r and returns the collected
-// PropertyResult entries for all properties declared inside fn.
+// PropertyResult entries for all properties declared inside fn. Any
+// AssumeContract, AssumeRelContract, or RefModel directives registered during
+// fn are audited and exposed via AuditResults.
 func (r *Runner) RunVerifyFunc(name string, fn func(*verify.V)) []PropertyResult {
 	r.currentName = name
 	r.results = nil
+	r.auditResults = nil
+	r.pendingAudits = nil
 	r.assumedFalse = false
 
 	prev := verify.SetCheckDriver(r)
@@ -38,7 +44,38 @@ func (r *Runner) RunVerifyFunc(name string, fn func(*verify.V)) []PropertyResult
 
 	v := verify.NewV(r)
 	fn(v)
+
+	r.mu.Lock()
+	pending := slices.Clone(r.pendingAudits)
+	r.mu.Unlock()
+
+	for _, spec := range pending {
+		r.auditResults = append(r.auditResults, r.runAudit(spec))
+	}
 	return slices.Clone(r.results)
+}
+
+// AuditResults returns the AuditResult entries collected during the most recent
+// RunVerifyFunc call.
+func (r *Runner) AuditResults() []AuditResult {
+	return slices.Clone(r.auditResults)
+}
+
+func (r *Runner) runAudit(spec auditSpec) AuditResult {
+	switch spec.kind {
+	case "assume_contract":
+		return AuditContract(r.cfg, spec.fn, spec.contract)
+	case "assume_rel_contract":
+		return AuditRelContract(r.cfg, spec.fn, spec.relContract)
+	case "ref_model":
+		return AuditRefModel(r.cfg, spec.fn, spec.modelFn)
+	default:
+		return AuditResult{
+			Kind:   spec.kind,
+			Status: "audit_skipped",
+			Note:   fmt.Sprintf("unknown audit kind %q", spec.kind),
+		}
+	}
 }
 
 func (r *Runner) setActiveRun(drv *runDriver) {
@@ -70,11 +107,44 @@ func (r *Runner) Declassify(v any) {
 	}
 }
 
-func (r *Runner) AssumeContract(fn any, c verify.Contract) {}
+func (r *Runner) AssumeContract(fn any, c verify.Contract) {
+	if enterHook() {
+		defer exitHook()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingAudits = append(r.pendingAudits, auditSpec{
+		kind:     "assume_contract",
+		fn:       fn,
+		contract: c,
+	})
+}
 
-func (r *Runner) AssumeRelContract(fn any, c verify.RelContract) {}
+func (r *Runner) AssumeRelContract(fn any, c verify.RelContract) {
+	if enterHook() {
+		defer exitHook()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingAudits = append(r.pendingAudits, auditSpec{
+		kind:        "assume_rel_contract",
+		fn:          fn,
+		relContract: c,
+	})
+}
 
-func (r *Runner) RefModel(realFn, modelFn any) {}
+func (r *Runner) RefModel(realFn, modelFn any) {
+	if enterHook() {
+		defer exitHook()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingAudits = append(r.pendingAudits, auditSpec{
+		kind:    "ref_model",
+		fn:      realFn,
+		modelFn: modelFn,
+	})
+}
 
 func (r *Runner) Check(spec verify.PropSpec) {
 	propName := r.currentName

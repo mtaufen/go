@@ -89,12 +89,17 @@ type PropertyResult struct {
 	Counterexample *Counterexample `json:"counterexample,omitempty"`
 }
 
-// AuditResult summarizes an auxiliary Rung 1 audit (e.g., assumption or contract audit).
+// AuditResult summarizes a Rung 1 runtime audit of AssumeContract,
+// AssumeRelContract, or RefModel.
+// Its JSON schema matches github.com/mtaufen/go-verify/checkrt.AuditResult verbatim.
 type AuditResult struct {
-	Kind    string `json:"kind"`
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
-	Detail  string `json:"detail,omitempty"`
+	Kind           string          `json:"kind"` // "assume_contract", "assume_rel_contract", "ref_model"
+	Target         string          `json:"target"`
+	Status         string          `json:"status"` // "passed", "failed", "inconclusive", "audit_skipped"
+	Trials         int             `json:"trials"`
+	PassedTrials   int             `json:"passed_trials"`
+	Note           string          `json:"note,omitempty"`
+	Counterexample *Counterexample `json:"counterexample,omitempty"`
 }
 
 // CheckReport is the JSON wire report produced by the Rung 1 check driver and
@@ -157,6 +162,7 @@ func LoadReplaySchedule(path string) (*Schedule, error) {
 		Schedule        *Schedule        `json:"schedule"`
 		Counterexamples []Counterexample `json:"counterexamples"`
 		Properties      []PropertyResult `json:"properties"`
+		Audits          []AuditResult    `json:"audits"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("decode replay file %s: %w", path, err)
@@ -171,6 +177,12 @@ func LoadReplaySchedule(path string) (*Schedule, error) {
 	for _, p := range envelope.Properties {
 		if p.Counterexample != nil {
 			s := p.Counterexample.Schedule
+			return &s, nil
+		}
+	}
+	for _, a := range envelope.Audits {
+		if a.Counterexample != nil {
+			s := a.Counterexample.Schedule
 			return &s, nil
 		}
 	}

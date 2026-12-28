@@ -314,11 +314,12 @@ func runCheck(ctx context.Context, p *load.Package, opts work.VerifyOptions, rep
 		}
 
 		if opts.CheckIsolate && replayFilePath == "" {
-			props, err := runIsolatedSchedules(ctx, binPath, p.Dir, tmpDir, group, schedules, seed)
+			props, audits, err := runIsolatedSchedules(ctx, binPath, p.Dir, tmpDir, group, schedules, seed)
 			if err != nil {
 				return "", err
 			}
 			report.Properties = append(report.Properties, props...)
+			report.Audits = append(report.Audits, audits...)
 			continue
 		}
 
@@ -343,6 +344,7 @@ func runCheck(ctx context.Context, p *load.Package, opts work.VerifyOptions, rep
 			return "", fmt.Errorf("read check driver report for %s: %w\n%s", p.ImportPath, readErr, out)
 		}
 		report.Properties = append(report.Properties, part.Properties...)
+		report.Audits = append(report.Audits, part.Audits...)
 	}
 
 	if err := verifycheck.WriteReport(reportPath, report); err != nil {
@@ -351,10 +353,12 @@ func runCheck(ctx context.Context, p *load.Package, opts work.VerifyOptions, rep
 	return reportPath, nil
 }
 
-func runIsolatedSchedules(ctx context.Context, binPath, dir, tmpDir string, group []verifyFunc, schedules int, baseSeed uint64) ([]verifycheck.PropertyResult, error) {
+func runIsolatedSchedules(ctx context.Context, binPath, dir, tmpDir string, group []verifyFunc, schedules int, baseSeed uint64) ([]verifycheck.PropertyResult, []verifycheck.AuditResult, error) {
 	var allProps []verifycheck.PropertyResult
+	var allAudits []verifycheck.AuditResult
 	for fnIdx, fn := range group {
 		var agg []verifycheck.PropertyResult
+		var aggAudits []verifycheck.AuditResult
 		for i := 0; i < schedules; i++ {
 			iterSeed := baseSeed + uint64(i)
 			partPath := filepath.Join(tmpDir, fmt.Sprintf("iso_%d_%d.json", fnIdx, i))
@@ -370,12 +374,13 @@ func runIsolatedSchedules(ctx context.Context, binPath, dir, tmpDir string, grou
 			part, readErr := verifycheck.ReadReport(partPath)
 			if readErr != nil {
 				if runErr != nil {
-					return nil, fmt.Errorf("isolated check %s schedule %d: %w\n%s", fn.funcName, i, runErr, out)
+					return nil, nil, fmt.Errorf("isolated check %s schedule %d: %w\n%s", fn.funcName, i, runErr, out)
 				}
-				return nil, fmt.Errorf("read isolated check report %s schedule %d: %w\n%s", fn.funcName, i, readErr, out)
+				return nil, nil, fmt.Errorf("read isolated check report %s schedule %d: %w\n%s", fn.funcName, i, readErr, out)
 			}
 			if i == 0 {
 				agg = slices.Clone(part.Properties)
+				aggAudits = slices.Clone(part.Audits)
 			} else {
 				for j := range part.Properties {
 					if j >= len(agg) {
@@ -392,6 +397,15 @@ func runIsolatedSchedules(ctx context.Context, binPath, dir, tmpDir string, grou
 						agg[j].Note = part.Properties[j].Note
 					}
 				}
+				for j := range part.Audits {
+					if j >= len(aggAudits) {
+						aggAudits = append(aggAudits, part.Audits[j])
+						continue
+					}
+					if part.Audits[j].Status == "failed" && aggAudits[j].Status != "failed" {
+						aggAudits[j] = part.Audits[j]
+					}
+				}
 			}
 			failed := false
 			for _, pr := range agg {
@@ -400,13 +414,22 @@ func runIsolatedSchedules(ctx context.Context, binPath, dir, tmpDir string, grou
 					break
 				}
 			}
+			if !failed {
+				for _, ar := range aggAudits {
+					if ar.Status == "failed" {
+						failed = true
+						break
+					}
+				}
+			}
 			if failed {
 				break
 			}
 		}
 		allProps = append(allProps, agg...)
+		allAudits = append(allAudits, aggAudits...)
 	}
-	return allProps, nil
+	return allProps, allAudits, nil
 }
 
 func generateCheckDriverSource(pkgName, pkgPath, verifyPath, checkrtPath string, funcs []verifyFunc) string {
@@ -426,6 +449,7 @@ func generateCheckDriverSource(pkgName, pkgPath, verifyPath, checkrtPath string,
 	fmt.Fprintf(&b, "\tSeed       uint64                    `json:\"seed\"`\n")
 	fmt.Fprintf(&b, "\tSchedules  int                       `json:\"schedules\"`\n")
 	fmt.Fprintf(&b, "\tProperties []_checkrt.PropertyResult `json:\"properties,omitempty\"`\n")
+	fmt.Fprintf(&b, "\tAudits     []_checkrt.AuditResult    `json:\"audits,omitempty\"`\n")
 	fmt.Fprintf(&b, "}\n\n")
 	fmt.Fprintf(&b, "func TestVerifyCheckDriver(t *testing.T) {\n")
 	fmt.Fprintf(&b, "\toutPath := os.Getenv(\"VERIFY_CHECK_REPORT_OUT\")\n")
@@ -482,8 +506,10 @@ func generateCheckDriverSource(pkgName, pkgPath, verifyPath, checkrtPath string,
 	fmt.Fprintf(&b, "\t\tif onlyFunc != \"\" && entry.name != onlyFunc {\n")
 	fmt.Fprintf(&b, "\t\t\tcontinue\n")
 	fmt.Fprintf(&b, "\t\t}\n")
-	fmt.Fprintf(&b, "\t\tres := _checkrt.NewRunner(cfg).RunVerifyFunc(entry.name, entry.fn)\n")
+	fmt.Fprintf(&b, "\t\trunner := _checkrt.NewRunner(cfg)\n")
+	fmt.Fprintf(&b, "\t\tres := runner.RunVerifyFunc(entry.name, entry.fn)\n")
 	fmt.Fprintf(&b, "\t\trep.Properties = append(rep.Properties, res...)\n")
+	fmt.Fprintf(&b, "\t\trep.Audits = append(rep.Audits, runner.AuditResults()...)\n")
 	fmt.Fprintf(&b, "\t}\n")
 	fmt.Fprintf(&b, "\tdata, err := json.MarshalIndent(rep, \"\", \"  \")\n")
 	fmt.Fprintf(&b, "\tif err != nil {\n")

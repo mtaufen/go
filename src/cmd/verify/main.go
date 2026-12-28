@@ -65,6 +65,7 @@ type result struct {
 	Obligations     []obligationSummary          `json:"obligations,omitempty"`
 	Theorems        []string                     `json:"theorems,omitempty"`
 	CheckResults    []verifycheck.PropertyResult `json:"checkResults,omitempty"`
+	AuditResults    []verifycheck.AuditResult    `json:"auditResults,omitempty"`
 	Counterexamples []verifycheck.Counterexample `json:"counterexamples,omitempty"`
 	Warnings        []string                     `json:"warnings,omitempty"`
 	Diagnostics     []elab.Diagnostic            `json:"diagnostics,omitempty"`
@@ -197,6 +198,10 @@ func main() {
 				}
 				tprog, err := coreir.Lower(tvir)
 				if err != nil {
+					if cfg.Mode == "check" && *emitTargetInfo == "" {
+						lowerUnsupported = true
+						break
+					}
 					emitFailure(cfg, err)
 				}
 				for k, fn := range tprog.Funcs {
@@ -211,69 +216,81 @@ func main() {
 				}
 			}
 
-			embProg, allSpecs, err := elab.ElaborateProgram(prog, depVSums)
-			if err != nil {
-				emitFailure(cfg, err)
-			}
-			for _, s := range allSpecs {
-				if runRe != nil && !runRe.MatchString(s.Name) {
-					continue
-				}
-				specs = append(specs, s)
-			}
-			if *emitTargetInfo != "" {
-				natTerm := func(n int) kernel.Term {
-					t := kernel.Const(opsem.NatZero)
-					for range n {
-						t = kernel.App(kernel.Const(opsem.NatSucc), t)
+			var (
+				embProg  *elab.EmbeddedProgram
+				allSpecs []elab.SpecObligation
+			)
+			if !lowerUnsupported {
+				embProg, allSpecs, err = elab.ElaborateProgram(prog, depVSums)
+				if err != nil {
+					if cfg.Mode == "check" && *emitTargetInfo == "" {
+						lowerUnsupported = true
+					} else {
+						emitFailure(cfg, err)
 					}
-					return t
 				}
-				decls := make([]kernel.Decl, 0, 1+3*len(specs))
-				decls = append(decls, kernel.Decl{
-					Kind: kernel.DeclDef,
-					Name: "__target_program",
-					Type: kernel.Const(opsem.ProgramType),
-					Val:  embProg.Term,
-				})
-				for _, s := range specs {
+			}
+			if !lowerUnsupported {
+				for _, s := range allSpecs {
+					if runRe != nil && !runRe.MatchString(s.Name) {
+						continue
+					}
+					specs = append(specs, s)
+				}
+				if *emitTargetInfo != "" {
+					natTerm := func(n int) kernel.Term {
+						t := kernel.Const(opsem.NatZero)
+						for range n {
+							t = kernel.App(kernel.Const(opsem.NatSucc), t)
+						}
+						return t
+					}
+					decls := make([]kernel.Decl, 0, 1+3*len(specs))
 					decls = append(decls, kernel.Decl{
 						Kind: kernel.DeclDef,
-						Name: s.Name,
-						Type: kernel.Prop(),
-						Val:  s.Prop,
+						Name: "__target_program",
+						Type: kernel.Const(opsem.ProgramType),
+						Val:  embProg.Term,
 					})
-					decls = append(decls, kernel.Decl{
-						Kind: kernel.DeclDef,
-						Name: "__entry_func_id:" + s.Name,
-						Type: kernel.Const(opsem.NatType),
-						Val:  natTerm(s.EntryFuncID),
-					})
-					if s.ModelEntryFuncID > 0 {
+					for _, s := range specs {
 						decls = append(decls, kernel.Decl{
 							Kind: kernel.DeclDef,
-							Name: "__model_entry_func_id:" + s.Name,
-							Type: kernel.Const(opsem.NatType),
-							Val:  natTerm(s.ModelEntryFuncID),
+							Name: s.Name,
+							Type: kernel.Prop(),
+							Val:  s.Prop,
 						})
+						decls = append(decls, kernel.Decl{
+							Kind: kernel.DeclDef,
+							Name: "__entry_func_id:" + s.Name,
+							Type: kernel.Const(opsem.NatType),
+							Val:  natTerm(s.EntryFuncID),
+						})
+						if s.ModelEntryFuncID > 0 {
+							decls = append(decls, kernel.Decl{
+								Kind: kernel.DeclDef,
+								Name: "__model_entry_func_id:" + s.Name,
+								Type: kernel.Const(opsem.NatType),
+								Val:  natTerm(s.ModelEntryFuncID),
+							})
+						}
 					}
+					envCert := kernel.Certificate{
+						Version:    kernel.CertVersion,
+						KernelHash: kernel.KernelHash(),
+						Decls:      decls,
+					}
+					encoded, err := kernel.EncodeCert(envCert)
+					if err != nil {
+						emitFailure(cfg, fmt.Errorf("encode target-info certificate: %w", err))
+					}
+					if err := os.WriteFile(*emitTargetInfo, encoded, 0o600); err != nil {
+						emitFailure(cfg, fmt.Errorf("write target-info %s: %w", *emitTargetInfo, err))
+					}
+					return
 				}
-				envCert := kernel.Certificate{
-					Version:    kernel.CertVersion,
-					KernelHash: kernel.KernelHash(),
-					Decls:      decls,
+				if err := elab.ValidateAnchors(prog, specs); err != nil {
+					emitFailure(cfg, err)
 				}
-				encoded, err := kernel.EncodeCert(envCert)
-				if err != nil {
-					emitFailure(cfg, fmt.Errorf("encode target-info certificate: %w", err))
-				}
-				if err := os.WriteFile(*emitTargetInfo, encoded, 0o600); err != nil {
-					emitFailure(cfg, fmt.Errorf("write target-info %s: %w", *emitTargetInfo, err))
-				}
-				return
-			}
-			if err := elab.ValidateAnchors(prog, specs); err != nil {
-				emitFailure(cfg, err)
 			}
 		}
 	}
@@ -387,6 +404,7 @@ func main() {
 
 	var (
 		checkResults    []verifycheck.PropertyResult
+		auditResults    []verifycheck.AuditResult
 		counterexamples []verifycheck.Counterexample
 		warnings        []string
 		checkFailed     bool
@@ -399,12 +417,13 @@ func main() {
 			emitFailure(cfg, err)
 		}
 		checkResults = creport.Properties
+		auditResults = creport.Audits
 		if len(checkResults) == 0 {
 			allSkipped = false
 		}
 		for i := range checkResults {
 			pr := &checkResults[i]
-			if pr.DirtyGlobals {
+			if pr.DirtyGlobals && !cfg.CheckIsolate && !creport.Isolate {
 				warnings = append(warnings, fmt.Sprintf("warning: %s mutated package-level global state across schedules; re-run with -check-isolate for full isolation", pr.Name))
 			}
 			if pr.Status != "skipped" {
@@ -426,6 +445,39 @@ func main() {
 					pr.Counterexample = &ce
 					counterexamples = append(counterexamples, ce)
 				}
+			}
+		}
+		for i := range auditResults {
+			ar := &auditResults[i]
+			switch ar.Status {
+			case "failed":
+				checkFailed = true
+				if ar.Counterexample != nil {
+					ce := *ar.Counterexample
+					if ce.Property == "" {
+						ce.Property = ar.Target
+					}
+					if ce.ReplayHint == "" {
+						ce.ReplayHint = "save counterexample JSON and run: go verify -mode=check -replay=<file.json> ."
+					}
+					ar.Counterexample = &ce
+					counterexamples = append(counterexamples, ce)
+				}
+			case "inconclusive", "audit_skipped":
+				note := ar.Note
+				if note == "" {
+					note = ar.Status
+				}
+				warnings = append(warnings, fmt.Sprintf("warning: audit %s (%s) %s: %s", ar.Target, ar.Kind, ar.Status, note))
+			}
+			if ar.Status != "failed" && ar.Counterexample != nil {
+				checkFailed = true
+				ce := *ar.Counterexample
+				if ce.Property == "" {
+					ce.Property = ar.Target
+				}
+				ar.Counterexample = &ce
+				counterexamples = append(counterexamples, ce)
 			}
 		}
 	}
@@ -454,6 +506,7 @@ func main() {
 			Obligations:     obSummaries,
 			Theorems:        theoremNames,
 			CheckResults:    checkResults,
+			AuditResults:    auditResults,
 			Counterexamples: counterexamples,
 			Warnings:        warnings,
 			Report:          report,
@@ -468,6 +521,11 @@ func main() {
 	} else {
 		for _, w := range warnings {
 			fmt.Fprintln(os.Stderr, w)
+		}
+		for _, ar := range auditResults {
+			if ar.Status == "failed" && ar.Counterexample == nil {
+				fmt.Fprintf(os.Stderr, "FAIL audit %s [%s]: %s\n", ar.Target, ar.Kind, ar.Note)
+			}
 		}
 		for _, ce := range counterexamples {
 			fmt.Fprintf(os.Stderr, "FAIL %s [%s]: %s\n", ce.Property, ce.Kind, ce.Message)
