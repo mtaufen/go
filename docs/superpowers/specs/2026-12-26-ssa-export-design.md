@@ -11,7 +11,7 @@ This project adds a minimal, comprehensive, proof-assistant-agnostic **Generic S
 ### Goals
 - **Minimal compiler footprint:** Keep `cmd/compile` completely free of Lean/Isabelle/Z3 dependencies and free of any `spec` marker / `inline` hacks; add only a structured export pass and flag wiring.
 - **Comprehensive Generic SSA fidelity:** Serialize every detail needed to reconstruct exact operational semantics of Generic SSA: target/ABI parameters, full type table (sizes, alignments, struct field offsets, composite layouts), static globals/rodata/relocations, escape-analysis metadata (`escapes` / `on_stack`), ABI register/stack parameter info, all `ssa.Func` blocks/values/edges/ops/types/positions, and every concrete `ssa.Aux` type.
-- **Multi-phase snapshots:** Support exporting **`decompose user`** (pre-opt, pre-`expand calls`), **`early fuse`** (post-generic-opt, pre-`expand calls`), and **`pre-lower`** (post-`expand calls`, `dse`, `memcombine`, `writebarrier`, still 100% Generic SSA), enabling both ergonomic proofs and `decompose user ≡ early fuse` translation validation.
+- **Single canonical phase by default (`pre-writebarrier`):** Export one clean, canonical Generic SSA snapshot immediately before `writebarrier` (capturing `opt`, `cse`, `phiopt`, `nilcheckelim`, `prove`, `divmod`, `known bits`, `expand calls`, `decompose builtin`, `decompose addr`, `mem2reg`, `branchelim`, `late opt`, `dead auto elim`, `sccp`, `dse`, and `memcombine` with zero GC write-barrier clutter or target ISA lowering). Support `-ssaexportphase=<phase>` as an opt-in override (e.g., for translation validation comparing `decompose builtin` vs `pre-writebarrier`).
 - **Multi-package, concurrency, & `runtime` support:** Work cleanly via both `go tool compile` (single package) and `go build -gcflags=all=...` (multiple packages including `runtime`, concurrent code with `go`/channels/`sync/atomic`, and `-race` builds).
 - **End-to-end validation:** Prove (and test counterexamples for) concrete Go toy programs directly from the exported JSON using an external SMT-LIB2 / Z3 verifier.
 
@@ -34,7 +34,7 @@ This project adds a minimal, comprehensive, proof-assistant-agnostic **Generic S
 
 ### Approach 1: Canonical Generic SSA JSON Exporter (`-ssaexport`) + Standalone SMT-LIB2/Z3 Verifier *(Picked)*
 - Adds `-ssaexport` and `-ssaexportphase` to `cmd/compile`, a new `cmd/compile/internal/ssaexport` package, a hook in `ssacompile.Compile`, a flush in `gc.Main`, and a standalone SMT-LIB2/Z3 verifier + test suite where propositions are written directly in the verifier against exported function symbols/params/returns/memory.
-- **Pros:** Smallest possible compiler diff (no `inline` or grammar changes); single canonical JSON works for Z3, Lean 4, and Isabelle/HOL; Z3 automatically proves functional properties, panic-freedom, and `decompose user ≡ early fuse` equivalence in `go test`.
+- **Pros:** Smallest possible compiler diff (no `inline` or grammar changes); single canonical JSON works for Z3, Lean 4, and Isabelle/HOL; Z3 automatically proves functional properties, panic-freedom, and translation validation in `go test`.
 - **Cons:** Requires `z3` installed to run the SMT proof tests (tests skip cleanly if `z3` is unavailable; we install `z3` in the dev environment).
 
 ### Approach 2: Canonical Generic SSA JSON Exporter + Go Reference Interpreter
@@ -58,19 +58,17 @@ Add two compiler flags:
 - `-ssaexport=<path>`: Enables Generic SSA export.
   - If `<path>` ends with `/` (or is an existing directory), writes `<path>/<sanitized-pkgpath>.ssa.json` (where `/` and non-filename characters in `pkgpath` are replaced with `_`, e.g., `runtime.ssa.json`, `example_toy.ssa.json`). This allows `go build -gcflags=all=-ssaexport=/tmp/out/` to export every package including `runtime` without clobbering.
   - Otherwise writes directly to `<path>`.
-- `-ssaexportphase=<list>`: Comma-separated list of SSA phase names to snapshot.
-  - Default when `-ssaexport` is set and `-ssaexportphase` is empty: **`decompose user,early fuse,pre-lower`**:
-    1. **`decompose user`**: right after `decompose user`, before `opt`, `nilcheckelim`, `prove`, and `expand calls` — clean typed calls, user structs decomposed into SSA scalars where `CanSSA`, and all bounds/nil checks still intact.
-    2. **`early fuse`**: right after Go's generic optimizer (`opt`, `generic cse`, `phiopt`, `nilcheckelim`, `prove`, `divisible`, `divmod`, `middle opt`, `known bits`, `early fuse`) and immediately *before* `expand calls` — shares the exact same `OpArg`/`MakeResult` calling convention as `decompose user`, making `decompose user ≡ early fuse` translation validation clean and exact.
-    3. **`pre-lower`**: special alias for the exact state immediately *before* the `lower` pass runs in `ssacompile/compile.go` — captures `expand calls`, `mem2reg`, `sccp`, `dse`, `memcombine`, and `writebarrier` while still 100% Generic SSA.
-  - Any exact pass name from `ssacompile.passes` (e.g. `start`, `decompose user`, `prove`, `expand calls`, `dse`, `writebarrier`) plus the alias `pre-lower` is accepted.
+- `-ssaexportphase=<phase>`: Optional single SSA phase name to snapshot.
+  - Default when `-ssaexport` is set and `-ssaexportphase` is empty: **`pre-writebarrier`** (special alias for the exact state immediately *before* the `writebarrier` pass runs in `ssacompile/compile.go`). Because `writebarrier` has `Required: true`, this fires on every function (even under `-N`) and captures all generic optimizations (`opt`, `cse`, `phiopt`, `nilcheckelim`, `prove`, `divmod`, `known bits`, `expand calls`, `decompose builtin`, `decompose addr`, `mem2reg`, `branchelim`, `late opt`, `dead auto elim`, `sccp`, `dse`, `memcombine`) with zero GC write-barrier clutter or target ISA lowering.
+  - Any exact pass name from `ssacompile.passes` (e.g. `start`, `decompose user`, `early fuse`, `decompose builtin`, `dse`, `trim`) plus the aliases `pre-writebarrier` and `pre-lower` is accepted.
 
 ### 5.2 Pipeline Integration
 1. **Snapshot hook (`src/cmd/compile/internal/ssacompile/compile.go`):**
    - When `ssaexport.Enabled()` is true:
-     - If `"start"` is requested, snapshot `f` before the pass loop.
-     - After each pass `p`, if `p.Name` is requested, snapshot `f`.
-     - Immediately before `p.Name == "lower"`, if `"pre-lower"` is requested, snapshot `f`.
+     - If `"start"` is selected, snapshot `f` before the pass loop.
+     - Immediately before `p.Name == "writebarrier"`, if `"pre-writebarrier"` is selected, snapshot `f`.
+     - Immediately before `p.Name == "lower"`, if `"pre-lower"` is selected, snapshot `f`.
+     - After each pass `p`, if `p.Name` is selected, snapshot `f`.
    - `ssaexport.RecordFunc(f, phaseName)` immediately deep-copies all needed data from `f` into immutable export structs (since subsequent passes mutate `f` in place) and stores them in a mutex-protected package collector.
    - `types.Type` pointers and `*obj.LSym` pointers are interned into the collector's type table and symbol table during `RecordFunc` (under the collector's mutex) and finalized at flush time.
 2. **Final flush (`src/cmd/compile/internal/gc/main.go`):**
@@ -85,6 +83,7 @@ Top-level `PackageExport`:
 {
   "schema_version": 1,
   "pkg_path": "example/toy",
+  "phase": "pre-writebarrier",
   "target": {
     "goos": "linux",
     "goarch": "amd64",
@@ -132,10 +131,6 @@ For every `*obj.LSym` referenced by any exported SSA `Value.Aux` (e.g., `Addr`, 
 - `params`: `[{name, type_id, offset, regs}]` (ordered parameters with stack offset and ABI register indices from `f.OwnAux.ABIInfo()`)
 - `results`: `[{name, type_id, offset, regs}]`
 - `locals`: `[{name, type_id, offset, on_stack, escapes, param, result}]` (`escapes` from `ir.Name.Esc()`, allowing provers to immediately distinguish goroutine-private stack slots from shared heap memory)
-- `phases`: ordered slice of `PhaseSnapshot` (one per exported phase)
-
-#### Phase Snapshot (`PhaseSnapshot`)
-- `phase`: string (e.g., `"decompose user"`, `"early fuse"`, `"pre-lower"`)
 - `entry_block`: BlockID (`f.Entry.ID`)
 - `blocks`: ordered list of `BlockDesc`:
   - `id`: int
@@ -189,7 +184,7 @@ Build a self-contained Go package under `src/cmd/compile/internal/ssaexport/smtv
   - **Type-derived Go memory axioms:** Automatically synthesized from `TypeDesc` for pointer and slice parameters (alignment to `elemType.Align`, `0 <= len <= cap`, non-wraparound of `ptr + cap*elemSize`, non-zero base `>= 0x1000`, disjointness from the function's own `SP` stack frame).
   - **Same-package call inlining:** `StaticLECall`/`StaticCall` and statically resolved `ClosureLECall`/`ClosureCall` (as in `openDeferExit` calling `DeferAdjust.func1`) to functions present in the same `PackageExport` are inlined up to a configurable depth limit (default 4), threading arguments, return values, `Mem`, and panic reachability.
   - **Control flow:** v1 handles acyclic CFGs (path-condition SSA encoding with `ite` for `Phi` nodes and explicit `panic` reachability for `IsInBounds`, `IsSliceInBounds`, `NilCheck`, and `Exit` blocks; returns a clear unsupported-loop error on cyclic CFGs).
-  - **Translation validation mode:** Compares `decompose user` vs `early fuse` snapshots of the same function from identical symbolic inputs (`params`, `InitMem`) and checks `unsat` for any divergence in return values, panic reachability, or caller-visible memory (addresses outside the function's own `SP` stack frame).
+  - **Translation validation mode:** Compares two single-phase `PackageExport` files of the same function (e.g. `-ssaexportphase="decompose builtin"` vs default `pre-writebarrier`, or `decompose user` vs `early fuse`), binding identical symbolic inputs (`params`, `InitMem`) and checking `unsat` for any divergence in return values, panic reachability, or caller-visible memory (addresses outside the function's own `SP` stack frame).
 - Invokes `z3 -smt2 -in` (checking `exec.LookPath("z3")`) and returns structured proof results (`Proved`, `Counterexample` with model, or `Unknown`).
 
 ### 5.6 End-to-End Toy Examples & Smoke Tests
@@ -208,8 +203,8 @@ All examples are compiled with the newly built `cmd/compile -ssaexport=...` from
 4. **Control Flow & Lowered Go Features (`Max3`, `DeferAdjust`):**
    - `Max3(a, b, c int64) int64`: exercises multi-block `Phi` nodes and proves `ret >= a && ret >= b && ret >= c` and `ret == a || ret == b || ret == c`.
    - `DeferAdjust(x int64) (r int64)` with `defer func() { r += 1 }()`: proves `ret == x + 1` directly from the compiler's lowered `openDeferExit` SSA + same-package closure inlining, without hand-modeling `defer` in the verifier.
-5. **Translation Validation (`decompose user ≡ early fuse`):**
-   - Compiles functions where Go's generic optimizer (`opt`, `prove`, `cse`, `nilcheckelim`, `divmod`) eliminates bounds checks or simplifies arithmetic (e.g., `SumFirstTwo(xs []int64)` guarded by `len(xs) >= 2`, and bit-twiddling/strength-reduction identities) and proves via Z3 that `decompose user` and `early fuse` are semantically equivalent on all inputs.
+5. **Translation Validation (`before.json ≡ after.json`):**
+   - Compiles functions with `-ssaexportphase="decompose user"` vs `-ssaexportphase="early fuse"` (validating `opt`, `prove` bounds-check elimination, `cse`, `nilcheckelim`, `divmod`) and `-ssaexportphase="decompose builtin"` vs default `pre-writebarrier` (validating `mem2reg`, `late opt`, `sccp`, `dse`, `memcombine`), proving semantic equivalence on all inputs via Z3.
 6. **Runtime & Concurrency Export Smoke Tests:**
    - **Concurrency smoke test:** Compiles a Go package using `go`, channels, `select`, and `sync/atomic` (both normal and `-race`) with `-ssaexport` and verifies valid JSON with `Atomic*` ops, `runtime.newproc`/`chansend1`/`chanrecv1` calls, `escapes` flags on locals, and zero `"unknown"` `Aux` kinds.
    - **Runtime package smoke test:** Compiles Go's real `runtime` package with `-ssaexport` and verifies zero panics, valid JSON, presence of key runtime functions (`runtime.growslice`, `runtime.panicIndex`, etc.), valid type/global tables, and zero `"unknown"` `Aux` kinds or unresolved type IDs.
