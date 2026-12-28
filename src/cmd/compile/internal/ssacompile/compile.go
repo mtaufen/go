@@ -20,6 +20,7 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ssa"
 	"cmd/compile/internal/ssa/ssaconfig"
+	"cmd/compile/internal/ssaexport"
 )
 
 // Compiler satisfies the ssacore.Compiler interface.
@@ -74,6 +75,9 @@ func (_ Compiler) Compile(f *ssa.Func, htmlWriter ssa.HTMLWriter) {
 	if checkEnabled {
 		checkFunc(f)
 	}
+	if ssaexport.WantPhase("start") {
+		ssaexport.RecordFunc(f, "start")
+	}
 	const logMemStats = false
 	// use a pass variable that's shared between individual passes, but tied to
 	// this function. This lets developers set pass.Debug (and other fields) to
@@ -108,9 +112,20 @@ func (_ Compiler) Compile(f *ssa.Func, htmlWriter ssa.HTMLWriter) {
 			}
 		}
 
+		if p.Name == "writebarrier" && ssaexport.WantPhase("pre-writebarrier") {
+			ssaexport.RecordFunc(f, "pre-writebarrier")
+		}
+		if p.Name == "lower" && ssaexport.WantPhase("pre-lower") {
+			ssaexport.RecordFunc(f, "pre-lower")
+		}
+
 		tStart := time.Now()
 		p.Fn(f)
 		tEnd := time.Now()
+
+		if ssaexport.WantPhase(p.Name) {
+			ssaexport.RecordFunc(f, p.Name)
+		}
 
 		// Need something less crude than "Log the whole intermediate result".
 		if f.Log() || htmlWriter.Enabled() {

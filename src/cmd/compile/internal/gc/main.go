@@ -26,6 +26,7 @@ import (
 	"cmd/compile/internal/rttype"
 	"cmd/compile/internal/slice"
 	"cmd/compile/internal/ssacompile"
+	"cmd/compile/internal/ssaexport"
 	"cmd/compile/internal/ssagen"
 	"cmd/compile/internal/staticinit"
 	"cmd/compile/internal/stats"
@@ -87,6 +88,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 
 	base.DebugSSA = ssacompile.PhaseOption
 	base.ParseFlags()
+	ssaexport.Init(base.Flag.SSAExport, base.Flag.SSAExportPhase)
 
 	if flagGCStart := base.Debug.GCStart; flagGCStart > 0 || // explicit flags overrides environment variable disable of GC boost
 		os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" && base.Flag.LowerC != 1 { // explicit GC knobs or no concurrency implies default heap
@@ -398,6 +400,11 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	base.Timer.Start("be", "dumpobj")
 	dumpdata()
 	base.Ctxt.NumberSyms()
+	if ssaexport.Enabled() {
+		if err := ssaexport.Flush(base.Ctxt, base.Ctxt.Pkgpath); err != nil {
+			base.Fatalf("ssaexport: %v", err)
+		}
+	}
 	dumpobj()
 	if base.Flag.AsmHdr != "" {
 		dumpasmhdr()
