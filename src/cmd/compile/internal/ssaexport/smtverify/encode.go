@@ -1,0 +1,1422 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package smtverify
+
+import (
+	"fmt"
+	"strings"
+
+	"cmd/compile/internal/ssaexport"
+)
+
+const maxInlineDepth = 4
+
+// FuncBinding exposes symbolic SMT-LIB2 expression names for a verified function's
+// inputs, outputs, memory states, and panic reachability.
+type FuncBinding struct {
+	InitMem  string
+	FinalMem string
+	Panicked string
+
+	paramsByName map[string]paramInput
+	paramsList   []paramInput
+	results      []string
+}
+
+type paramInput struct {
+	Name     string
+	TypeID   int
+	Kind     string
+	Width    int
+	Expr     string // scalar / ptr / bool
+	SlicePtr string
+	SliceLen string
+	SliceCap string
+	Regs     []int
+	Offset   int64
+}
+
+// Param returns the SMT expression name for a scalar or pointer parameter.
+func (fb *FuncBinding) Param(name string) string {
+	p, ok := fb.paramsByName[name]
+	if !ok {
+		panic(fmt.Sprintf("smtverify: unknown parameter %q", name))
+	}
+	return p.Expr
+}
+
+// SlicePtr returns the SMT expression name for a slice parameter's data pointer.
+func (fb *FuncBinding) SlicePtr(name string) string {
+	p, ok := fb.paramsByName[name]
+	if !ok || p.SlicePtr == "" {
+		panic(fmt.Sprintf("smtverify: unknown slice parameter %q", name))
+	}
+	return p.SlicePtr
+}
+
+// SliceLen returns the SMT expression name for a slice parameter's length.
+func (fb *FuncBinding) SliceLen(name string) string {
+	p, ok := fb.paramsByName[name]
+	if !ok || p.SliceLen == "" {
+		panic(fmt.Sprintf("smtverify: unknown slice parameter %q", name))
+	}
+	return p.SliceLen
+}
+
+// SliceCap returns the SMT expression name for a slice parameter's capacity.
+func (fb *FuncBinding) SliceCap(name string) string {
+	p, ok := fb.paramsByName[name]
+	if !ok || p.SliceCap == "" {
+		panic(fmt.Sprintf("smtverify: unknown slice parameter %q", name))
+	}
+	return p.SliceCap
+}
+
+// Result returns the SMT expression name for the i-th return value (0-indexed).
+func (fb *FuncBinding) Result(i int) string {
+	if i < 0 || i >= len(fb.results) {
+		panic(fmt.Sprintf("smtverify: result index %d out of range [0,%d)", i, len(fb.results)))
+	}
+	return fb.results[i]
+}
+
+// Contract specifies a prover-side verification obligation for a function.
+type Contract struct {
+	Pre            func(*FuncBinding) string
+	Post           func(*FuncBinding) string
+	CheckPanicFree bool
+}
+
+// VerifyContract verifies that for all inputs satisfying c.Pre (plus Go type-derived
+// memory axioms), the exported function funcName satisfies c.Post (and never panics
+// if c.CheckPanicFree is true).
+func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (Result, error) {
+	fn, err := findFunc(pkg, funcName)
+	if err != nil {
+		return Result{}, err
+	}
+	typesByID := indexTypes(pkg)
+	funcsByName := indexFuncs(pkg)
+	globalsByName := indexGlobals(pkg)
+
+	var sb strings.Builder
+	sb.WriteString(smtPrelude())
+	sb.WriteString("(declare-const init_mem Mem)\n")
+
+	params, err := declareParams(&sb, typesByID, fn, "p_")
+	if err != nil {
+		return Result{}, err
+	}
+	emitTypeAxioms(&sb, typesByID, params)
+
+	symAddrs := newSymAddrTable()
+	enc := &funcEncoder{
+		sb:            &sb,
+		pkg:           pkg,
+		typesByID:     typesByID,
+		funcsByName:   funcsByName,
+		globalsByName: globalsByName,
+		symAddrs:      symAddrs,
+		prefix:        "f0_",
+		spBase:        spBaseAddr,
+		depth:         0,
+	}
+	out, err := enc.encodeFunc(fn, params, "init_mem", "")
+	if err != nil {
+		return Result{}, err
+	}
+
+	binding := &FuncBinding{
+		InitMem:      "init_mem",
+		FinalMem:     out.finalMem,
+		Panicked:     out.panicked,
+		paramsByName: make(map[string]paramInput, len(params)),
+		paramsList:   params,
+		results:      out.results,
+	}
+	for _, p := range params {
+		if p.Name != "" {
+			binding.paramsByName[p.Name] = p
+		}
+	}
+
+	if c.Pre != nil {
+		if pre := strings.TrimSpace(c.Pre(binding)); pre != "" {
+			fmt.Fprintf(&sb, "(assert %s)\n", pre)
+		}
+	}
+
+	var goals []string
+	if c.CheckPanicFree {
+		goals = append(goals, fmt.Sprintf("(not %s)", binding.Panicked))
+	}
+	if c.Post != nil {
+		if post := strings.TrimSpace(c.Post(binding)); post != "" {
+			goals = append(goals, post)
+		}
+	}
+	if len(goals) == 0 {
+		return Result{}, fmt.Errorf("contract specifies neither CheckPanicFree nor Post")
+	}
+	goal := goals[0]
+	if len(goals) > 1 {
+		goal = "(and " + strings.Join(goals, " ") + ")"
+	}
+	fmt.Fprintf(&sb, "(assert (not %s))\n", goal)
+	sb.WriteString("(check-sat)\n(get-model)\n")
+	return RunZ3(sb.String())
+}
+
+// VerifyTranslation proves semantic equivalence between two single-phase exports
+// of the same function (e.g. decompose user vs early fuse, or decompose builtin vs
+// pre-writebarrier), checking panic reachability, all return values, and caller-visible
+// memory (outside the function's SP stack frame).
+func VerifyTranslation(pkgA, pkgB *ssaexport.PackageExport, funcName string) (Result, error) {
+	fnA, err := findFunc(pkgA, funcName)
+	if err != nil {
+		return Result{}, fmt.Errorf("pkgA: %w", err)
+	}
+	fnB, err := findFunc(pkgB, funcName)
+	if err != nil {
+		return Result{}, fmt.Errorf("pkgB: %w", err)
+	}
+	typesA := indexTypes(pkgA)
+	typesB := indexTypes(pkgB)
+
+	var sb strings.Builder
+	sb.WriteString(smtPrelude())
+	sb.WriteString("(declare-const init_mem Mem)\n")
+
+	paramsA, err := declareParams(&sb, typesA, fnA, "p_")
+	if err != nil {
+		return Result{}, err
+	}
+	emitTypeAxioms(&sb, typesA, paramsA)
+
+	// Map shared symbolic params for fnB (same order/names/kinds).
+	paramsB := make([]paramInput, len(paramsA))
+	copy(paramsB, paramsA)
+	for i := range paramsB {
+		if i < len(fnB.Params) {
+			paramsB[i].TypeID = fnB.Params[i].TypeID
+			paramsB[i].Regs = fnB.Params[i].Regs
+			paramsB[i].Offset = fnB.Params[i].Offset
+			if fnB.Params[i].Name != "" {
+				paramsB[i].Name = fnB.Params[i].Name
+			}
+		}
+	}
+
+	symAddrs := newSymAddrTable()
+	encA := &funcEncoder{
+		sb:            &sb,
+		pkg:           pkgA,
+		typesByID:     typesA,
+		funcsByName:   indexFuncs(pkgA),
+		globalsByName: indexGlobals(pkgA),
+		symAddrs:      symAddrs,
+		prefix:        "a_",
+		spBase:        spBaseAddr,
+		depth:         0,
+	}
+	outA, err := encA.encodeFunc(fnA, paramsA, "init_mem", "")
+	if err != nil {
+		return Result{}, fmt.Errorf("encode pkgA (%s): %w", pkgA.Phase, err)
+	}
+
+	encB := &funcEncoder{
+		sb:            &sb,
+		pkg:           pkgB,
+		typesByID:     typesB,
+		funcsByName:   indexFuncs(pkgB),
+		globalsByName: indexGlobals(pkgB),
+		symAddrs:      symAddrs,
+		prefix:        "b_",
+		spBase:        spBaseAddr,
+		depth:         0,
+	}
+	outB, err := encB.encodeFunc(fnB, paramsB, "init_mem", "")
+	if err != nil {
+		return Result{}, fmt.Errorf("encode pkgB (%s): %w", pkgB.Phase, err)
+	}
+
+	if len(outA.results) != len(outB.results) {
+		return Result{}, fmt.Errorf("result count mismatch: pkgA has %d, pkgB has %d", len(outA.results), len(outB.results))
+	}
+
+	// Skolemized caller-visible address strictly outside SP stack frames.
+	sb.WriteString("(declare-const check_addr (_ BitVec 64))\n")
+	fmt.Fprintf(&sb, "(assert (bvult check_addr %s))\n", bvHex64(spRegionLo))
+
+	// Check if any observable behavior can diverge:
+	// 1. Panic reachability differs, OR
+	// 2. Neither panics AND (any return value differs OR caller-visible memory differs).
+	var diffs []string
+	diffs = append(diffs, fmt.Sprintf("(not (= %s %s))", outA.panicked, outB.panicked))
+
+	var nonPanicDiffs []string
+	for i := range outA.results {
+		nonPanicDiffs = append(nonPanicDiffs, fmt.Sprintf("(not (= %s %s))", outA.results[i], outB.results[i]))
+	}
+	nonPanicDiffs = append(nonPanicDiffs, fmt.Sprintf("(not (= (select %s check_addr) (select %s check_addr)))", outA.finalMem, outB.finalMem))
+
+	diffs = append(diffs, fmt.Sprintf("(and (not %s) (not %s) (or %s))",
+		outA.panicked, outB.panicked, strings.Join(nonPanicDiffs, " ")))
+
+	fmt.Fprintf(&sb, "(assert (or %s))\n", strings.Join(diffs, " "))
+	sb.WriteString("(check-sat)\n(get-model)\n")
+	return RunZ3(sb.String())
+}
+
+func findFunc(pkg *ssaexport.PackageExport, name string) (*ssaexport.FuncExport, error) {
+	for i := range pkg.Funcs {
+		if pkg.Funcs[i].Name == name || pkg.Funcs[i].GoName == name {
+			return &pkg.Funcs[i], nil
+		}
+	}
+	return nil, fmt.Errorf("function %q not found in package %q", name, pkg.PkgPath)
+}
+
+func indexTypes(pkg *ssaexport.PackageExport) map[int]ssaexport.TypeDesc {
+	m := make(map[int]ssaexport.TypeDesc, len(pkg.Types))
+	for _, t := range pkg.Types {
+		m[t.ID] = t
+	}
+	return m
+}
+
+func indexFuncs(pkg *ssaexport.PackageExport) map[string]*ssaexport.FuncExport {
+	m := make(map[string]*ssaexport.FuncExport, len(pkg.Funcs))
+	for i := range pkg.Funcs {
+		fn := &pkg.Funcs[i]
+		m[fn.Name] = fn
+	}
+	return m
+}
+
+func indexGlobals(pkg *ssaexport.PackageExport) map[string]ssaexport.GlobalDesc {
+	m := make(map[string]ssaexport.GlobalDesc, len(pkg.Globals))
+	for _, g := range pkg.Globals {
+		m[g.Name] = g
+	}
+	return m
+}
+
+type symAddrTable struct {
+	addrs    map[string]uint64
+	byAddr   map[uint64]string
+	nextAddr uint64
+}
+
+func newSymAddrTable() *symAddrTable {
+	return &symAddrTable{
+		addrs:    make(map[string]uint64),
+		byAddr:   make(map[uint64]string),
+		nextAddr: sbBaseAddr,
+	}
+}
+
+func (t *symAddrTable) addrOf(sym string) uint64 {
+	if a, ok := t.addrs[sym]; ok {
+		return a
+	}
+	a := t.nextAddr
+	t.nextAddr += 0x1000
+	t.addrs[sym] = a
+	t.byAddr[a] = sym
+	return a
+}
+
+func sanitizeSMTIdent(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "anon"
+	}
+	return b.String()
+}
+
+func typeBitWidth(td ssaexport.TypeDesc) (int, bool) {
+	switch td.Kind {
+	case "bool":
+		return 1, true
+	case "int8", "uint8":
+		return 8, true
+	case "int16", "uint16":
+		return 16, true
+	case "int32", "uint32":
+		return 32, true
+	case "int64", "uint64", "int", "uint", "uintptr", "ptr", "unsafe.Pointer", "func":
+		return 64, true
+	default:
+		if td.Size == 1 || td.Size == 2 || td.Size == 4 || td.Size == 8 {
+			return int(td.Size * 8), true
+		}
+		return 0, false
+	}
+}
+
+func smtSort(td ssaexport.TypeDesc) (string, error) {
+	switch td.Kind {
+	case "bool":
+		return "Bool", nil
+	case "mem":
+		return "Mem", nil
+	default:
+		if w, ok := typeBitWidth(td); ok {
+			return fmt.Sprintf("(_ BitVec %d)", w), nil
+		}
+		return "", fmt.Errorf("unsupported SMT sort for type %q (kind=%s, size=%d)", td.Name, td.Kind, td.Size)
+	}
+}
+
+func declareParams(sb *strings.Builder, typesByID map[int]ssaexport.TypeDesc, fn *ssaexport.FuncExport, prefix string) ([]paramInput, error) {
+	out := make([]paramInput, len(fn.Params))
+	for i, p := range fn.Params {
+		td := typesByID[p.TypeID]
+		stem := fmt.Sprintf("%s%d_%s", prefix, i, sanitizeSMTIdent(p.Name))
+		pi := paramInput{
+			Name:   p.Name,
+			TypeID: p.TypeID,
+			Kind:   td.Kind,
+			Regs:   p.Regs,
+			Offset: p.Offset,
+		}
+		switch td.Kind {
+		case "slice":
+			pi.SlicePtr = stem + "_ptr"
+			pi.SliceLen = stem + "_len"
+			pi.SliceCap = stem + "_cap"
+			fmt.Fprintf(sb, "(declare-const %s (_ BitVec 64))\n", pi.SlicePtr)
+			fmt.Fprintf(sb, "(declare-const %s (_ BitVec 64))\n", pi.SliceLen)
+			fmt.Fprintf(sb, "(declare-const %s (_ BitVec 64))\n", pi.SliceCap)
+		case "string":
+			pi.SlicePtr = stem + "_ptr"
+			pi.SliceLen = stem + "_len"
+			fmt.Fprintf(sb, "(declare-const %s (_ BitVec 64))\n", pi.SlicePtr)
+			fmt.Fprintf(sb, "(declare-const %s (_ BitVec 64))\n", pi.SliceLen)
+		case "bool":
+			pi.Width = 1
+			pi.Expr = stem
+			fmt.Fprintf(sb, "(declare-const %s Bool)\n", pi.Expr)
+		default:
+			w, ok := typeBitWidth(td)
+			if !ok {
+				return nil, fmt.Errorf("unsupported parameter %q of type %q (kind=%s)", p.Name, td.Name, td.Kind)
+			}
+			pi.Width = w
+			pi.Expr = stem
+			fmt.Fprintf(sb, "(declare-const %s (_ BitVec %d))\n", pi.Expr, w)
+		}
+		out[i] = pi
+	}
+	return out, nil
+}
+
+type valRep struct {
+	expr       string   // SMT expression for scalar, bool, ptr, mem
+	isBool     bool
+	isMem      bool
+	width      int
+	isSlice    bool
+	slicePtr   string
+	sliceLen   string
+	sliceCap   string
+	isTuple    bool
+	tupleElems []valRep // for tuple / results / MakeResult
+	symName    string   // if known static symbol address (for closure/call resolution)
+	constAddr  uint64   // if known constant stack/global address
+	hasConst   bool
+}
+
+type funcOut struct {
+	results  []string
+	finalMem string
+	panicked string
+}
+
+type funcEncoder struct {
+	sb            *strings.Builder
+	pkg           *ssaexport.PackageExport
+	typesByID     map[int]ssaexport.TypeDesc
+	funcsByName   map[string]*ssaexport.FuncExport
+	globalsByName map[string]ssaexport.GlobalDesc
+	symAddrs      *symAddrTable
+
+	prefix string
+	spBase uint64
+	depth  int
+
+	// Per-function stack slot allocation for LocalAddr (before stackalloc).
+	localSlots  map[string]uint64
+	nextSlotOff uint64
+	inlineSeq   int
+}
+
+func (e *funcEncoder) localSlotAddr(name string, typeID int) uint64 {
+	if e.localSlots == nil {
+		e.localSlots = make(map[string]uint64)
+		e.nextSlotOff = 0x100
+	}
+	if addr, ok := e.localSlots[name]; ok {
+		return addr
+	}
+	size := uint64(16)
+	if td, ok := e.typesByID[typeID]; ok && td.Size > 0 {
+		s := uint64(td.Size)
+		// Align up to 16 bytes.
+		s = (s + 15) &^ 15
+		if s > size {
+			size = s
+		}
+	}
+	addr := e.spBase + e.nextSlotOff
+	e.nextSlotOff += size
+	e.localSlots[name] = addr
+	return addr
+}
+
+func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, initMem string, closureCtx string) (funcOut, error) {
+	if len(fn.Blocks) == 0 {
+		return funcOut{}, fmt.Errorf("function %q has no blocks", fn.Name)
+	}
+
+	blocksByID := make(map[int]*ssaexport.BlockDesc, len(fn.Blocks))
+	for i := range fn.Blocks {
+		b := &fn.Blocks[i]
+		blocksByID[b.ID] = b
+	}
+
+	order, err := topoSortBlocks(fn.EntryBlock, blocksByID)
+	if err != nil {
+		return funcOut{}, fmt.Errorf("%s: %w", fn.Name, err)
+	}
+
+	vals := make(map[int]valRep)
+	reach := make(map[int]string, len(order))
+	// Track known symbol stored at a constant stack address (for closure structs).
+	addrSym := make(map[uint64]string)
+
+	var panicConds []string
+	type retSite struct {
+		cond    string
+		results []string
+		mem     string
+	}
+	var retSites []retSite
+
+	// Helper: condition that edge pred -> curr is taken, given pred is reached.
+	edgeCond := func(predID, succIdx int) string {
+		pb := blocksByID[predID]
+		switch pb.Kind {
+		case "Plain":
+			return "true"
+		case "If":
+			if len(pb.Controls) == 0 {
+				return "true"
+			}
+			c := vals[pb.Controls[0]].expr
+			if succIdx == 0 {
+				return c
+			}
+			return fmt.Sprintf("(not %s)", c)
+		case "First":
+			// First always prefers Succs[0]; Succs[1] is dead/uncommon.
+			if succIdx == 0 {
+				return "true"
+			}
+			return "false"
+		case "Defer":
+			// Normal return path is Succs[0]; panic/recover path is Succs[1].
+			if succIdx == 0 {
+				return "true"
+			}
+			return "false"
+		default:
+			return "true"
+		}
+	}
+
+	for _, bid := range order {
+		b := blocksByID[bid]
+
+		// Compute block reachability condition.
+		reachName := fmt.Sprintf("%sreach_b%d", e.prefix, bid)
+		if bid == fn.EntryBlock {
+			fmt.Fprintf(e.sb, "(define-fun %s () Bool true)\n", reachName)
+		} else {
+			var inConds []string
+			for _, pred := range b.Preds {
+				pr, ok := reach[pred.BlockID]
+				if !ok {
+					continue
+				}
+				ec := edgeCond(pred.BlockID, pred.Index)
+				if ec == "false" {
+					continue
+				}
+				if ec == "true" {
+					inConds = append(inConds, pr)
+				} else {
+					inConds = append(inConds, fmt.Sprintf("(and %s %s)", pr, ec))
+				}
+			}
+			var rhs string
+			switch len(inConds) {
+			case 0:
+				rhs = "false"
+			case 1:
+				rhs = inConds[0]
+			default:
+				rhs = "(or " + strings.Join(inConds, " ") + ")"
+			}
+			fmt.Fprintf(e.sb, "(define-fun %s () Bool %s)\n", reachName, rhs)
+		}
+		reach[bid] = reachName
+
+		// Encode values in block order.
+		for i := range b.Values {
+			v := &b.Values[i]
+			vr, pCond, err := e.encodeValue(v, b, fn, params, initMem, closureCtx, vals, reach, edgeCond, addrSym)
+			if err != nil {
+				return funcOut{}, fmt.Errorf("%s b%d v%d (%s): %w", fn.Name, bid, v.ID, v.Op, err)
+			}
+			vals[v.ID] = vr
+			if pCond != "" {
+				panicConds = append(panicConds, fmt.Sprintf("(and %s %s)", reachName, pCond))
+			}
+		}
+
+		// Handle block terminators.
+		switch b.Kind {
+		case "Exit":
+			panicConds = append(panicConds, reachName)
+		case "Ret":
+			if len(b.Controls) == 0 {
+				retSites = append(retSites, retSite{cond: reachName, mem: initMem})
+			} else {
+				ctrl := vals[b.Controls[0]]
+				if ctrl.isMem {
+					retSites = append(retSites, retSite{cond: reachName, mem: ctrl.expr})
+				} else if ctrl.isTuple && len(ctrl.tupleElems) > 0 {
+					last := ctrl.tupleElems[len(ctrl.tupleElems)-1]
+					res := make([]string, 0, len(ctrl.tupleElems)-1)
+					for _, el := range ctrl.tupleElems[:len(ctrl.tupleElems)-1] {
+						res = append(res, el.expr)
+					}
+					retSites = append(retSites, retSite{cond: reachName, results: res, mem: last.expr})
+				} else {
+					return funcOut{}, fmt.Errorf("%s b%d: unexpected Ret control v%d", fn.Name, bid, b.Controls[0])
+				}
+			}
+		}
+	}
+
+	// Combine panic conditions.
+	panicName := fmt.Sprintf("%spanicked", e.prefix)
+	switch len(panicConds) {
+	case 0:
+		fmt.Fprintf(e.sb, "(define-fun %s () Bool false)\n", panicName)
+	case 1:
+		fmt.Fprintf(e.sb, "(define-fun %s () Bool %s)\n", panicName, panicConds[0])
+	default:
+		fmt.Fprintf(e.sb, "(define-fun %s () Bool (or %s))\n", panicName, strings.Join(panicConds, " "))
+	}
+
+	// Combine return sites (memory and results) via nested ite.
+	finalMemName := fmt.Sprintf("%sfinal_mem", e.prefix)
+	if len(retSites) == 0 {
+		fmt.Fprintf(e.sb, "(define-fun %s () Mem %s)\n", finalMemName, initMem)
+		return funcOut{finalMem: finalMemName, panicked: panicName}, nil
+	}
+
+	memExpr := retSites[len(retSites)-1].mem
+	for i := len(retSites) - 2; i >= 0; i-- {
+		memExpr = fmt.Sprintf("(ite %s %s %s)", retSites[i].cond, retSites[i].mem, memExpr)
+	}
+	fmt.Fprintf(e.sb, "(define-fun %s () Mem %s)\n", finalMemName, memExpr)
+
+	numRes := len(retSites[0].results)
+	resNames := make([]string, numRes)
+	for ri := 0; ri < numRes; ri++ {
+		resName := fmt.Sprintf("%sres_%d", e.prefix, ri)
+		resExpr := retSites[len(retSites)-1].results[ri]
+		for i := len(retSites) - 2; i >= 0; i-- {
+			resExpr = fmt.Sprintf("(ite %s %s %s)", retSites[i].cond, retSites[i].results[ri], resExpr)
+		}
+		// Determine sort from fn.Results if available, else infer from type.
+		sortStr := "(_ BitVec 64)"
+		if ri < len(fn.Results) {
+			if s, err := smtSort(e.typesByID[fn.Results[ri].TypeID]); err == nil {
+				sortStr = s
+			}
+		}
+		fmt.Fprintf(e.sb, "(define-fun %s () %s %s)\n", resName, sortStr, resExpr)
+		resNames[ri] = resName
+	}
+
+	return funcOut{
+		results:  resNames,
+		finalMem: finalMemName,
+		panicked: panicName,
+	}, nil
+}
+
+// topoSortBlocks computes a topological ordering of reachable blocks from entryID.
+// Returns an error if the CFG contains a cycle.
+func topoSortBlocks(entryID int, blocksByID map[int]*ssaexport.BlockDesc) ([]int, error) {
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	state := make(map[int]int, len(blocksByID))
+	var post []int
+
+	var dfs func(id int) error
+	dfs = func(id int) error {
+		state[id] = visiting
+		b, ok := blocksByID[id]
+		if !ok {
+			return fmt.Errorf("missing block b%d", id)
+		}
+		for _, s := range b.Succs {
+			switch state[s.BlockID] {
+			case visiting:
+				return fmt.Errorf("cyclic CFG not supported in v1 smtverify (back-edge b%d -> b%d)", id, s.BlockID)
+			case unvisited:
+				if err := dfs(s.BlockID); err != nil {
+					return err
+				}
+			}
+		}
+		state[id] = visited
+		post = append(post, id)
+		return nil
+	}
+
+	if err := dfs(entryID); err != nil {
+		return nil, err
+	}
+	// Reverse postorder.
+	for i, j := 0, len(post)-1; i < j; i, j = i+1, j-1 {
+		post[i], post[j] = post[j], post[i]
+	}
+	return post, nil
+}
+
+func (e *funcEncoder) bindParam(v *ssaexport.ValueDesc, params []paramInput) (valRep, error) {
+	td := e.typesByID[v.TypeID]
+	var name string
+	var subOff int64
+	if v.Aux != nil {
+		switch v.Aux.Kind {
+		case "ir_name":
+			name = v.Aux.Name
+			subOff = v.AuxInt
+		case "name_offset":
+			name = v.Aux.Name
+			subOff = v.Aux.Offset
+		}
+	}
+
+	// Match by parameter name first.
+	var matched *paramInput
+	if name != "" {
+		for i := range params {
+			if params[i].Name == name {
+				matched = &params[i]
+				break
+			}
+		}
+	}
+	// Fallback: match by ABI register index for ArgIntReg/ArgFloatReg.
+	if matched == nil && (v.Op == "ArgIntReg" || v.Op == "ArgFloatReg") {
+		regIdx := int(v.AuxInt)
+		for i := range params {
+			for ri, r := range params[i].Regs {
+				if r == regIdx {
+					matched = &params[i]
+					subOff = int64(ri * 8)
+					break
+				}
+			}
+			if matched != nil {
+				break
+			}
+		}
+	}
+	if matched == nil {
+		return valRep{}, fmt.Errorf("cannot bind %s (aux=%+v, auxInt=%d) to any function parameter", v.Op, v.Aux, v.AuxInt)
+	}
+
+	switch matched.Kind {
+	case "slice":
+		if td.Kind == "slice" {
+			return valRep{
+				isSlice:  true,
+				slicePtr: matched.SlicePtr,
+				sliceLen: matched.SliceLen,
+				sliceCap: matched.SliceCap,
+			}, nil
+		}
+		switch subOff {
+		case 0:
+			return valRep{expr: matched.SlicePtr, width: 64}, nil
+		case 8:
+			return valRep{expr: matched.SliceLen, width: 64}, nil
+		case 16:
+			return valRep{expr: matched.SliceCap, width: 64}, nil
+		default:
+			return valRep{}, fmt.Errorf("unexpected slice sub-offset %d for param %q", subOff, matched.Name)
+		}
+	case "string":
+		switch subOff {
+		case 0:
+			return valRep{expr: matched.SlicePtr, width: 64}, nil
+		case 8:
+			return valRep{expr: matched.SliceLen, width: 64}, nil
+		default:
+			return valRep{}, fmt.Errorf("unexpected string sub-offset %d for param %q", subOff, matched.Name)
+		}
+	case "bool":
+		return valRep{expr: matched.Expr, isBool: true, width: 1}, nil
+	default:
+		return valRep{expr: matched.Expr, width: matched.Width}, nil
+	}
+}
+
+func (e *funcEncoder) defineVal(v *ssaexport.ValueDesc, expr string, isBool, isMem bool, width int) valRep {
+	name := fmt.Sprintf("%sv%d", e.prefix, v.ID)
+	var sortStr string
+	switch {
+	case isMem:
+		sortStr = "Mem"
+	case isBool:
+		sortStr = "Bool"
+	default:
+		sortStr = fmt.Sprintf("(_ BitVec %d)", width)
+	}
+	fmt.Fprintf(e.sb, "(define-fun %s () %s %s)\n", name, sortStr, expr)
+	return valRep{expr: name, isBool: isBool, isMem: isMem, width: width}
+}
+
+func (e *funcEncoder) encodeValue(
+	v *ssaexport.ValueDesc,
+	b *ssaexport.BlockDesc,
+	fn *ssaexport.FuncExport,
+	params []paramInput,
+	initMem string,
+	closureCtx string,
+	vals map[int]valRep,
+	reach map[int]string,
+	edgeCond func(predID, succIdx int) string,
+	addrSym map[uint64]string,
+) (valRep, string, error) {
+	td := e.typesByID[v.TypeID]
+	arg := func(i int) valRep {
+		return vals[v.Args[i]]
+	}
+
+	switch v.Op {
+	case "InitMem":
+		return valRep{expr: initMem, isMem: true}, "", nil
+	case "SP":
+		return valRep{expr: bvHex64(e.spBase), width: 64, constAddr: e.spBase, hasConst: true}, "", nil
+	case "SB":
+		return valRep{expr: bvHex64(sbBaseAddr), width: 64, constAddr: sbBaseAddr, hasConst: true}, "", nil
+	case "GetClosurePtr":
+		if closureCtx == "" {
+			name := fmt.Sprintf("%sv%d_clos", e.prefix, v.ID)
+			fmt.Fprintf(e.sb, "(declare-const %s (_ BitVec 64))\n", name)
+			return valRep{expr: name, width: 64}, "", nil
+		}
+		return valRep{expr: closureCtx, width: 64}, "", nil
+
+	case "Arg", "ArgIntReg", "ArgFloatReg":
+		vr, err := e.bindParam(v, params)
+		return vr, "", err
+
+	case "Copy":
+		return arg(0), "", nil
+
+	case "VarDef", "VarLive", "KeepAlive", "InlMark", "Empty":
+		if len(v.Args) > 0 {
+			return arg(len(v.Args) - 1), "", nil
+		}
+		return valRep{expr: initMem, isMem: true}, "", nil
+
+	case "ConstBool":
+		if v.AuxInt != 0 {
+			return valRep{expr: "true", isBool: true, width: 1}, "", nil
+		}
+		return valRep{expr: "false", isBool: true, width: 1}, "", nil
+	case "Const8":
+		return valRep{expr: bvHex(8, uint64(v.AuxInt)), width: 8}, "", nil
+	case "Const16":
+		return valRep{expr: bvHex(16, uint64(v.AuxInt)), width: 16}, "", nil
+	case "Const32":
+		return valRep{expr: bvHex(32, uint64(v.AuxInt)), width: 32}, "", nil
+	case "Const64":
+		return valRep{expr: bvHex(64, uint64(v.AuxInt)), width: 64}, "", nil
+	case "ConstNil":
+		return valRep{expr: bvHex64(0), width: 64, constAddr: 0, hasConst: true}, "", nil
+
+	case "Addr":
+		if v.Aux != nil && v.Aux.Kind == "lsym" {
+			addr := e.symAddrs.addrOf(v.Aux.Sym)
+			return valRep{expr: bvHex64(addr), width: 64, symName: v.Aux.Sym, constAddr: addr, hasConst: true}, "", nil
+		}
+		if v.Aux != nil && v.Aux.Kind == "ir_name" {
+			addr := e.localSlotAddr(v.Aux.Name, v.Aux.TypeID)
+			return valRep{expr: bvHex64(addr), width: 64, constAddr: addr, hasConst: true}, "", nil
+		}
+		return valRep{}, "", fmt.Errorf("unsupported Addr aux %+v", v.Aux)
+
+	case "LocalAddr":
+		if v.Aux == nil || v.Aux.Kind != "ir_name" {
+			return valRep{}, "", fmt.Errorf("LocalAddr missing ir_name aux")
+		}
+		addr := e.localSlotAddr(v.Aux.Name, v.Aux.TypeID)
+		return valRep{expr: bvHex64(addr), width: 64, constAddr: addr, hasConst: true}, "", nil
+
+	case "OffPtr":
+		base := arg(0)
+		if v.AuxInt == 0 {
+			return base, "", nil
+		}
+		vr := e.defineVal(v, fmt.Sprintf("(bvadd %s %s)", base.expr, bvHex64(uint64(v.AuxInt))), false, false, 64)
+		if base.hasConst {
+			vr.constAddr = base.constAddr + uint64(v.AuxInt)
+			vr.hasConst = true
+		}
+		return vr, "", nil
+
+	case "AddPtr":
+		vr := e.defineVal(v, fmt.Sprintf("(bvadd %s %s)", arg(0).expr, arg(1).expr), false, false, 64)
+		return vr, "", nil
+	case "SubPtr":
+		vr := e.defineVal(v, fmt.Sprintf("(bvsub %s %s)", arg(0).expr, arg(1).expr), false, false, 64)
+		return vr, "", nil
+
+	case "NilCheck":
+		ptr := arg(0)
+		pCond := fmt.Sprintf("(= %s %s)", ptr.expr, bvHex64(0))
+		return ptr, pCond, nil
+
+	case "IsInBounds":
+		// 0 <= arg0 < arg1 (signed, or unsigned since arg1 >= 0 => bvult arg0 arg1).
+		a0, a1 := arg(0), arg(1)
+		vr := e.defineVal(v, fmt.Sprintf("(bvult %s %s)", a0.expr, a1.expr), true, false, 1)
+		return vr, "", nil
+
+	case "IsSliceInBounds":
+		// 0 <= arg0 <= arg1 (since arg1 >= 0 => bvule arg0 arg1).
+		a0, a1 := arg(0), arg(1)
+		vr := e.defineVal(v, fmt.Sprintf("(bvule %s %s)", a0.expr, a1.expr), true, false, 1)
+		return vr, "", nil
+
+	case "SliceMake":
+		return valRep{
+			isSlice:  true,
+			slicePtr: arg(0).expr,
+			sliceLen: arg(1).expr,
+			sliceCap: arg(2).expr,
+		}, "", nil
+	case "SlicePtr", "SlicePtrUnchecked":
+		return valRep{expr: arg(0).slicePtr, width: 64}, "", nil
+	case "SliceLen":
+		return valRep{expr: arg(0).sliceLen, width: 64}, "", nil
+	case "SliceCap":
+		return valRep{expr: arg(0).sliceCap, width: 64}, "", nil
+	case "StringPtr":
+		return valRep{expr: arg(0).slicePtr, width: 64}, "", nil
+	case "StringLen":
+		return valRep{expr: arg(0).sliceLen, width: 64}, "", nil
+
+	case "Load":
+		ptr, mem := arg(0), arg(1)
+		if td.Kind == "slice" {
+			p := e.defineVal(&ssaexport.ValueDesc{ID: v.ID * 1000}, fmt.Sprintf("(load64 %s %s)", mem.expr, ptr.expr), false, false, 64)
+			l := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 1}, fmt.Sprintf("(load64 %s (bvadd %s %s))", mem.expr, ptr.expr, bvHex64(8)), false, false, 64)
+			c := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 2}, fmt.Sprintf("(load64 %s (bvadd %s %s))", mem.expr, ptr.expr, bvHex64(16)), false, false, 64)
+			return valRep{isSlice: true, slicePtr: p.expr, sliceLen: l.expr, sliceCap: c.expr}, "", nil
+		}
+		if td.Kind == "bool" {
+			vr := e.defineVal(v, fmt.Sprintf("(loadBool %s %s)", mem.expr, ptr.expr), true, false, 1)
+			return vr, "", nil
+		}
+		w, ok := typeBitWidth(td)
+		if !ok {
+			return valRep{}, "", fmt.Errorf("unsupported Load type %q (kind=%s, size=%d)", td.Name, td.Kind, td.Size)
+		}
+		vr := e.defineVal(v, fmt.Sprintf("(load%d %s %s)", w, mem.expr, ptr.expr), false, false, w)
+		if ptr.hasConst {
+			if sym, ok := addrSym[ptr.constAddr]; ok {
+				vr.symName = sym
+			}
+		}
+		return vr, "", nil
+
+	case "Store", "StoreWB":
+		ptr, val, mem := arg(0), arg(1), arg(2)
+		if val.isSlice {
+			m1 := fmt.Sprintf("(store64 %s %s %s)", mem.expr, ptr.expr, val.slicePtr)
+			m2 := fmt.Sprintf("(store64 %s (bvadd %s %s) %s)", m1, ptr.expr, bvHex64(8), val.sliceLen)
+			m3 := fmt.Sprintf("(store64 %s (bvadd %s %s) %s)", m2, ptr.expr, bvHex64(16), val.sliceCap)
+			return e.defineVal(v, m3, false, true, 0), "", nil
+		}
+		if val.isBool {
+			return e.defineVal(v, fmt.Sprintf("(storeBool %s %s %s)", mem.expr, ptr.expr, val.expr), false, true, 0), "", nil
+		}
+		w := val.width
+		if w == 0 && v.Aux != nil && v.Aux.Kind == "type" {
+			if aw, ok := typeBitWidth(e.typesByID[v.Aux.TypeID]); ok {
+				w = aw
+			}
+		}
+		if w != 8 && w != 16 && w != 32 && w != 64 {
+			return valRep{}, "", fmt.Errorf("unsupported Store width %d", w)
+		}
+		if ptr.hasConst && val.symName != "" {
+			addrSym[ptr.constAddr] = val.symName
+		}
+		return e.defineVal(v, fmt.Sprintf("(store%d %s %s %s)", w, mem.expr, ptr.expr, val.expr), false, true, 0), "", nil
+
+	case "Zero", "ZeroWB":
+		ptr, mem := arg(0), arg(1)
+		n := v.AuxInt
+		if n < 0 || n > 256 {
+			return valRep{}, "", fmt.Errorf("unsupported Zero size %d", n)
+		}
+		mExpr := mem.expr
+		for off := int64(0); off < n; {
+			switch {
+			case n-off >= 8:
+				mExpr = fmt.Sprintf("(store64 %s (bvadd %s %s) %s)", mExpr, ptr.expr, bvHex64(uint64(off)), bvHex64(0))
+				off += 8
+			case n-off >= 4:
+				mExpr = fmt.Sprintf("(store32 %s (bvadd %s %s) %s)", mExpr, ptr.expr, bvHex64(uint64(off)), bvHex(32, 0))
+				off += 4
+			case n-off >= 2:
+				mExpr = fmt.Sprintf("(store16 %s (bvadd %s %s) %s)", mExpr, ptr.expr, bvHex64(uint64(off)), bvHex(16, 0))
+				off += 2
+			default:
+				mExpr = fmt.Sprintf("(store8 %s (bvadd %s %s) %s)", mExpr, ptr.expr, bvHex64(uint64(off)), bvHex(8, 0))
+				off++
+			}
+		}
+		return e.defineVal(v, mExpr, false, true, 0), "", nil
+
+	case "Move", "MoveWB":
+		dst, src, mem := arg(0), arg(1), arg(2)
+		n := v.AuxInt
+		if n < 0 || n > 256 {
+			return valRep{}, "", fmt.Errorf("unsupported Move size %d", n)
+		}
+		mExpr := mem.expr
+		for off := int64(0); off < n; {
+			switch {
+			case n-off >= 8:
+				mExpr = fmt.Sprintf("(store64 %s (bvadd %s %s) (load64 %s (bvadd %s %s)))", mExpr, dst.expr, bvHex64(uint64(off)), mem.expr, src.expr, bvHex64(uint64(off)))
+				off += 8
+			default:
+				mExpr = fmt.Sprintf("(store8 %s (bvadd %s %s) (load8 %s (bvadd %s %s)))", mExpr, dst.expr, bvHex64(uint64(off)), mem.expr, src.expr, bvHex64(uint64(off)))
+				off++
+			}
+		}
+		return e.defineVal(v, mExpr, false, true, 0), "", nil
+
+	case "MakeResult":
+		elems := make([]valRep, len(v.Args))
+		for i := range v.Args {
+			elems[i] = arg(i)
+		}
+		return valRep{isTuple: true, tupleElems: elems}, "", nil
+
+	case "Select0":
+		t := arg(0)
+		if !t.isTuple || len(t.tupleElems) < 1 {
+			return valRep{}, "", fmt.Errorf("Select0 on non-tuple")
+		}
+		return t.tupleElems[0], "", nil
+	case "Select1":
+		t := arg(0)
+		if !t.isTuple || len(t.tupleElems) < 2 {
+			return valRep{}, "", fmt.Errorf("Select1 on non-tuple")
+		}
+		return t.tupleElems[1], "", nil
+	case "SelectN":
+		t := arg(0)
+		idx := int(v.AuxInt)
+		if !t.isTuple || idx < 0 || idx >= len(t.tupleElems) {
+			return valRep{}, "", fmt.Errorf("SelectN(%d) out of range (len=%d)", idx, len(t.tupleElems))
+		}
+		return t.tupleElems[idx], "", nil
+
+	case "Phi":
+		return e.encodePhi(v, b, vals, reach, edgeCond)
+
+	case "CondSelect":
+		c, tVal, fVal := arg(0), arg(1), arg(2)
+		return e.defineVal(v, fmt.Sprintf("(ite %s %s %s)", c.expr, tVal.expr, fVal.expr), tVal.isBool, tVal.isMem, tVal.width), "", nil
+
+	case "Not":
+		return e.defineVal(v, fmt.Sprintf("(not %s)", arg(0).expr), true, false, 1), "", nil
+	case "AndB":
+		return e.defineVal(v, fmt.Sprintf("(and %s %s)", arg(0).expr, arg(1).expr), true, false, 1), "", nil
+	case "OrB":
+		return e.defineVal(v, fmt.Sprintf("(or %s %s)", arg(0).expr, arg(1).expr), true, false, 1), "", nil
+	case "EqB":
+		return e.defineVal(v, fmt.Sprintf("(= %s %s)", arg(0).expr, arg(1).expr), true, false, 1), "", nil
+	case "NeqB":
+		return e.defineVal(v, fmt.Sprintf("(not (= %s %s))", arg(0).expr, arg(1).expr), true, false, 1), "", nil
+
+	case "StaticCall", "StaticLECall":
+		return e.encodeCall(v, false, vals, addrSym)
+	case "ClosureCall", "ClosureLECall":
+		return e.encodeCall(v, true, vals, addrSym)
+
+	default:
+		return e.encodeBVOp(v, vals)
+	}
+}
+
+func (e *funcEncoder) encodePhi(
+	v *ssaexport.ValueDesc,
+	b *ssaexport.BlockDesc,
+	vals map[int]valRep,
+	reach map[int]string,
+	edgeCond func(predID, succIdx int) string,
+) (valRep, string, error) {
+	if len(v.Args) == 0 || len(v.Args) != len(b.Preds) {
+		return valRep{}, "", fmt.Errorf("Phi arg count %d != pred count %d", len(v.Args), len(b.Preds))
+	}
+	sample := vals[v.Args[0]]
+	if sample.isSlice {
+		pExpr := vals[v.Args[len(v.Args)-1]].slicePtr
+		lExpr := vals[v.Args[len(v.Args)-1]].sliceLen
+		cExpr := vals[v.Args[len(v.Args)-1]].sliceCap
+		for i := len(v.Args) - 2; i >= 0; i-- {
+			cond := fmt.Sprintf("(and %s %s)", reach[b.Preds[i].BlockID], edgeCond(b.Preds[i].BlockID, b.Preds[i].Index))
+			ai := vals[v.Args[i]]
+			pExpr = fmt.Sprintf("(ite %s %s %s)", cond, ai.slicePtr, pExpr)
+			lExpr = fmt.Sprintf("(ite %s %s %s)", cond, ai.sliceLen, lExpr)
+			cExpr = fmt.Sprintf("(ite %s %s %s)", cond, ai.sliceCap, cExpr)
+		}
+		p := e.defineVal(&ssaexport.ValueDesc{ID: v.ID * 1000}, pExpr, false, false, 64)
+		l := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 1}, lExpr, false, false, 64)
+		c := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 2}, cExpr, false, false, 64)
+		return valRep{isSlice: true, slicePtr: p.expr, sliceLen: l.expr, sliceCap: c.expr}, "", nil
+	}
+
+	expr := vals[v.Args[len(v.Args)-1]].expr
+	for i := len(v.Args) - 2; i >= 0; i-- {
+		cond := fmt.Sprintf("(and %s %s)", reach[b.Preds[i].BlockID], edgeCond(b.Preds[i].BlockID, b.Preds[i].Index))
+		expr = fmt.Sprintf("(ite %s %s %s)", cond, vals[v.Args[i]].expr, expr)
+	}
+	return e.defineVal(v, expr, sample.isBool, sample.isMem, sample.width), "", nil
+}
+
+func (e *funcEncoder) encodeCall(
+	v *ssaexport.ValueDesc,
+	isClosure bool,
+	vals map[int]valRep,
+	addrSym map[uint64]string,
+) (valRep, string, error) {
+	if len(v.Args) == 0 {
+		return valRep{}, "", fmt.Errorf("%s has no arguments", v.Op)
+	}
+	memArg := vals[v.Args[len(v.Args)-1]]
+
+	var calleeName string
+	var closureCtx string
+	var callArgVals []valRep
+
+	if isClosure {
+		if len(v.Args) < 3 {
+			return valRep{}, "", fmt.Errorf("%s has fewer than 3 arguments", v.Op)
+		}
+		codePtr := vals[v.Args[0]]
+		ctxPtr := vals[v.Args[1]]
+		closureCtx = ctxPtr.expr
+		calleeName = codePtr.symName
+		if calleeName == "" && codePtr.hasConst {
+			calleeName = addrSym[codePtr.constAddr]
+		}
+		// Resolve closure descriptor symbol (e.g. funcval with relocation at offset 0).
+		if calleeName == "" && ctxPtr.symName != "" {
+			if gd, ok := e.globalsByName[ctxPtr.symName]; ok {
+				for _, r := range gd.Relocs {
+					if r.Offset == 0 && r.Sym != "" {
+						calleeName = r.Sym
+						break
+					}
+				}
+			}
+		}
+		for _, aid := range v.Args[2 : len(v.Args)-1] {
+			callArgVals = append(callArgVals, vals[aid])
+		}
+	} else {
+		if v.Aux != nil && v.Aux.Kind == "call" {
+			calleeName = v.Aux.Fn
+		}
+		for _, aid := range v.Args[:len(v.Args)-1] {
+			callArgVals = append(callArgVals, vals[aid])
+		}
+	}
+
+	// Runtime panic calls immediately panic.
+	if strings.HasPrefix(calleeName, "runtime.panic") || strings.HasPrefix(calleeName, "runtime.goPanic") {
+		return valRep{isTuple: true, tupleElems: []valRep{memArg}}, "true", nil
+	}
+
+	callee, ok := e.funcsByName[calleeName]
+	if !ok {
+		return valRep{}, "", fmt.Errorf("cannot inline external or unresolved call %q in %s", calleeName, v.Op)
+	}
+	if e.depth >= maxInlineDepth {
+		return valRep{}, "", fmt.Errorf("call inlining depth limit (%d) exceeded calling %q", maxInlineDepth, calleeName)
+	}
+
+	// Bind callee parameters from callArgVals.
+	calleeParams := make([]paramInput, len(callee.Params))
+	argIdx := 0
+	for i, cp := range callee.Params {
+		td := e.typesByID[cp.TypeID]
+		pi := paramInput{
+			Name:   cp.Name,
+			TypeID: cp.TypeID,
+			Kind:   td.Kind,
+			Regs:   cp.Regs,
+			Offset: cp.Offset,
+		}
+		switch td.Kind {
+		case "slice":
+			if argIdx < len(callArgVals) && callArgVals[argIdx].isSlice {
+				pi.SlicePtr = callArgVals[argIdx].slicePtr
+				pi.SliceLen = callArgVals[argIdx].sliceLen
+				pi.SliceCap = callArgVals[argIdx].sliceCap
+				argIdx++
+			} else if argIdx+2 < len(callArgVals) {
+				pi.SlicePtr = callArgVals[argIdx].expr
+				pi.SliceLen = callArgVals[argIdx+1].expr
+				pi.SliceCap = callArgVals[argIdx+2].expr
+				argIdx += 3
+			} else {
+				return valRep{}, "", fmt.Errorf("insufficient args for slice param %q of %q", cp.Name, calleeName)
+			}
+		default:
+			if argIdx >= len(callArgVals) {
+				return valRep{}, "", fmt.Errorf("insufficient args for param %q of %q", cp.Name, calleeName)
+			}
+			pi.Expr = callArgVals[argIdx].expr
+			pi.Width = callArgVals[argIdx].width
+			argIdx++
+		}
+		calleeParams[i] = pi
+	}
+
+	e.inlineSeq++
+	sub := &funcEncoder{
+		sb:            e.sb,
+		pkg:           e.pkg,
+		typesByID:     e.typesByID,
+		funcsByName:   e.funcsByName,
+		globalsByName: e.globalsByName,
+		symAddrs:      e.symAddrs,
+		prefix:        fmt.Sprintf("%sinl%d_", e.prefix, e.inlineSeq),
+		spBase:        e.spBase - spFrameStride*uint64(e.depth+1),
+		depth:         e.depth + 1,
+	}
+	out, err := sub.encodeFunc(callee, calleeParams, memArg.expr, closureCtx)
+	if err != nil {
+		return valRep{}, "", err
+	}
+
+	elems := make([]valRep, 0, len(out.results)+1)
+	for i, r := range out.results {
+		var isBool bool
+		w := 64
+		if i < len(callee.Results) {
+			rt := e.typesByID[callee.Results[i].TypeID]
+			isBool = rt.Kind == "bool"
+			if tw, ok := typeBitWidth(rt); ok {
+				w = tw
+			}
+		}
+		elems = append(elems, valRep{expr: r, isBool: isBool, width: w})
+	}
+	elems = append(elems, valRep{expr: out.finalMem, isMem: true})
+	return valRep{isTuple: true, tupleElems: elems}, out.panicked, nil
+}
+
+func (e *funcEncoder) encodeBVOp(v *ssaexport.ValueDesc, vals map[int]valRep) (valRep, string, error) {
+	arg := func(i int) valRep { return vals[v.Args[i]] }
+
+	// Unary bitvector ops.
+	switch v.Op {
+	case "Neg8", "Neg16", "Neg32", "Neg64":
+		a := arg(0)
+		return e.defineVal(v, fmt.Sprintf("(bvneg %s)", a.expr), false, false, a.width), "", nil
+	case "Com8", "Com16", "Com32", "Com64":
+		a := arg(0)
+		return e.defineVal(v, fmt.Sprintf("(bvnot %s)", a.expr), false, false, a.width), "", nil
+	}
+
+	// Extensions and truncations.
+	switch v.Op {
+	case "SignExt8to16":
+		return e.defineVal(v, fmt.Sprintf("((_ sign_extend 8) %s)", arg(0).expr), false, false, 16), "", nil
+	case "SignExt8to32":
+		return e.defineVal(v, fmt.Sprintf("((_ sign_extend 24) %s)", arg(0).expr), false, false, 32), "", nil
+	case "SignExt8to64":
+		return e.defineVal(v, fmt.Sprintf("((_ sign_extend 56) %s)", arg(0).expr), false, false, 64), "", nil
+	case "SignExt16to32":
+		return e.defineVal(v, fmt.Sprintf("((_ sign_extend 16) %s)", arg(0).expr), false, false, 32), "", nil
+	case "SignExt16to64":
+		return e.defineVal(v, fmt.Sprintf("((_ sign_extend 48) %s)", arg(0).expr), false, false, 64), "", nil
+	case "SignExt32to64":
+		return e.defineVal(v, fmt.Sprintf("((_ sign_extend 32) %s)", arg(0).expr), false, false, 64), "", nil
+
+	case "ZeroExt8to16":
+		return e.defineVal(v, fmt.Sprintf("((_ zero_extend 8) %s)", arg(0).expr), false, false, 16), "", nil
+	case "ZeroExt8to32":
+		return e.defineVal(v, fmt.Sprintf("((_ zero_extend 24) %s)", arg(0).expr), false, false, 32), "", nil
+	case "ZeroExt8to64":
+		return e.defineVal(v, fmt.Sprintf("((_ zero_extend 56) %s)", arg(0).expr), false, false, 64), "", nil
+	case "ZeroExt16to32":
+		return e.defineVal(v, fmt.Sprintf("((_ zero_extend 16) %s)", arg(0).expr), false, false, 32), "", nil
+	case "ZeroExt16to64":
+		return e.defineVal(v, fmt.Sprintf("((_ zero_extend 48) %s)", arg(0).expr), false, false, 64), "", nil
+	case "ZeroExt32to64":
+		return e.defineVal(v, fmt.Sprintf("((_ zero_extend 32) %s)", arg(0).expr), false, false, 64), "", nil
+
+	case "Trunc16to8", "Trunc32to8", "Trunc64to8":
+		return e.defineVal(v, fmt.Sprintf("((_ extract 7 0) %s)", arg(0).expr), false, false, 8), "", nil
+	case "Trunc32to16", "Trunc64to16":
+		return e.defineVal(v, fmt.Sprintf("((_ extract 15 0) %s)", arg(0).expr), false, false, 16), "", nil
+	case "Trunc64to32":
+		return e.defineVal(v, fmt.Sprintf("((_ extract 31 0) %s)", arg(0).expr), false, false, 32), "", nil
+	}
+
+	// Binary arithmetic & bitwise ops.
+	binOps := map[string]string{
+		"Add8": "bvadd", "Add16": "bvadd", "Add32": "bvadd", "Add64": "bvadd",
+		"Sub8": "bvsub", "Sub16": "bvsub", "Sub32": "bvsub", "Sub64": "bvsub",
+		"Mul8": "bvmul", "Mul16": "bvmul", "Mul32": "bvmul", "Mul64": "bvmul",
+		"And8": "bvand", "And16": "bvand", "And32": "bvand", "And64": "bvand",
+		"Or8":  "bvor",  "Or16":  "bvor",  "Or32":  "bvor",  "Or64":  "bvor",
+		"Xor8": "bvxor", "Xor16": "bvxor", "Xor32": "bvxor", "Xor64": "bvxor",
+		"Div8u": "bvudiv", "Div16u": "bvudiv", "Div32u": "bvudiv", "Div64u": "bvudiv",
+		"Mod8u": "bvurem", "Mod16u": "bvurem", "Mod32u": "bvurem", "Mod64u": "bvurem",
+	}
+	if smtOp, ok := binOps[v.Op]; ok {
+		a0, a1 := arg(0), arg(1)
+		return e.defineVal(v, fmt.Sprintf("(%s %s %s)", smtOp, a0.expr, a1.expr), false, false, a0.width), "", nil
+	}
+
+	// Signed division/modulo with Go's MinInt / -1 wraparound semantics.
+	switch v.Op {
+	case "Div8", "Div16", "Div32", "Div64":
+		a0, a1 := arg(0), arg(1)
+		w := a0.width
+		minInt := bvHex(w, uint64(1)<<(w-1))
+		negOne := bvHex(w, ^uint64(0))
+		expr := fmt.Sprintf("(ite (and (= %s %s) (= %s %s)) %s (bvsdiv %s %s))",
+			a0.expr, minInt, a1.expr, negOne, minInt, a0.expr, a1.expr)
+		return e.defineVal(v, expr, false, false, w), "", nil
+	case "Mod8", "Mod16", "Mod32", "Mod64":
+		a0, a1 := arg(0), arg(1)
+		w := a0.width
+		minInt := bvHex(w, uint64(1)<<(w-1))
+		negOne := bvHex(w, ^uint64(0))
+		zero := bvHex(w, 0)
+		expr := fmt.Sprintf("(ite (and (= %s %s) (= %s %s)) %s (bvsrem %s %s))",
+			a0.expr, minInt, a1.expr, negOne, zero, a0.expr, a1.expr)
+		return e.defineVal(v, expr, false, false, w), "", nil
+	}
+
+	// Go-exact shifts (Lsh*, Rsh*Ux*, Rsh*x*).
+	if strings.HasPrefix(v.Op, "Lsh") || strings.HasPrefix(v.Op, "Rsh") {
+		return e.encodeShift(v, arg(0), arg(1))
+	}
+
+	// Comparisons.
+	cmpOps := map[string]struct {
+		op     string
+		negate bool
+	}{
+		"Eq8": {"=", false}, "Eq16": {"=", false}, "Eq32": {"=", false}, "Eq64": {"=", false}, "EqPtr": {"=", false},
+		"Neq8": {"=", true}, "Neq16": {"=", true}, "Neq32": {"=", true}, "Neq64": {"=", true}, "NeqPtr": {"=", true},
+		"Less8": {"bvslt", false}, "Less16": {"bvslt", false}, "Less32": {"bvslt", false}, "Less64": {"bvslt", false},
+		"Less8U": {"bvult", false}, "Less16U": {"bvult", false}, "Less32U": {"bvult", false}, "Less64U": {"bvult", false},
+		"Leq8": {"bvsle", false}, "Leq16": {"bvsle", false}, "Leq32": {"bvsle", false}, "Leq64": {"bvsle", false},
+		"Leq8U": {"bvule", false}, "Leq16U": {"bvule", false}, "Leq32U": {"bvule", false}, "Leq64U": {"bvule", false},
+		"Greater8": {"bvsgt", false}, "Greater16": {"bvsgt", false}, "Greater32": {"bvsgt", false}, "Greater64": {"bvsgt", false},
+		"Greater8U": {"bvugt", false}, "Greater16U": {"bvugt", false}, "Greater32U": {"bvugt", false}, "Greater64U": {"bvugt", false},
+		"Geq8": {"bvsge", false}, "Geq16": {"bvsge", false}, "Geq32": {"bvsge", false}, "Geq64": {"bvsge", false},
+		"Geq8U": {"bvuge", false}, "Geq16U": {"bvuge", false}, "Geq32U": {"bvuge", false}, "Geq64U": {"bvuge", false},
+	}
+	if cmp, ok := cmpOps[v.Op]; ok {
+		a0, a1 := arg(0), arg(1)
+		expr := fmt.Sprintf("(%s %s %s)", cmp.op, a0.expr, a1.expr)
+		if cmp.negate {
+			expr = fmt.Sprintf("(not %s)", expr)
+		}
+		return e.defineVal(v, expr, true, false, 1), "", nil
+	}
+
+	return valRep{}, "", fmt.Errorf("unsupported Generic SSA op %q in v1 smtverify", v.Op)
+}
+
+// encodeShift implements Go's exact shift semantics, including over-width shifts:
+//   - Lsh / logical Rsh by >= bitwidth => 0
+//   - Arithmetic Rsh by >= bitwidth => sign-fill (0 if x >= 0, -1 if x < 0),
+//     whereas raw SMT-LIB bvashr returns 0 on over-width shifts.
+func (e *funcEncoder) encodeShift(v *ssaexport.ValueDesc, x, y valRep) (valRep, string, error) {
+	w := x.width
+	yw := y.width
+	if w == 0 || yw == 0 {
+		return valRep{}, "", fmt.Errorf("shift %s has zero bitwidth operand", v.Op)
+	}
+
+	// Adjust shift amount y to match x's width for SMT-LIB shift ops,
+	// while checking over-width against y's original width.
+	overWidthCond := fmt.Sprintf("(bvuge %s %s)", y.expr, bvHex(yw, uint64(w)))
+	yMatched := y.expr
+	if yw < w {
+		yMatched = fmt.Sprintf("((_ zero_extend %d) %s)", w-yw, y.expr)
+	} else if yw > w {
+		yMatched = fmt.Sprintf("((_ extract %d 0) %s)", w-1, y.expr)
+	}
+
+	zero := bvHex(w, 0)
+	negOne := bvHex(w, ^uint64(0))
+
+	switch {
+	case strings.HasPrefix(v.Op, "Lsh"):
+		expr := fmt.Sprintf("(ite %s %s (bvshl %s %s))", overWidthCond, zero, x.expr, yMatched)
+		return e.defineVal(v, expr, false, false, w), "", nil
+	case strings.Contains(v.Op, "Ux"):
+		// Unsigned logical right shift (Rsh64Ux64, Rsh32Ux64, ...).
+		expr := fmt.Sprintf("(ite %s %s (bvlshr %s %s))", overWidthCond, zero, x.expr, yMatched)
+		return e.defineVal(v, expr, false, false, w), "", nil
+	case strings.HasPrefix(v.Op, "Rsh"):
+		// Signed arithmetic right shift (Rsh64x64, Rsh32x64, ...).
+		signFill := fmt.Sprintf("(ite (bvslt %s %s) %s %s)", x.expr, zero, negOne, zero)
+		expr := fmt.Sprintf("(ite %s %s (bvashr %s %s))", overWidthCond, signFill, x.expr, yMatched)
+		return e.defineVal(v, expr, false, false, w), "", nil
+	default:
+		return valRep{}, "", fmt.Errorf("unsupported shift op %q", v.Op)
+	}
+}
