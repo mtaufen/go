@@ -47,7 +47,7 @@ func TestInstrumentedSchedulerRacesDeadlocksRendezvousAndDrain(t *testing.T) {
 
 	cmd := exec.Command(
 		goBin, "test",
-		"-count=1", "-v",
+		"-count=1", "-v", "-timeout=10s",
 		"-tags=verifycheck",
 		"-overlay="+ov.JSONPath,
 		"-gcflags=all=-verifycheck",
@@ -641,6 +641,51 @@ func TestScenario7_ReviewRegressions(t *testing.T) {
 			})
 		})
 		requireFailureKind(t, ctBranchFail, "constant_time_violation")
+	})
+
+	t.Run("vnet_listener_close_and_liveness_lasso_under_verifycheck", func(t *testing.T) {
+		vcCfg := checkrt.ExploreConfig{MaxSchedules: 10, Seed: 23, PCTDepth: 2, EnableDPOR: true}
+
+		// Fix 1 regression: closing virtualListener while another goroutine is
+		// blocked in Accept() MUST wake Accept() cleanly under -verifycheck
+		// without causing a false deadlock.
+		closeRes := checkrt.NewRunner(vcCfg).RunVerifyFunc("VerifyVNetListenerCloseVC", func(v *verify.V) {
+			v.Safety(verify.Concurrent(verify.WeakFair).With(verify.AdversarialNet(verify.NetModel{})), func(r *verify.Run) {
+				n := r.Net()
+				ln, err := n.Listen("svc:9000")
+				r.Assert(err == nil)
+
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					c, err := ln.Accept()
+					if err == nil && c != nil {
+						_ = c.Close()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					_ = ln.Close()
+				}()
+				wg.Wait()
+			})
+		})
+		requireChecked(t, closeRes)
+
+		// Fix 3 regression: LivenessMonitor StepState under real -verifycheck
+		// MUST guard internal locks and detect lasso cleanly without deadlocking.
+		lassoRes := checkrt.NewRunner(checkrt.ExploreConfig{MaxSchedules: 5, Seed: 1, MaxSteps: 500}).RunVerifyFunc("VerifyLassoUnderVerifyCheck", func(v *verify.V) {
+			done := false
+			v.Eventually(verify.Sequential(), func(r *verify.Run) {
+				st := 0
+				for i := 0; i < 50; i++ {
+					st = 1 - st
+					r.StepState(uint64(st))
+				}
+			}, verify.Eventually(func(*verify.Run) bool { return done }))
+		})
+		requireFailureKind(t, lassoRes, "lasso")
 	})
 }
 `

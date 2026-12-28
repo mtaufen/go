@@ -320,6 +320,15 @@ func (d *VirtualDisk) Crash() {
 	d.CrashAndRestart()
 }
 
+func (d *VirtualDisk) setExplorer(exp *Explorer) {
+	if enterHook() {
+		defer exitHook()
+	}
+	d.mu.Lock()
+	d.exp = exp
+	d.mu.Unlock()
+}
+
 // CrashAndRestart simulates a power-loss crash and restart: un-fsynced volatile
 // operations are discarded (or partially reordered if DiskModel.ReorderWrites
 // is enabled and multiple pending ops exist), reverting volatile state to the
@@ -332,11 +341,14 @@ func (d *VirtualDisk) CrashAndRestart() {
 	defer d.mu.Unlock()
 
 	detail := "drop_all"
-	if len(d.pending) == 0 {
-		detail = "clean"
-	} else if d.replayMode && d.replayIdx < len(d.replayEvents) {
+	if d.replayMode && d.replayIdx < len(d.replayEvents) {
 		detail = d.replayEvents[d.replayIdx].Detail
 		d.replayIdx++
+		if len(d.pending) == 0 && detail == "" {
+			detail = "clean"
+		}
+	} else if len(d.pending) == 0 {
+		detail = "clean"
 	} else if d.model.ReorderWrites && len(d.pending) > 1 {
 		// Deterministically choose between dropping all un-fsynced ops or
 		// persisting a reordered strict subset (e.g., a later op without an
@@ -355,7 +367,7 @@ func (d *VirtualDisk) CrashAndRestart() {
 		}
 	}
 
-	if strings.HasPrefix(detail, "reorder_keep=") {
+	if len(d.pending) > 0 && strings.HasPrefix(detail, "reorder_keep=") {
 		list := strings.TrimPrefix(detail, "reorder_keep=")
 		for _, tok := range strings.Split(list, ",") {
 			idx, err := strconv.Atoi(tok)

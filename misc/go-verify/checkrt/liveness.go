@@ -122,6 +122,10 @@ func (lm *LivenessMonitor) OnStepState(run *verify.Run, userHash uint64, sched *
 		return false, "", ""
 	}
 
+	if enterHook() {
+		defer exitHook()
+	}
+
 	fp := computeStateFingerprint(userHash, sched, obsHash, disk, vnet)
 	var ready []uint64
 	var stepNum int
@@ -287,10 +291,14 @@ func (lm *LivenessMonitor) Finalize(run *verify.Run, totalSteps int) (failed boo
 		return false, "", ""
 	}
 
+	entered := enterHook()
 	lm.mu.Lock()
 	if lm.violated {
 		k, m := lm.violationKind, lm.violationMsg
 		lm.mu.Unlock()
+		if entered {
+			exitHook()
+		}
 		return true, k, m
 	}
 	hasSteps := len(lm.steps) > 0
@@ -299,6 +307,9 @@ func (lm *LivenessMonitor) Finalize(run *verify.Run, totalSteps int) (failed boo
 	triggerActive := lm.triggerActive
 	untilDone := lm.untilDone
 	lm.mu.Unlock()
+	if entered {
+		exitHook()
+	}
 
 	// Evaluate final state outside lm.mu.
 	switch meta.Kind {

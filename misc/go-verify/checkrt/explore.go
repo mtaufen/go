@@ -2,6 +2,8 @@ package checkrt
 
 import (
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 // ExploreConfig configures the concurrency/input exploration strategy.
@@ -98,8 +100,10 @@ type Explorer struct {
 	inputPRNG    *splitMix64
 	choices      []SchedChoice
 	mapSeeds     []uint64
+	faultMu      sync.Mutex
 	faultEvents  []FaultEvent
 	step         int
+	atomicStep   atomic.Int64
 	replayIdx    int
 	mapSeedIdx   int
 	usedInputs   bool
@@ -182,8 +186,11 @@ func (e *Explorer) startRun(seed, inputSeed uint64) {
 	e.inputPRNG = newSplitMix64(inputSeed)
 	e.choices = e.choices[:0]
 	e.mapSeeds = e.mapSeeds[:0]
+	e.faultMu.Lock()
 	e.faultEvents = e.faultEvents[:0]
+	e.faultMu.Unlock()
 	e.step = 0
+	e.atomicStep.Store(0)
 	e.replayIdx = 0
 	e.mapSeedIdx = 0
 	e.usedInputs = false
@@ -252,8 +259,13 @@ func (e *Explorer) NextMapSeed() uint64 {
 
 // RecordFault appends a FaultEvent to the current schedule.
 func (e *Explorer) RecordFault(ev FaultEvent) {
-	ev.Step = e.step
+	if enterHook() {
+		defer exitHook()
+	}
+	e.faultMu.Lock()
+	ev.Step = int(e.atomicStep.Load())
 	e.faultEvents = append(e.faultEvents, ev)
+	e.faultMu.Unlock()
 }
 
 // InputInt returns a deterministic PBT int in [min, max].
@@ -363,6 +375,7 @@ func (e *Explorer) ChooseGoroutineAtSite(ready []uint64, site uint32) uint64 {
 		NumReady:  len(sorted),
 	})
 	e.step++
+	e.atomicStep.Store(int64(e.step))
 	return chosen
 }
 
@@ -456,6 +469,7 @@ func (e *Explorer) ChooseSelect(gid uint64, readyCases []int) int {
 		NumReady:   len(readyCases),
 	})
 	e.step++
+	e.atomicStep.Store(int64(e.step))
 	return chosen
 }
 
@@ -506,12 +520,16 @@ func (e *Explorer) FinishSchedule() Schedule {
 		e.maxLenSeen = e.step
 	}
 
+	e.faultMu.Lock()
+	faults := slices.Clone(e.faultEvents)
+	e.faultMu.Unlock()
+
 	sched := Schedule{
 		Seed:        e.curSeed,
 		InputSeed:   e.curInputSeed,
 		Choices:     slices.Clone(e.choices),
 		MapSeeds:    slices.Clone(e.mapSeeds),
-		FaultEvents: slices.Clone(e.faultEvents),
+		FaultEvents: faults,
 	}
 
 	if e.cfg.EnableDPOR && e.dporHasNext {

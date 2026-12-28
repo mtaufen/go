@@ -358,6 +358,64 @@ func (s *Scheduler) SnapshotStateHash() uint64 {
 	return h
 }
 
+// ParkCurrent cooperatively blocks the currently running tracked goroutine on
+// waiters under single-token scheduling and yields to another runnable
+// goroutine. Used by internal virtualized transports (e.g., VirtualNetwork)
+// whose package is excluded from -verifycheck compiler instrumentation.
+func (s *Scheduler) ParkCurrent(waiters *[]uint64) {
+	if enterHook() {
+		defer exitHook()
+	}
+	s.mu.Lock()
+	if s.aborted {
+		s.mu.Unlock()
+		panic(abortRunSentinel{})
+	}
+	g, ok := s.currentG()
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	*waiters = append(*waiters, g.gid)
+	g.state = stateBlocked
+	s.scheduleNextLocked(g.gid, 0)
+	aborted := s.aborted
+	s.mu.Unlock()
+	if aborted {
+		panic(abortRunSentinel{})
+	}
+	s.waitForTurn(g)
+}
+
+// WakeWaiters marks all tracked goroutines parked in waiters as runnable and
+// propagates a happens-before vector-clock edge from the caller.
+func (s *Scheduler) WakeWaiters(waiters *[]uint64) {
+	if enterHook() {
+		defer exitHook()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aborted {
+		return
+	}
+	var curVC VClock
+	if cur, ok := s.currentG(); ok {
+		curVC = cur.vc.Clone()
+		cur.vc.Tick(cur.gid)
+	}
+	for _, gid := range *waiters {
+		if wg, ok := s.goroutines[gid]; ok {
+			if curVC != nil {
+				wg.vc.Join(curVC)
+			}
+			if wg.state == stateBlocked {
+				wg.state = stateRunnable
+			}
+		}
+	}
+	*waiters = (*waiters)[:0]
+}
+
 func (s *Scheduler) appendTraceLocked(ev TraceEvent) {
 	const maxTraceEvents = 2048
 	if len(s.trace) < maxTraceEvents {

@@ -48,6 +48,7 @@ type VirtualNetwork struct {
 	mu           sync.Mutex
 	model        verify.NetModel
 	exp          *Explorer
+	sched        *Scheduler
 	prng         *splitMix64
 	replayMode   bool
 	replayByOp   map[int][]FaultEvent
@@ -124,6 +125,24 @@ func (vn *VirtualNetwork) recordFaultLocked(ev FaultEvent) {
 	}
 }
 
+func (vn *VirtualNetwork) setExplorer(exp *Explorer) {
+	if enterHook() {
+		defer exitHook()
+	}
+	vn.mu.Lock()
+	vn.exp = exp
+	vn.mu.Unlock()
+}
+
+func (vn *VirtualNetwork) setScheduler(s *Scheduler) {
+	if enterHook() {
+		defer exitHook()
+	}
+	vn.mu.Lock()
+	vn.sched = s
+	vn.mu.Unlock()
+}
+
 // Send enqueues payload from -> to, applying deterministic adversarial network
 // faults (partition, drop, duplicate, reorder) according to NetModel or replay.
 func (vn *VirtualNetwork) Send(from, to string, payload []byte) error {
@@ -136,6 +155,17 @@ func (vn *VirtualNetwork) Send(from, to string, payload []byte) error {
 	vn.opSeq++
 	seq := vn.opSeq
 	cp := cloneBytes(payload)
+
+	// In replay mode, apply any recorded auto-heal at this op BEFORE checking
+	// partition status so EventualDelivery auto-heal replays faithfully.
+	if vn.replayMode {
+		for _, ev := range vn.replayByOp[seq] {
+			if ev.Kind == "heal" {
+				clear(vn.autoPartitions)
+				vn.recordFaultLocked(ev)
+			}
+		}
+	}
 
 	// In EventualDelivery mode, once the bounded adversarial fault budget is
 	// exhausted, heal any auto-injected partitions and deliver normally so
@@ -315,68 +345,63 @@ func (vn *VirtualNetwork) Listen(addr string) (net.Listener, error) {
 		return nil, fmt.Errorf("vnet: address %q already in use", addr)
 	}
 	ln := &virtualListener{
-		vn:       vn,
-		addr:     virtualAddr(addr),
-		acceptCh: make(chan net.Conn, 64),
-		closeCh:  make(chan struct{}),
+		vn:   vn,
+		addr: virtualAddr(addr),
 	}
+	ln.cond = sync.NewCond(&ln.mu)
 	vn.listeners[addr] = ln
 	return ln, nil
 }
 
 // Dial opens an in-memory net.Conn from node `from` to the listener at `addr`.
 func (vn *VirtualNetwork) Dial(from, addr string) (net.Conn, error) {
-	var ln *virtualListener
-	var clientConn, serverConn *virtualConn
-
 	if enterHook() {
-		vn.mu.Lock()
-		if vn.isPartitionedLocked(from, addr) {
-			vn.mu.Unlock()
-			exitHook()
-			return nil, fmt.Errorf("vnet: network partition between %q and %q", from, addr)
-		}
-		var ok bool
-		ln, ok = vn.listeners[addr]
-		if !ok {
-			vn.mu.Unlock()
-			exitHook()
-			return nil, fmt.Errorf("vnet: connection refused to %q", addr)
-		}
-		c2s := make(chan []byte, 64)
-		s2c := make(chan []byte, 64)
-		clientClose := make(chan struct{})
-		serverClose := make(chan struct{})
-		clientConn = &virtualConn{
-			vn:          vn,
-			local:       virtualAddr(from),
-			remote:      virtualAddr(addr),
-			txCh:        c2s,
-			rxCh:        s2c,
-			closeCh:     clientClose,
-			peerCloseCh: serverClose,
-		}
-		serverConn = &virtualConn{
-			vn:          vn,
-			local:       virtualAddr(addr),
-			remote:      virtualAddr(from),
-			txCh:        s2c,
-			rxCh:        c2s,
-			closeCh:     serverClose,
-			peerCloseCh: clientClose,
-		}
-		vn.mu.Unlock()
-		exitHook()
+		defer exitHook()
 	}
 
-	// Enqueue server side onto listener's accept channel outside enterHook so
-	// the -verifycheck scheduler can yield if acceptCh is full.
-	select {
-	case ln.acceptCh <- serverConn:
-		return clientConn, nil
-	case <-ln.closeCh:
+	vn.mu.Lock()
+	if vn.isPartitionedLocked(from, addr) {
+		vn.mu.Unlock()
+		return nil, fmt.Errorf("vnet: network partition between %q and %q", from, addr)
+	}
+	ln, ok := vn.listeners[addr]
+	if !ok {
+		vn.mu.Unlock()
+		return nil, fmt.Errorf("vnet: connection refused to %q", addr)
+	}
+	sched := vn.sched
+	vn.mu.Unlock()
+
+	c2s := newConnPipe()
+	s2c := newConnPipe()
+	clientConn := &virtualConn{
+		vn:     vn,
+		local:  virtualAddr(from),
+		remote: virtualAddr(addr),
+		txPipe: c2s,
+		rxPipe: s2c,
+	}
+	serverConn := &virtualConn{
+		vn:     vn,
+		local:  virtualAddr(addr),
+		remote: virtualAddr(from),
+		txPipe: s2c,
+		rxPipe: c2s,
+	}
+
+	ln.mu.Lock()
+	if ln.closed {
+		ln.mu.Unlock()
 		return nil, net.ErrClosed
 	}
+	ln.acceptQueue = append(ln.acceptQueue, serverConn)
+	ln.cond.Broadcast()
+	ln.mu.Unlock()
+
+	if sched != nil && isVerifyCheckBuild() {
+		sched.WakeWaiters(&ln.waiters)
+	}
+	return clientConn, nil
 }
 
 // StateHash returns a deterministic FNV-1a 64-bit hash of pending network
@@ -439,19 +464,43 @@ func (a virtualAddr) Network() string { return "vnet" }
 func (a virtualAddr) String() string  { return string(a) }
 
 type virtualListener struct {
-	vn       *VirtualNetwork
-	addr     virtualAddr
-	acceptCh chan net.Conn
-	closeCh  chan struct{}
-	once     sync.Once
+	vn   *VirtualNetwork
+	addr virtualAddr
+
+	mu          sync.Mutex
+	cond        *sync.Cond
+	acceptQueue []net.Conn
+	closed      bool
+	waiters     []uint64 // guarded by vn.sched.mu
 }
 
 func (l *virtualListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.acceptCh:
-		return c, nil
-	case <-l.closeCh:
-		return nil, net.ErrClosed
+	if enterHook() {
+		defer exitHook()
+	}
+	l.vn.mu.Lock()
+	sched := l.vn.sched
+	l.vn.mu.Unlock()
+
+	for {
+		l.mu.Lock()
+		if len(l.acceptQueue) > 0 {
+			c := l.acceptQueue[0]
+			l.acceptQueue = l.acceptQueue[1:]
+			l.mu.Unlock()
+			return c, nil
+		}
+		if l.closed {
+			l.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if sched != nil && isVerifyCheckBuild() {
+			l.mu.Unlock()
+			sched.ParkCurrent(&l.waiters)
+			continue
+		}
+		l.cond.Wait()
+		l.mu.Unlock()
 	}
 }
 
@@ -459,129 +508,172 @@ func (l *virtualListener) Close() error {
 	if enterHook() {
 		defer exitHook()
 	}
-	l.once.Do(func() {
-		l.vn.mu.Lock()
-		if cur, ok := l.vn.listeners[string(l.addr)]; ok && cur == l {
-			delete(l.vn.listeners, string(l.addr))
-		}
-		l.vn.mu.Unlock()
-		close(l.closeCh)
-	})
+	l.vn.mu.Lock()
+	if cur, ok := l.vn.listeners[string(l.addr)]; ok && cur == l {
+		delete(l.vn.listeners, string(l.addr))
+	}
+	sched := l.vn.sched
+	l.vn.mu.Unlock()
+
+	l.mu.Lock()
+	wasClosed := l.closed
+	l.closed = true
+	if !wasClosed {
+		l.cond.Broadcast()
+	}
+	l.mu.Unlock()
+
+	if !wasClosed && sched != nil && isVerifyCheckBuild() {
+		sched.WakeWaiters(&l.waiters)
+	}
 	return nil
 }
 
 func (l *virtualListener) Addr() net.Addr { return l.addr }
 
+type connPipe struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	chunks  [][]byte
+	closed  bool
+	waiters []uint64 // guarded by vn.sched.mu
+}
+
+func newConnPipe() *connPipe {
+	p := &connPipe{}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
 type virtualConn struct {
-	vn          *VirtualNetwork
-	local       virtualAddr
-	remote      virtualAddr
-	txCh        chan []byte
-	rxCh        chan []byte
-	closeCh     chan struct{}
-	peerCloseCh chan struct{}
+	vn     *VirtualNetwork
+	local  virtualAddr
+	remote virtualAddr
+	txPipe *connPipe
+	rxPipe *connPipe
 
 	mu      sync.Mutex
 	readBuf []byte
 	closed  bool
-	once    sync.Once
 }
 
 func (c *virtualConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	var buffered []byte
-	var closed bool
 	if enterHook() {
+		defer exitHook()
+	}
+	c.vn.mu.Lock()
+	sched := c.vn.sched
+	c.vn.mu.Unlock()
+
+	for {
 		c.mu.Lock()
-		closed = c.closed
 		if len(c.readBuf) > 0 {
 			n := copy(b, c.readBuf)
 			c.readBuf = c.readBuf[n:]
 			c.mu.Unlock()
-			exitHook()
 			return n, nil
 		}
+		localClosed := c.closed
 		c.mu.Unlock()
-		exitHook()
-	}
-	if closed {
-		return 0, net.ErrClosed
-	}
 
-	// Non-blocking drain check before blocking select so buffered messages are
-	// delivered even if the peer already closed.
-	select {
-	case chunk := <-c.rxCh:
-		buffered = chunk
-	default:
-		select {
-		case chunk := <-c.rxCh:
-			buffered = chunk
-		case <-c.closeCh:
+		if localClosed {
 			return 0, net.ErrClosed
-		case <-c.peerCloseCh:
-			select {
-			case chunk := <-c.rxCh:
-				buffered = chunk
-			default:
-				return 0, io.EOF
-			}
 		}
-	}
 
-	n := copy(b, buffered)
-	if n < len(buffered) {
-		if enterHook() {
-			c.mu.Lock()
-			c.readBuf = append(c.readBuf, buffered[n:]...)
-			c.mu.Unlock()
-			exitHook()
+		c.rxPipe.mu.Lock()
+		if len(c.rxPipe.chunks) > 0 {
+			chunk := c.rxPipe.chunks[0]
+			c.rxPipe.chunks = c.rxPipe.chunks[1:]
+			c.rxPipe.mu.Unlock()
+
+			n := copy(b, chunk)
+			if n < len(chunk) {
+				c.mu.Lock()
+				c.readBuf = append(c.readBuf, chunk[n:]...)
+				c.mu.Unlock()
+			}
+			return n, nil
 		}
+		if c.rxPipe.closed {
+			c.rxPipe.mu.Unlock()
+			return 0, io.EOF
+		}
+		if sched != nil && isVerifyCheckBuild() {
+			c.rxPipe.mu.Unlock()
+			sched.ParkCurrent(&c.rxPipe.waiters)
+			continue
+		}
+		c.rxPipe.cond.Wait()
+		c.rxPipe.mu.Unlock()
 	}
-	return n, nil
 }
 
 func (c *virtualConn) Write(b []byte) (int, error) {
-	var closed bool
-	var partitioned bool
 	if enterHook() {
-		c.mu.Lock()
-		closed = c.closed
-		c.mu.Unlock()
-		c.vn.mu.Lock()
-		partitioned = c.vn.isPartitionedLocked(string(c.local), string(c.remote))
-		c.vn.mu.Unlock()
-		exitHook()
+		defer exitHook()
 	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
 	if closed {
 		return 0, net.ErrClosed
 	}
+
+	c.vn.mu.Lock()
+	partitioned := c.vn.isPartitionedLocked(string(c.local), string(c.remote))
+	sched := c.vn.sched
+	c.vn.mu.Unlock()
 	if partitioned {
 		return 0, errors.New("vnet: write failed due to network partition")
 	}
-	cp := cloneBytes(b)
-	select {
-	case c.txCh <- cp:
-		return len(b), nil
-	case <-c.closeCh:
-		return 0, net.ErrClosed
-	case <-c.peerCloseCh:
+
+	c.txPipe.mu.Lock()
+	if c.txPipe.closed {
+		c.txPipe.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
+	c.txPipe.chunks = append(c.txPipe.chunks, cloneBytes(b))
+	c.txPipe.cond.Broadcast()
+	c.txPipe.mu.Unlock()
+
+	if sched != nil && isVerifyCheckBuild() {
+		sched.WakeWaiters(&c.txPipe.waiters)
+	}
+	return len(b), nil
 }
 
 func (c *virtualConn) Close() error {
 	if enterHook() {
 		defer exitHook()
 	}
-	c.once.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		c.mu.Unlock()
-		close(c.closeCh)
-	})
+	c.mu.Lock()
+	wasClosed := c.closed
+	c.closed = true
+	c.mu.Unlock()
+	if wasClosed {
+		return nil
+	}
+
+	c.vn.mu.Lock()
+	sched := c.vn.sched
+	c.vn.mu.Unlock()
+
+	c.txPipe.mu.Lock()
+	c.txPipe.closed = true
+	c.txPipe.cond.Broadcast()
+	c.txPipe.mu.Unlock()
+
+	c.rxPipe.mu.Lock()
+	c.rxPipe.cond.Broadcast()
+	c.rxPipe.mu.Unlock()
+
+	if sched != nil && isVerifyCheckBuild() {
+		sched.WakeWaiters(&c.txPipe.waiters)
+		sched.WakeWaiters(&c.rxPipe.waiters)
+	}
 	return nil
 }
 

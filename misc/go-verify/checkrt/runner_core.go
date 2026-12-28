@@ -166,6 +166,7 @@ func newRunDriver(sched *Scheduler, exp *Explorer, env verify.Env, secretSeed ui
 	}
 	if env.IsAdversarialNet() {
 		d.vnet = NewVirtualNetwork(env.NetModel(), exp, exp.CurrentSeed()^0x4e455457, replayFaults)
+		d.vnet.setScheduler(sched)
 	}
 	return d
 }
@@ -184,6 +185,7 @@ func newCoupledRunDriver(sched *Scheduler, exp *Explorer, env verify.Env, inputS
 	}
 	if env.IsAdversarialNet() {
 		d.vnet = NewVirtualNetwork(env.NetModel(), nil, inputSeed^0x4e455457, nil)
+		d.vnet.setScheduler(sched)
 	}
 	return d
 }
@@ -330,6 +332,7 @@ func (d *runDriver) Net() verify.VirtualNet {
 			seed ^= d.exp.CurrentSeed()
 		}
 		d.vnet = NewVirtualNetwork(d.env.NetModel(), d.exp, seed, d.replayFaults)
+		d.vnet.setScheduler(d.sched)
 	}
 	return d.vnet
 }
@@ -388,18 +391,19 @@ func (d *runDriver) StepState(hash uint64) {
 		reqs    []*LivenessMonitor
 		run     *verify.Run
 	)
-	if enterHook() {
-		d.mu.Lock()
-		d.stateHashes = append(d.stateHashes, hash)
-		obsHash = d.obsHashLocked()
-		disk = d.disk
-		vnet = d.vnet
-		lm = d.liveness
-		if len(d.reqMonitors) > 0 {
-			reqs = slices.Clone(d.reqMonitors)
-		}
-		run = d.runRef
-		d.mu.Unlock()
+	entered := enterHook()
+	d.mu.Lock()
+	d.stateHashes = append(d.stateHashes, hash)
+	obsHash = d.obsHashLocked()
+	disk = d.disk
+	vnet = d.vnet
+	lm = d.liveness
+	if len(d.reqMonitors) > 0 {
+		reqs = slices.Clone(d.reqMonitors)
+	}
+	run = d.runRef
+	d.mu.Unlock()
+	if entered {
 		exitHook()
 	}
 
@@ -991,9 +995,12 @@ func (r *Runner) checkIdempotent(propName string, spec verify.PropSpec) Property
 		drv2 := newRunDriver(sched2, exp2, spec.Env, exp.CurrentInputSeed()^0x6666666666666666, replayFaultsFromConfig(replayCfg))
 		// Share disk/net state from invocation 1 so f(f(state, x), x) == f(state, x) is tested.
 		if drv1.disk != nil {
+			drv1.disk.setExplorer(exp2)
 			drv2.disk = drv1.disk
 		}
 		if drv1.vnet != nil {
+			drv1.vnet.setExplorer(exp2)
+			drv1.vnet.setScheduler(sched2)
 			drv2.vnet = drv1.vnet
 		}
 		run2 := verify.NewRun(drv2)
@@ -1080,6 +1087,8 @@ func (r *Runner) checkZeroAlloc(propName string, spec verify.PropSpec) PropertyR
 				return
 			}
 			if !isVerifyCheckBuild() {
+				prevProcs := runtime.GOMAXPROCS(1)
+				defer runtime.GOMAXPROCS(prevProcs)
 				var m1, m2 runtime.MemStats
 				runtime.ReadMemStats(&m1)
 				spec.Fn(run)

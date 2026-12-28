@@ -620,3 +620,135 @@ func TestZeroAllocAndConstantTime(t *testing.T) {
 		}
 	})
 }
+
+func TestTask21ReviewRegressions(t *testing.T) {
+	t.Run("clean_crash_then_dirty_crash_replay_alignment", func(t *testing.T) {
+		env := verify.Crashable(verify.CrashOnFsyncDisk())
+		prop := func(v *verify.V) {
+			v.Safety(env, func(r *verify.Run) {
+				d := r.Disk()
+				// Clean crash first (no pending ops -> Detail=="clean").
+				_ = d.WriteFile("init", []byte("ok"))
+				_ = d.Fsync()
+				d.CrashAndRestart()
+
+				// Dirty multi-write without fsync -> ReorderWrites can keep "commit" without "data".
+				_ = d.WriteFile("data", []byte("payload"))
+				_ = d.WriteFile("commit", []byte("yes"))
+				d.CrashAndRestart()
+
+				if _, err := d.ReadFile("commit"); err == nil {
+					data, err2 := d.ReadFile("data")
+					r.Assert(err2 == nil && string(data) == "payload")
+				}
+			})
+		}
+
+		res := NewRunner(ExploreConfig{MaxSchedules: 40, Seed: 7}).RunVerifyFunc("VerifyCleanThenDirtyCrash", prop)
+		if len(res) != 1 || res[0].Status != "failed" || res[0].Counterexample == nil {
+			t.Fatalf("expected reorder failure after clean crash, got %+v", res)
+		}
+		ce := res[0].Counterexample
+		if len(ce.Schedule.FaultEvents) < 2 || ce.Schedule.FaultEvents[0].Detail != "clean" {
+			t.Fatalf("expected first crash event to be clean, got %+v", ce.Schedule.FaultEvents)
+		}
+
+		replayed := NewRunner(ExploreConfig{MaxSchedules: 1, Replay: &ce.Schedule}).RunVerifyFunc("VerifyCleanThenDirtyCrash", prop)
+		if len(replayed) != 1 || replayed[0].Status != "failed" {
+			t.Fatalf("expected replay to reproduce clean-then-dirty crash failure, got %+v", replayed)
+		}
+		if !slices.Equal(replayed[0].Counterexample.Schedule.FaultEvents, ce.Schedule.FaultEvents) {
+			t.Fatalf("replayed fault events %+v != original %+v", replayed[0].Counterexample.Schedule.FaultEvents, ce.Schedule.FaultEvents)
+		}
+	})
+
+	t.Run("eventual_delivery_auto_heal_replay", func(t *testing.T) {
+		model := verify.NetModel{
+			Drop:             true,
+			Partition:        true,
+			EventualDelivery: true,
+		}
+		// Find a seed that injects an auto-partition and then auto-heals.
+		var captured Schedule
+		foundHeal := false
+		for seed := uint64(1); seed <= 200 && !foundHeal; seed++ {
+			exp := NewExplorer(ExploreConfig{MaxSchedules: 1, Seed: seed})
+			exp.NextSchedule()
+			vn := NewVirtualNetwork(model, exp, seed^0x4e455457, nil)
+			delivered := false
+			for i := 0; i < 20 && !delivered; i++ {
+				_ = vn.Send("c", "s", []byte("ping"))
+				if _, p, ok := vn.Recv("s"); ok && string(p) == "ping" {
+					delivered = true
+				}
+			}
+			if !delivered {
+				t.Fatalf("seed %d failed to deliver under EventualDelivery", seed)
+			}
+			sched := exp.FinishSchedule()
+			for _, ev := range sched.FaultEvents {
+				if ev.Kind == "heal" {
+					captured = sched
+					foundHeal = true
+					break
+				}
+			}
+		}
+		if !foundHeal {
+			t.Fatalf("failed to trigger EventualDelivery auto-heal within 200 seeds")
+		}
+
+		// Replay the captured schedule and confirm auto-heal replays so delivery succeeds!
+		expReplay := NewExplorer(ExploreConfig{MaxSchedules: 1, Replay: &captured})
+		expReplay.NextSchedule()
+		vnReplay := NewVirtualNetwork(model, expReplay, captured.Seed^0x4e455457, captured.FaultEvents)
+		delivered := false
+		for i := 0; i < 20 && !delivered; i++ {
+			_ = vnReplay.Send("c", "s", []byte("ping"))
+			if _, p, ok := vnReplay.Recv("s"); ok && string(p) == "ping" {
+				delivered = true
+			}
+		}
+		replayedSched := expReplay.FinishSchedule()
+		if !delivered {
+			t.Fatalf("replay failed to deliver after auto-heal! original=%+v replayed=%+v", captured.FaultEvents, replayedSched.FaultEvents)
+		}
+		if !slices.Equal(replayedSched.FaultEvents, captured.FaultEvents) {
+			t.Fatalf("replayed auto-heal faults %+v != original %+v", replayedSched.FaultEvents, captured.FaultEvents)
+		}
+	})
+
+	t.Run("concurrent_disk_and_net_fault_recording_race_free", func(t *testing.T) {
+		env := verify.Concurrent(verify.WeakFair).With(
+			verify.Crashable(verify.CrashOnFsyncDisk()),
+			verify.AdversarialNet(verify.LossyNet()),
+		)
+		res := NewRunner(ExploreConfig{MaxSchedules: 5, Seed: 19}).RunVerifyFunc("VerifyConcurrentFaultRecording", func(v *verify.V) {
+			v.Safety(env, func(r *verify.Run) {
+				d := r.Disk()
+				n := r.Net()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					for i := 0; i < 10; i++ {
+						_ = d.WriteFile("k", []byte("v"))
+						d.CrashAndRestart()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					for i := 0; i < 10; i++ {
+						_ = n.Send("a", "b", []byte("m"))
+						n.Recv("b")
+					}
+				}()
+				wg.Wait()
+			})
+		})
+		if len(res) != 1 || res[0].Status != "checked" {
+			t.Fatalf("expected concurrent Disk+Net fault recording to pass race-free, got %+v", res)
+		}
+	})
+}
+
