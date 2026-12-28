@@ -564,5 +564,83 @@ func TestScenario7_ReviewRegressions(t *testing.T) {
 		})
 		requireFailureKind(t, failRes, "assertion_failed")
 	})
+
+	t.Run("zero_alloc_and_constant_time_under_verifycheck", func(t *testing.T) {
+		ctCfg := checkrt.ExploreConfig{MaxSchedules: 10, Seed: 17}
+
+		// Clean ZeroAlloc under real -verifycheck alloc instrumentation.
+		zaClean := checkrt.NewRunner(ctCfg).RunVerifyFunc("VerifyZeroAllocCleanVC", func(v *verify.V) {
+			v.ZeroAlloc(verify.CostTracked(verify.ObserveAllocs), func(r *verify.Run) {
+				x := r.Int(1, 50)
+				y := r.Int(1, 50)
+				r.Assert(x+y == y+x)
+			})
+		})
+		requireChecked(t, zaClean)
+
+		// Allocating ZeroAlloc fails via real verifycheckAlloc hook.
+		var sink []byte
+		zaFail := checkrt.NewRunner(ctCfg).RunVerifyFunc("VerifyZeroAllocFailVC", func(v *verify.V) {
+			v.ZeroAlloc(verify.CostTracked(verify.ObserveAllocs), func(r *verify.Run) {
+				n := r.Int(32, 64)
+				sink = make([]byte, n)
+			})
+		})
+		_ = sink
+		requireFailureKind(t, zaFail, "zero_alloc_violation")
+
+		// Clean ConstantTime with heap-allocated table (different raw heap pointers
+		// per run, identical normalized (ObjID, Offset, Size) scan) MUST pass with 0 false positives!
+		var ctHeapSink []int
+		ctClean := checkrt.NewRunner(ctCfg).RunVerifyFunc("VerifyConstantTimeCleanVC", func(v *verify.V) {
+			v.ConstantTime(verify.CostTracked(verify.ObserveMemAddrs, verify.ObserveSteps), func(r *verify.Run) {
+				sec := r.SecretInt(0, 3)
+				tbl := make([]int, 4)
+				ctHeapSink = tbl // force heap allocation so OnAlloc + normalized OnRead run
+				for i := 0; i < 4; i++ {
+					tbl[i] = i * 10
+				}
+				// Branchless constant-time table scan: touches every element identically.
+				selected := 0
+				for i := 0; i < 4; i++ {
+					diff := uint(i ^ sec)
+					// mask is ^0 when diff == 0, else 0 (branchless).
+					isZero := int(((diff | -diff) >> 63) ^ 1)
+					selected |= tbl[i] & (-isZero)
+				}
+				r.Assert(selected == sec*10)
+			})
+		})
+		requireChecked(t, ctClean)
+
+		// Secret-indexed heap lookup MUST fail ConstantTime via normalized MemAccess.
+		ctMemFail := checkrt.NewRunner(ctCfg).RunVerifyFunc("VerifyConstantTimeMemFailVC", func(v *verify.V) {
+			v.ConstantTime(verify.CostTracked(verify.ObserveMemAddrs), func(r *verify.Run) {
+				sec := r.SecretInt(0, 7)
+				tbl := make([]int, 8)
+				ctHeapSink = tbl // force heap allocation
+				for i := range tbl {
+					tbl[i] = i * 3
+				}
+				val := tbl[sec] // BUG: secret-indexed memory read!
+				r.Assert(val == sec*3)
+			})
+		})
+		_ = ctHeapSink
+		requireFailureKind(t, ctMemFail, "constant_time_violation")
+
+		// Secret-dependent loop count / branch MUST fail ConstantTime via siteTrace.
+		ctBranchFail := checkrt.NewRunner(ctCfg).RunVerifyFunc("VerifyConstantTimeBranchFailVC", func(v *verify.V) {
+			v.ConstantTime(verify.CostTracked(verify.ObserveSteps), func(r *verify.Run) {
+				sec := r.SecretInt(1, 5)
+				acc := 0
+				for i := 0; i < sec; i++ {
+					acc += i
+				}
+				r.Assert(acc >= 0)
+			})
+		})
+		requireFailureKind(t, ctBranchFail, "constant_time_violation")
+	})
 }
 `

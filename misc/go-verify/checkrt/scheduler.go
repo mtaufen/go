@@ -3,6 +3,7 @@ package checkrt
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -47,6 +48,7 @@ type lastBufferedOp struct {
 type schedG struct {
 	gid          uint64
 	state        gState
+	lastSite     uint32
 	vc           VClock
 	wakeCh       chan struct{}
 	waiters      []*chanWaiter
@@ -153,6 +155,7 @@ type Scheduler struct {
 	trace       []TraceEvent
 	allocCount  int64
 	memAccesses []memAccessRec
+	siteTrace   []uint32
 	liveWG      sync.WaitGroup
 }
 
@@ -269,15 +272,21 @@ func (s *Scheduler) recordFailureLocked(kind, msg string, gid uint64) {
 	s.abortLocked()
 }
 
-// FailAssertion records an assertion failure from verify.Run.Assert(false) and
-// aborts the current schedule cleanly.
-func (s *Scheduler) FailAssertion(msg string) {
+// FailWithKind records a failure with the given counterexample kind and aborts
+// the current schedule cleanly.
+func (s *Scheduler) FailWithKind(kind, msg string) {
 	if enterHook() {
 		defer exitHook()
 	}
 	gid, _ := currentTrackedGID()
-	s.recordFailure("assertion_failed", msg, gid)
+	s.recordFailure(kind, msg, gid)
 	panic(abortRunSentinel{})
+}
+
+// FailAssertion records an assertion failure from verify.Run.Assert(false) and
+// aborts the current schedule cleanly.
+func (s *Scheduler) FailAssertion(msg string) {
+	s.FailWithKind("assertion_failed", msg)
 }
 
 // Trace returns a copy of the recorded trace events.
@@ -286,6 +295,15 @@ func (s *Scheduler) Trace() []TraceEvent {
 	defer s.mu.Unlock()
 	out := make([]TraceEvent, len(s.trace))
 	copy(out, s.trace)
+	return out
+}
+
+// SiteTrace returns a copy of the recorded control-flow site sequence.
+func (s *Scheduler) SiteTrace() []uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]uint32, len(s.siteTrace))
+	copy(out, s.siteTrace)
 	return out
 }
 
@@ -301,6 +319,43 @@ func (s *Scheduler) DirtyGlobals() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.races.DirtyGlobals()
+}
+
+// RunnableGIDs returns a sorted slice of currently runnable goroutine IDs.
+func (s *Scheduler) RunnableGIDs() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ready := s.readyGIDsLocked()
+	slices.Sort(ready)
+	return ready
+}
+
+// SnapshotStateHash returns a deterministic FNV-1a 64-bit hash of the current
+// goroutine states and last executed sites for liveness state fingerprinting.
+func (s *Scheduler) SnapshotStateHash() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gids := make([]uint64, 0, len(s.goroutines))
+	for gid := range s.goroutines {
+		gids = append(gids, gid)
+	}
+	slices.Sort(gids)
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	mix := func(v uint64) {
+		h ^= v
+		h *= prime64
+	}
+	for _, gid := range gids {
+		g := s.goroutines[gid]
+		mix(gid)
+		mix(uint64(g.state))
+		mix(uint64(g.lastSite))
+	}
+	return h
 }
 
 func (s *Scheduler) appendTraceLocked(ev TraceEvent) {
@@ -490,6 +545,12 @@ func (s *Scheduler) yieldAtPoint(site uint32) {
 func (s *Scheduler) OnPoint(site uint32) {
 	s.mu.Lock()
 	s.explorer.RecordSite(site)
+	if len(s.siteTrace) < 4096 {
+		s.siteTrace = append(s.siteTrace, site)
+	}
+	if g, ok := s.currentG(); ok {
+		g.lastSite = site
+	}
 	s.mu.Unlock()
 	s.yieldAtPoint(site)
 }
@@ -628,9 +689,9 @@ func (s *Scheduler) OnRead(addr, size uintptr) {
 		s.mu.Unlock()
 		return
 	}
-	objID, off, _ := s.races.Normalize(addr)
+	objID, off, isGlobal := s.races.Normalize(addr)
 	s.explorer.RecordAccess(g.gid, AccessKey{ObjID: objID, Offset: off}, false)
-	if len(s.memAccesses) < 4096 {
+	if (objID != 0 || isGlobal) && len(s.memAccesses) < 4096 {
 		s.memAccesses = append(s.memAccesses, memAccessRec{write: false, objID: objID, offset: off, size: size})
 	}
 	if rep := s.races.RecordRead(g.gid, g.vc, addr, size); rep != nil {
@@ -660,9 +721,9 @@ func (s *Scheduler) OnWrite(addr, size uintptr) {
 		s.mu.Unlock()
 		return
 	}
-	objID, off, _ := s.races.Normalize(addr)
+	objID, off, isGlobal := s.races.Normalize(addr)
 	s.explorer.RecordAccess(g.gid, AccessKey{ObjID: objID, Offset: off}, true)
-	if len(s.memAccesses) < 4096 {
+	if (objID != 0 || isGlobal) && len(s.memAccesses) < 4096 {
 		s.memAccesses = append(s.memAccesses, memAccessRec{write: true, objID: objID, offset: off, size: size})
 	}
 	if rep := s.races.RecordWrite(g.gid, g.vc, addr, size); rep != nil {
@@ -1446,7 +1507,7 @@ func (s *Scheduler) finishRendezvousOrBufferedPost(g *schedG) {
 func (s *Scheduler) OnChanSendPre(info ChanInfo) {
 	s.yieldAtPoint(0)
 	curInfo := info
-	if curInfo.Ptr != 0 {
+	if curInfo.Ptr != 0 && isVerifyCheckBuild() {
 		curInfo = inspectChan(curInfo.Ptr, true)
 	}
 	for {
@@ -1523,7 +1584,9 @@ func (s *Scheduler) OnChanSendPre(info ChanInfo) {
 		}
 		s.removeWaitersLocked(g)
 		s.mu.Unlock()
-		curInfo = inspectChan(curInfo.Ptr, true)
+		if isVerifyCheckBuild() {
+			curInfo = inspectChan(curInfo.Ptr, true)
+		}
 	}
 }
 
@@ -1540,7 +1603,7 @@ func (s *Scheduler) OnChanSendPost(info ChanInfo) {
 func (s *Scheduler) OnChanRecvPre(info ChanInfo) {
 	s.yieldAtPoint(0)
 	curInfo := info
-	if curInfo.Ptr != 0 {
+	if curInfo.Ptr != 0 && isVerifyCheckBuild() {
 		curInfo = inspectChan(curInfo.Ptr, false)
 	}
 	for {
@@ -1612,7 +1675,9 @@ func (s *Scheduler) OnChanRecvPre(info ChanInfo) {
 		}
 		s.removeWaitersLocked(g)
 		s.mu.Unlock()
-		curInfo = inspectChan(curInfo.Ptr, false)
+		if isVerifyCheckBuild() {
+			curInfo = inspectChan(curInfo.Ptr, false)
+		}
 	}
 }
 
@@ -1676,7 +1741,7 @@ func (s *Scheduler) OnSelect(cases []ChanInfo, hasDefault bool) int {
 	s.yieldAtPoint(0)
 	curCases := make([]ChanInfo, len(cases))
 	for i, ci := range cases {
-		if ci.Ptr != 0 {
+		if ci.Ptr != 0 && isVerifyCheckBuild() {
 			curCases[i] = inspectChan(ci.Ptr, ci.IsSend)
 		} else {
 			curCases[i] = ci
@@ -1806,9 +1871,11 @@ func (s *Scheduler) OnSelect(cases []ChanInfo, hasDefault bool) int {
 		s.mu.Unlock()
 
 		// Re-inspect all channels before retrying.
-		for i := range curCases {
-			if curCases[i].Ptr != 0 {
-				curCases[i] = inspectChan(curCases[i].Ptr, curCases[i].IsSend)
+		if isVerifyCheckBuild() {
+			for i := range curCases {
+				if curCases[i].Ptr != 0 {
+					curCases[i] = inspectChan(curCases[i].Ptr, curCases[i].IsSend)
+				}
 			}
 		}
 	}
