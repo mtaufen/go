@@ -14,6 +14,7 @@ import (
 	"sort"
 	"sync"
 
+	"cmd/compile/internal/abi"
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/ssa"
@@ -36,6 +37,7 @@ type collector struct {
 
 	typeIDs   map[*types.Type]int
 	typesList []TypeDesc
+	typePtrs  []*types.Type
 	syms      map[string]*obj.LSym
 	funcs     []FuncExport
 }
@@ -126,16 +128,14 @@ func (c *collector) recordFunc(f *ssa.Func) {
 		if nArgs > 0 {
 			fe.Params = make([]ABIParamDesc, nArgs)
 			for i := int64(0); i < nArgs; i++ {
-				p := f.OwnAux.ABIInfo().InParam(int(i))
-				fe.Params[i] = c.encodeABIAssignmentLocked(p.Name, p.Type, p.Offset(), len(p.Registers), func(j int) int { return int(p.Registers[j]) })
+				fe.Params[i] = c.encodeABIAssignmentLocked(f.OwnAux.ABIInfo().InParam(int(i)))
 			}
 		}
 		nRes := f.OwnAux.NResults()
 		if nRes > 0 {
 			fe.Results = make([]ABIParamDesc, nRes)
 			for i := int64(0); i < nRes; i++ {
-				p := f.OwnAux.ABIInfo().OutParam(int(i))
-				fe.Results[i] = c.encodeABIAssignmentLocked(p.Name, p.Type, p.Offset(), len(p.Registers), func(j int) int { return int(p.Registers[j]) })
+				fe.Results[i] = c.encodeABIAssignmentLocked(f.OwnAux.ABIInfo().OutParam(int(i)))
 			}
 		}
 	}
@@ -226,19 +226,20 @@ func (c *collector) recordFunc(f *ssa.Func) {
 	c.funcs = append(c.funcs, fe)
 }
 
-func (c *collector) encodeABIAssignmentLocked(name *ir.Name, typ *types.Type, offset int32, regsLen int, regAt func(int) int) ABIParamDesc {
+func (c *collector) encodeABIAssignmentLocked(p *abi.ABIParamAssignment) ABIParamDesc {
 	d := ABIParamDesc{
-		TypeID: c.internTypeLocked(typ),
-		Offset: int64(offset),
+		TypeID: c.internTypeLocked(p.Type),
 	}
-	if name != nil && name.Sym() != nil {
-		d.Name = name.Sym().Name
+	if p.Name != nil && p.Name.Sym() != nil {
+		d.Name = p.Name.Sym().Name
 	}
-	if regsLen > 0 {
-		d.Regs = make([]int, regsLen)
-		for i := 0; i < regsLen; i++ {
-			d.Regs[i] = regAt(i)
+	if len(p.Registers) > 0 {
+		d.Regs = make([]int, len(p.Registers))
+		for i, r := range p.Registers {
+			d.Regs[i] = int(r)
 		}
+	} else {
+		d.Offset = int64(p.Offset())
 	}
 	return d
 }
@@ -291,16 +292,14 @@ func (c *collector) encodeAuxLocked(aux ssa.Aux) *AuxDesc {
 			if nArgs > 0 {
 				d.CallArgs = make([]ABIParamDesc, nArgs)
 				for i := int64(0); i < nArgs; i++ {
-					p := a.ABIInfo().InParam(int(i))
-					d.CallArgs[i] = c.encodeABIAssignmentLocked(p.Name, p.Type, p.Offset(), len(p.Registers), func(j int) int { return int(p.Registers[j]) })
+					d.CallArgs[i] = c.encodeABIAssignmentLocked(a.ABIInfo().InParam(int(i)))
 				}
 			}
 			nRes := a.NResults()
 			if nRes > 0 {
 				d.CallResults = make([]ABIParamDesc, nRes)
 				for i := int64(0); i < nRes; i++ {
-					p := a.ABIInfo().OutParam(int(i))
-					d.CallResults[i] = c.encodeABIAssignmentLocked(p.Name, p.Type, p.Offset(), len(p.Registers), func(j int) int { return int(p.Registers[j]) })
+					d.CallResults[i] = c.encodeABIAssignmentLocked(a.ABIInfo().OutParam(int(i)))
 				}
 			}
 		}
@@ -370,6 +369,7 @@ func (c *collector) internTypeLocked(t *types.Type) int {
 	c.typeIDs[t] = id
 	// Insert placeholder before recursing into child types to break recursive type cycles.
 	c.typesList = append(c.typesList, TypeDesc{ID: id})
+	c.typePtrs = append(c.typePtrs, t)
 
 	td := TypeDesc{
 		ID:   id,
@@ -383,14 +383,8 @@ func (c *collector) internTypeLocked(t *types.Type) int {
 		}
 	}
 
-	switch t.Kind() {
-	case types.TSSA:
-		td.Size = t.Size()
-	case types.TTUPLE, types.TRESULTS, types.TFORW, types.TANY, types.TIDEAL, types.TNIL, types.TBLANK, types.TFUNCARGS, types.TCHANARGS:
-		// Pseudo-types do not have a regular Go memory layout.
-	default:
-		td.Size = t.Size()
-		td.Align = t.Alignment()
+	if !types.CalcSizeDisabled {
+		populateTypeLayout(&td, t)
 	}
 
 	switch t.Kind() {
@@ -584,6 +578,27 @@ func encodePos(xpos src.XPos) PosDesc {
 	}
 }
 
+func populateTypeLayout(td *TypeDesc, t *types.Type) {
+	if t == nil {
+		return
+	}
+	switch t.Kind() {
+	case types.TSSA:
+		td.Size = t.Size()
+	case types.TTUPLE, types.TRESULTS, types.TFORW, types.TANY, types.TIDEAL, types.TNIL, types.TBLANK, types.TFUNCARGS, types.TCHANARGS:
+		// Pseudo-types do not have a regular Go memory layout.
+	default:
+		td.Size = t.Size()
+		td.Align = t.Alignment()
+		if t.Kind() == types.TSTRUCT {
+			fields := t.Fields()
+			for i := 0; i < len(fields) && i < len(td.Fields); i++ {
+				td.Fields[i].Offset = fields[i].Offset
+			}
+		}
+	}
+}
+
 // Flush finalizes static globals/relocations, canonicalizes types/functions
 // deterministically, and writes the JSON file for pkgPath.
 func Flush(ctxt *obj.Link, pkgPath string) error {
@@ -593,6 +608,15 @@ func Flush(ctxt *obj.Link, pkgPath string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// Populate type layouts (Size, Align, struct field offsets) now that
+	// concurrent SSA compilation has finished and CalcSize is safe.
+	prevDisabled := types.CalcSizeDisabled
+	types.CalcSizeDisabled = false
+	for i, t := range c.typePtrs {
+		populateTypeLayout(&c.typesList[i], t)
+	}
+	types.CalcSizeDisabled = prevDisabled
 
 	// Sort functions deterministically by linker symbol name.
 	sort.Slice(c.funcs, func(i, j int) bool {
