@@ -62,6 +62,10 @@ func (p *Point) Shift(dx, dy int64) {
 	p.Y += dy
 }
 
+func ReadPointY(p *Point) int64 {
+	return p.Y
+}
+
 func SwapPtrs(p, q *int64) {
 	tmp := *p
 	*p = *q

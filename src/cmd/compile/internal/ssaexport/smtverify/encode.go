@@ -318,12 +318,19 @@ func newSymAddrTable() *symAddrTable {
 	}
 }
 
-func (t *symAddrTable) addrOf(sym string) uint64 {
+func (t *symAddrTable) addrOf(sym string, size int64) uint64 {
 	if a, ok := t.addrs[sym]; ok {
 		return a
 	}
 	a := t.nextAddr
-	t.nextAddr += 0x1000
+	stride := uint64(0x1000)
+	if size > 0 {
+		aligned := (uint64(size) + 0xfff) &^ 0xfff
+		if aligned > stride {
+			stride = aligned
+		}
+	}
+	t.nextAddr += stride
 	t.addrs[sym] = a
 	t.byAddr[a] = sym
 	return a
@@ -502,51 +509,51 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 
 	vals := make(map[int]valRep)
 	reach := make(map[int]string, len(order))
-	// Track known symbol stored at a constant stack address (for closure structs).
-	addrSym := make(map[uint64]string)
+	// Flow- and path-sensitive map: memExpr -> (constAddr -> symName).
+	memSyms := make(map[string]map[uint64]string)
 
 	var panicConds []string
 	type retSite struct {
 		cond    string
-		results []string
+		results []valRep
 		mem     string
 	}
 	var retSites []retSite
 
 	// Helper: condition that edge pred -> curr is taken, given pred is reached.
-	edgeCond := func(predID, succIdx int) string {
+	edgeCond := func(predID, succIdx int) (string, error) {
 		pb := blocksByID[predID]
 		switch pb.Kind {
 		case "Plain":
-			return "true"
+			return "true", nil
 		case "If":
 			if len(pb.Controls) == 0 {
-				return "true"
+				return "", fmt.Errorf("If block b%d has no control value", predID)
 			}
 			c := vals[pb.Controls[0]].expr
 			if succIdx == 0 {
-				return c
+				return c, nil
 			}
-			return fmt.Sprintf("(not %s)", c)
+			return fmt.Sprintf("(not %s)", c), nil
 		case "First":
 			// First always prefers Succs[0]; Succs[1] is dead/uncommon.
 			if succIdx == 0 {
-				return "true"
+				return "true", nil
 			}
-			return "false"
-		case "Defer":
-			// Normal return path is Succs[0]; panic/recover path is Succs[1].
-			if succIdx == 0 {
-				return "true"
-			}
-			return "false"
+			return "false", nil
 		default:
-			return "true"
+			return "", fmt.Errorf("unsupported block kind %q in b%d", pb.Kind, predID)
 		}
 	}
 
 	for _, bid := range order {
 		b := blocksByID[bid]
+		switch b.Kind {
+		case "Plain", "If", "First", "Ret", "Exit":
+			// Supported block kinds in v1 smtverify.
+		default:
+			return funcOut{}, fmt.Errorf("%s b%d: unsupported block kind %q in v1 smtverify", fn.Name, bid, b.Kind)
+		}
 
 		// Compute block reachability condition.
 		reachName := fmt.Sprintf("%sreach_b%d", e.prefix, bid)
@@ -559,7 +566,10 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 				if !ok {
 					continue
 				}
-				ec := edgeCond(pred.BlockID, pred.Index)
+				ec, err := edgeCond(pred.BlockID, pred.Index)
+				if err != nil {
+					return funcOut{}, fmt.Errorf("%s b%d: %w", fn.Name, bid, err)
+				}
 				if ec == "false" {
 					continue
 				}
@@ -585,7 +595,7 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		// Encode values in intra-block dependency order (values are unordered before schedule).
 		orderedVals := topoSortBlockValues(b.Values)
 		for _, v := range orderedVals {
-			vr, pCond, err := e.encodeValue(v, b, fn, params, initMem, closureCtx, vals, reach, edgeCond, addrSym)
+			vr, pCond, err := e.encodeValue(v, b, fn, params, initMem, closureCtx, vals, reach, edgeCond, memSyms)
 			if err != nil {
 				return funcOut{}, fmt.Errorf("%s b%d v%d (%s): %w", fn.Name, bid, v.ID, v.Op, err)
 			}
@@ -601,16 +611,22 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 			panicConds = append(panicConds, reachName)
 		case "Ret":
 			if len(b.Controls) == 0 {
+				if len(fn.Results) > 0 {
+					return funcOut{}, fmt.Errorf("%s b%d: unsupported stack-returned results (function has %d results but Ret has no control)", fn.Name, bid, len(fn.Results))
+				}
 				retSites = append(retSites, retSite{cond: reachName, mem: initMem})
 			} else {
 				ctrl := vals[b.Controls[0]]
 				if ctrl.isMem {
+					if len(fn.Results) > 0 {
+						return funcOut{}, fmt.Errorf("%s b%d: unsupported stack-returned results (function has %d results but Ret control is Mem)", fn.Name, bid, len(fn.Results))
+					}
 					retSites = append(retSites, retSite{cond: reachName, mem: ctrl.expr})
 				} else if ctrl.isTuple && len(ctrl.tupleElems) > 0 {
 					last := ctrl.tupleElems[len(ctrl.tupleElems)-1]
-					res := make([]string, 0, len(ctrl.tupleElems)-1)
-					for _, el := range ctrl.tupleElems[:len(ctrl.tupleElems)-1] {
-						res = append(res, el.expr)
+					res := ctrl.tupleElems[:len(ctrl.tupleElems)-1]
+					if len(fn.Results) > 0 && len(res) == 0 {
+						return funcOut{}, fmt.Errorf("%s b%d: unsupported stack-returned results (function has %d results but MakeResult has 0 non-mem values)", fn.Name, bid, len(fn.Results))
 					}
 					retSites = append(retSites, retSite{cond: reachName, results: res, mem: last.expr})
 				} else {
@@ -648,16 +664,21 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 	resNames := make([]string, numRes)
 	for ri := 0; ri < numRes; ri++ {
 		resName := fmt.Sprintf("%sres_%d", e.prefix, ri)
-		resExpr := retSites[len(retSites)-1].results[ri]
+		resExpr := retSites[len(retSites)-1].results[ri].expr
 		for i := len(retSites) - 2; i >= 0; i-- {
-			resExpr = fmt.Sprintf("(ite %s %s %s)", retSites[i].cond, retSites[i].results[ri], resExpr)
+			resExpr = fmt.Sprintf("(ite %s %s %s)", retSites[i].cond, retSites[i].results[ri].expr, resExpr)
 		}
-		// Determine sort from fn.Results if available, else infer from type.
-		sortStr := "(_ BitVec 64)"
-		if ri < len(fn.Results) {
-			if s, err := smtSort(e.typesByID[fn.Results[ri].TypeID]); err == nil {
-				sortStr = s
-			}
+		sample := retSites[0].results[ri]
+		var sortStr string
+		switch {
+		case sample.isBool:
+			sortStr = "Bool"
+		case sample.isMem:
+			sortStr = "Mem"
+		case sample.width > 0:
+			sortStr = fmt.Sprintf("(_ BitVec %d)", sample.width)
+		default:
+			sortStr = "(_ BitVec 64)"
 		}
 		fmt.Fprintf(e.sb, "(define-fun %s () %s %s)\n", resName, sortStr, resExpr)
 		resNames[ri] = resName
@@ -833,8 +854,7 @@ func (e *funcEncoder) bindParam(v *ssaexport.ValueDesc, params []paramInput) (va
 	}
 }
 
-func (e *funcEncoder) defineVal(v *ssaexport.ValueDesc, expr string, isBool, isMem bool, width int) valRep {
-	name := fmt.Sprintf("%sv%d", e.prefix, v.ID)
+func (e *funcEncoder) defineNamed(name, expr string, isBool, isMem bool, width int) valRep {
 	var sortStr string
 	switch {
 	case isMem:
@@ -848,6 +868,21 @@ func (e *funcEncoder) defineVal(v *ssaexport.ValueDesc, expr string, isBool, isM
 	return valRep{expr: name, isBool: isBool, isMem: isMem, width: width}
 }
 
+func (e *funcEncoder) defineVal(v *ssaexport.ValueDesc, expr string, isBool, isMem bool, width int) valRep {
+	return e.defineNamed(fmt.Sprintf("%sv%d", e.prefix, v.ID), expr, isBool, isMem, width)
+}
+
+func cloneSymMap(m map[uint64]string) map[uint64]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[uint64]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func (e *funcEncoder) encodeValue(
 	v *ssaexport.ValueDesc,
 	b *ssaexport.BlockDesc,
@@ -857,8 +892,8 @@ func (e *funcEncoder) encodeValue(
 	closureCtx string,
 	vals map[int]valRep,
 	reach map[int]string,
-	edgeCond func(predID, succIdx int) string,
-	addrSym map[uint64]string,
+	edgeCond func(predID, succIdx int) (string, error),
+	memSyms map[string]map[uint64]string,
 ) (valRep, string, error) {
 	td := e.typesByID[v.TypeID]
 	arg := func(i int) valRep {
@@ -911,7 +946,11 @@ func (e *funcEncoder) encodeValue(
 
 	case "Addr":
 		if v.Aux != nil && v.Aux.Kind == "lsym" {
-			addr := e.symAddrs.addrOf(v.Aux.Sym)
+			var gsize int64
+			if gd, ok := e.globalsByName[v.Aux.Sym]; ok {
+				gsize = gd.Size
+			}
+			addr := e.symAddrs.addrOf(v.Aux.Sym, gsize)
 			return valRep{expr: bvHex64(addr), width: 64, symName: v.Aux.Sym, constAddr: addr, hasConst: true}, "", nil
 		}
 		if v.Aux != nil && v.Aux.Kind == "ir_name" {
@@ -962,8 +1001,9 @@ func (e *funcEncoder) encodeValue(
 		return e.defineVal(v, expr, false, false, 64), "", nil
 
 	case "NilCheck":
+		// Go's runtime nil guard page covers [0, 0x1000), so OffPtr[off](nil) panics.
 		ptr := arg(0)
-		pCond := fmt.Sprintf("(= %s %s)", ptr.expr, bvHex64(0))
+		pCond := fmt.Sprintf("(bvult %s %s)", ptr.expr, bvHex64(nilGuardLimit))
 		return ptr, pCond, nil
 
 	case "IsInBounds":
@@ -999,9 +1039,9 @@ func (e *funcEncoder) encodeValue(
 	case "Load":
 		ptr, mem := arg(0), arg(1)
 		if td.Kind == "slice" {
-			p := e.defineVal(&ssaexport.ValueDesc{ID: v.ID * 1000}, fmt.Sprintf("(load64 %s %s)", mem.expr, ptr.expr), false, false, 64)
-			l := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 1}, fmt.Sprintf("(load64 %s (bvadd %s %s))", mem.expr, ptr.expr, bvHex64(8)), false, false, 64)
-			c := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 2}, fmt.Sprintf("(load64 %s (bvadd %s %s))", mem.expr, ptr.expr, bvHex64(16)), false, false, 64)
+			p := e.defineNamed(fmt.Sprintf("%sv%d_ptr", e.prefix, v.ID), fmt.Sprintf("(load64 %s %s)", mem.expr, ptr.expr), false, false, 64)
+			l := e.defineNamed(fmt.Sprintf("%sv%d_len", e.prefix, v.ID), fmt.Sprintf("(load64 %s (bvadd %s %s))", mem.expr, ptr.expr, bvHex64(8)), false, false, 64)
+			c := e.defineNamed(fmt.Sprintf("%sv%d_cap", e.prefix, v.ID), fmt.Sprintf("(load64 %s (bvadd %s %s))", mem.expr, ptr.expr, bvHex64(16)), false, false, 64)
 			return valRep{isSlice: true, slicePtr: p.expr, sliceLen: l.expr, sliceCap: c.expr}, "", nil
 		}
 		if td.Kind == "bool" {
@@ -1014,22 +1054,43 @@ func (e *funcEncoder) encodeValue(
 		}
 		vr := e.defineVal(v, fmt.Sprintf("(load%d %s %s)", w, mem.expr, ptr.expr), false, false, w)
 		if ptr.hasConst {
-			if sym, ok := addrSym[ptr.constAddr]; ok {
-				vr.symName = sym
+			if sm := memSyms[mem.expr]; sm != nil {
+				if sym, ok := sm[ptr.constAddr]; ok {
+					vr.symName = sym
+				}
 			}
 		}
 		return vr, "", nil
 
 	case "Store", "StoreWB":
 		ptr, val, mem := arg(0), arg(1), arg(2)
+		var out valRep
 		if val.isSlice {
 			m1 := fmt.Sprintf("(store64 %s %s %s)", mem.expr, ptr.expr, val.slicePtr)
 			m2 := fmt.Sprintf("(store64 %s (bvadd %s %s) %s)", m1, ptr.expr, bvHex64(8), val.sliceLen)
 			m3 := fmt.Sprintf("(store64 %s (bvadd %s %s) %s)", m2, ptr.expr, bvHex64(16), val.sliceCap)
-			return e.defineVal(v, m3, false, true, 0), "", nil
+			out = e.defineVal(v, m3, false, true, 0)
+			if ptr.hasConst {
+				nm := cloneSymMap(memSyms[mem.expr])
+				if nm != nil {
+					delete(nm, ptr.constAddr)
+					delete(nm, ptr.constAddr+8)
+					delete(nm, ptr.constAddr+16)
+					memSyms[out.expr] = nm
+				}
+			}
+			return out, "", nil
 		}
 		if val.isBool {
-			return e.defineVal(v, fmt.Sprintf("(storeBool %s %s %s)", mem.expr, ptr.expr, val.expr), false, true, 0), "", nil
+			out = e.defineVal(v, fmt.Sprintf("(storeBool %s %s %s)", mem.expr, ptr.expr, val.expr), false, true, 0)
+			if ptr.hasConst {
+				nm := cloneSymMap(memSyms[mem.expr])
+				if nm != nil {
+					delete(nm, ptr.constAddr)
+					memSyms[out.expr] = nm
+				}
+			}
+			return out, "", nil
 		}
 		w := val.width
 		if w == 0 && v.Aux != nil && v.Aux.Kind == "type" {
@@ -1040,10 +1101,23 @@ func (e *funcEncoder) encodeValue(
 		if w != 8 && w != 16 && w != 32 && w != 64 {
 			return valRep{}, "", fmt.Errorf("unsupported Store width %d", w)
 		}
-		if ptr.hasConst && val.symName != "" {
-			addrSym[ptr.constAddr] = val.symName
+		out = e.defineVal(v, fmt.Sprintf("(store%d %s %s %s)", w, mem.expr, ptr.expr, val.expr), false, true, 0)
+		if ptr.hasConst {
+			nm := cloneSymMap(memSyms[mem.expr])
+			if val.symName != "" {
+				if nm == nil {
+					nm = make(map[uint64]string)
+				}
+				nm[ptr.constAddr] = val.symName
+			} else if nm != nil {
+				delete(nm, ptr.constAddr)
+			}
+			if len(nm) > 0 {
+				memSyms[out.expr] = nm
+			}
 		}
-		return e.defineVal(v, fmt.Sprintf("(store%d %s %s %s)", w, mem.expr, ptr.expr, val.expr), false, true, 0), "", nil
+		// If !ptr.hasConst, unknown-address store invalidates all tracked bindings (memSyms[out.expr] left nil).
+		return out, "", nil
 
 	case "Zero", "ZeroWB":
 		ptr, mem := arg(0), arg(1)
@@ -1068,7 +1142,19 @@ func (e *funcEncoder) encodeValue(
 				off++
 			}
 		}
-		return e.defineVal(v, mExpr, false, true, 0), "", nil
+		out := e.defineVal(v, mExpr, false, true, 0)
+		if ptr.hasConst {
+			nm := cloneSymMap(memSyms[mem.expr])
+			for a := range nm {
+				if a >= ptr.constAddr && a < ptr.constAddr+uint64(n) {
+					delete(nm, a)
+				}
+			}
+			if len(nm) > 0 {
+				memSyms[out.expr] = nm
+			}
+		}
+		return out, "", nil
 
 	case "Move", "MoveWB":
 		dst, src, mem := arg(0), arg(1), arg(2)
@@ -1087,7 +1173,19 @@ func (e *funcEncoder) encodeValue(
 				off++
 			}
 		}
-		return e.defineVal(v, mExpr, false, true, 0), "", nil
+		out := e.defineVal(v, mExpr, false, true, 0)
+		if dst.hasConst {
+			nm := cloneSymMap(memSyms[mem.expr])
+			for a := range nm {
+				if a >= dst.constAddr && a < dst.constAddr+uint64(n) {
+					delete(nm, a)
+				}
+			}
+			if len(nm) > 0 {
+				memSyms[out.expr] = nm
+			}
+		}
+		return out, "", nil
 
 	case "MakeResult":
 		elems := make([]valRep, len(v.Args))
@@ -1117,7 +1215,7 @@ func (e *funcEncoder) encodeValue(
 		return t.tupleElems[idx], "", nil
 
 	case "Phi":
-		return e.encodePhi(v, b, vals, reach, edgeCond)
+		return e.encodePhi(v, b, vals, reach, edgeCond, memSyms)
 
 	case "CondSelect":
 		// Go Generic SSA: CondSelect(x, y, cond) => cond ? x : y.
@@ -1140,9 +1238,9 @@ func (e *funcEncoder) encodeValue(
 		return e.defineVal(v, fmt.Sprintf("(not (= %s %s))", arg(0).expr, arg(1).expr), true, false, 1), "", nil
 
 	case "StaticCall", "StaticLECall":
-		return e.encodeCall(v, false, vals, addrSym)
+		return e.encodeCall(v, false, vals, memSyms)
 	case "ClosureCall", "ClosureLECall":
-		return e.encodeCall(v, true, vals, addrSym)
+		return e.encodeCall(v, true, vals, memSyms)
 
 	default:
 		return e.encodeBVOp(v, vals)
@@ -1154,42 +1252,112 @@ func (e *funcEncoder) encodePhi(
 	b *ssaexport.BlockDesc,
 	vals map[int]valRep,
 	reach map[int]string,
-	edgeCond func(predID, succIdx int) string,
+	edgeCond func(predID, succIdx int) (string, error),
+	memSyms map[string]map[uint64]string,
 ) (valRep, string, error) {
 	if len(v.Args) == 0 || len(v.Args) != len(b.Preds) {
 		return valRep{}, "", fmt.Errorf("Phi arg count %d != pred count %d", len(v.Args), len(b.Preds))
 	}
-	sample := vals[v.Args[0]]
-	if sample.isSlice {
-		pExpr := vals[v.Args[len(v.Args)-1]].slicePtr
-		lExpr := vals[v.Args[len(v.Args)-1]].sliceLen
-		cExpr := vals[v.Args[len(v.Args)-1]].sliceCap
-		for i := len(v.Args) - 2; i >= 0; i-- {
-			cond := fmt.Sprintf("(and %s %s)", reach[b.Preds[i].BlockID], edgeCond(b.Preds[i].BlockID, b.Preds[i].Index))
-			ai := vals[v.Args[i]]
-			pExpr = fmt.Sprintf("(ite %s %s %s)", cond, ai.slicePtr, pExpr)
-			lExpr = fmt.Sprintf("(ite %s %s %s)", cond, ai.sliceLen, lExpr)
-			cExpr = fmt.Sprintf("(ite %s %s %s)", cond, ai.sliceCap, cExpr)
+
+	type phiBranch struct {
+		cond string
+		val  valRep
+	}
+	branches := make([]phiBranch, 0, len(v.Args))
+	for i, pred := range b.Preds {
+		pr, ok := reach[pred.BlockID]
+		if !ok {
+			continue
 		}
-		p := e.defineVal(&ssaexport.ValueDesc{ID: v.ID * 1000}, pExpr, false, false, 64)
-		l := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 1}, lExpr, false, false, 64)
-		c := e.defineVal(&ssaexport.ValueDesc{ID: v.ID*1000 + 2}, cExpr, false, false, 64)
+		ec, err := edgeCond(pred.BlockID, pred.Index)
+		if err != nil {
+			return valRep{}, "", err
+		}
+		if ec == "false" {
+			continue
+		}
+		var cond string
+		if ec == "true" {
+			cond = pr
+		} else {
+			cond = fmt.Sprintf("(and %s %s)", pr, ec)
+		}
+		branches = append(branches, phiBranch{cond: cond, val: vals[v.Args[i]]})
+	}
+	if len(branches) == 0 {
+		return valRep{}, "", fmt.Errorf("Phi v%d in b%d has no reachable predecessors", v.ID, b.ID)
+	}
+
+	sample := branches[0].val
+	if sample.isSlice {
+		pExpr := branches[len(branches)-1].val.slicePtr
+		lExpr := branches[len(branches)-1].val.sliceLen
+		cExpr := branches[len(branches)-1].val.sliceCap
+		for i := len(branches) - 2; i >= 0; i-- {
+			br := branches[i]
+			pExpr = fmt.Sprintf("(ite %s %s %s)", br.cond, br.val.slicePtr, pExpr)
+			lExpr = fmt.Sprintf("(ite %s %s %s)", br.cond, br.val.sliceLen, lExpr)
+			cExpr = fmt.Sprintf("(ite %s %s %s)", br.cond, br.val.sliceCap, cExpr)
+		}
+		p := e.defineNamed(fmt.Sprintf("%sv%d_ptr", e.prefix, v.ID), pExpr, false, false, 64)
+		l := e.defineNamed(fmt.Sprintf("%sv%d_len", e.prefix, v.ID), lExpr, false, false, 64)
+		c := e.defineNamed(fmt.Sprintf("%sv%d_cap", e.prefix, v.ID), cExpr, false, false, 64)
 		return valRep{isSlice: true, slicePtr: p.expr, sliceLen: l.expr, sliceCap: c.expr}, "", nil
 	}
 
-	expr := vals[v.Args[len(v.Args)-1]].expr
-	for i := len(v.Args) - 2; i >= 0; i-- {
-		cond := fmt.Sprintf("(and %s %s)", reach[b.Preds[i].BlockID], edgeCond(b.Preds[i].BlockID, b.Preds[i].Index))
-		expr = fmt.Sprintf("(ite %s %s %s)", cond, vals[v.Args[i]].expr, expr)
+	expr := branches[len(branches)-1].val.expr
+	for i := len(branches) - 2; i >= 0; i-- {
+		expr = fmt.Sprintf("(ite %s %s %s)", branches[i].cond, branches[i].val.expr, expr)
 	}
-	return e.defineVal(v, expr, sample.isBool, sample.isMem, sample.width), "", nil
+	out := e.defineVal(v, expr, sample.isBool, sample.isMem, sample.width)
+
+	// Propagate symName for non-mem Phi only if all reachable branches agree on the exact same symName.
+	if !sample.isMem && sample.symName != "" {
+		allSame := true
+		for _, br := range branches[1:] {
+			if br.val.symName != sample.symName {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			out.symName = sample.symName
+		}
+	}
+
+	// Intersect memSyms across all reachable predecessor memories: keep addr -> sym
+	// only if every reachable predecessor memory maps addr to the exact same sym.
+	if sample.isMem {
+		firstMap := memSyms[branches[0].val.expr]
+		if len(firstMap) > 0 {
+			joined := make(map[uint64]string)
+			for addr, sym := range firstMap {
+				allAgree := true
+				for _, br := range branches[1:] {
+					bm := memSyms[br.val.expr]
+					if bm == nil || bm[addr] != sym {
+						allAgree = false
+						break
+					}
+				}
+				if allAgree {
+					joined[addr] = sym
+				}
+			}
+			if len(joined) > 0 {
+				memSyms[out.expr] = joined
+			}
+		}
+	}
+
+	return out, "", nil
 }
 
 func (e *funcEncoder) encodeCall(
 	v *ssaexport.ValueDesc,
 	isClosure bool,
 	vals map[int]valRep,
-	addrSym map[uint64]string,
+	memSyms map[string]map[uint64]string,
 ) (valRep, string, error) {
 	if len(v.Args) == 0 {
 		return valRep{}, "", fmt.Errorf("%s has no arguments", v.Op)
@@ -1209,7 +1377,9 @@ func (e *funcEncoder) encodeCall(
 		closureCtx = ctxPtr.expr
 		calleeName = codePtr.symName
 		if calleeName == "" && codePtr.hasConst {
-			calleeName = addrSym[codePtr.constAddr]
+			if sm := memSyms[memArg.expr]; sm != nil {
+				calleeName = sm[codePtr.constAddr]
+			}
 		}
 		// Resolve closure descriptor symbol (e.g. funcval with relocation at offset 0).
 		if calleeName == "" && ctxPtr.symName != "" {
@@ -1221,6 +1391,9 @@ func (e *funcEncoder) encodeCall(
 					}
 				}
 			}
+		}
+		if calleeName == "" {
+			return valRep{}, "", fmt.Errorf("unsupported dynamic closure call in %s: cannot uniquely resolve callee on this path", v.Op)
 		}
 		for _, aid := range v.Args[2 : len(v.Args)-1] {
 			callArgVals = append(callArgVals, vals[aid])
@@ -1376,33 +1549,44 @@ func (e *funcEncoder) encodeBVOp(v *ssaexport.ValueDesc, vals map[int]valRep) (v
 		"And8": "bvand", "And16": "bvand", "And32": "bvand", "And64": "bvand",
 		"Or8":  "bvor",  "Or16":  "bvor",  "Or32":  "bvor",  "Or64":  "bvor",
 		"Xor8": "bvxor", "Xor16": "bvxor", "Xor32": "bvxor", "Xor64": "bvxor",
-		"Div8u": "bvudiv", "Div16u": "bvudiv", "Div32u": "bvudiv", "Div64u": "bvudiv",
-		"Mod8u": "bvurem", "Mod16u": "bvurem", "Mod32u": "bvurem", "Mod64u": "bvurem",
 	}
 	if smtOp, ok := binOps[v.Op]; ok {
 		a0, a1 := arg(0), arg(1)
 		return e.defineVal(v, fmt.Sprintf("(%s %s %s)", smtOp, a0.expr, a1.expr), false, false, a0.width), "", nil
 	}
 
-	// Signed division/modulo with Go's MinInt / -1 wraparound semantics.
+	// Unsigned division/modulo with explicit division-by-zero panic condition.
+	uDivModOps := map[string]string{
+		"Div8u": "bvudiv", "Div16u": "bvudiv", "Div32u": "bvudiv", "Div64u": "bvudiv",
+		"Mod8u": "bvurem", "Mod16u": "bvurem", "Mod32u": "bvurem", "Mod64u": "bvurem",
+	}
+	if smtOp, ok := uDivModOps[v.Op]; ok {
+		a0, a1 := arg(0), arg(1)
+		pCond := fmt.Sprintf("(= %s %s)", a1.expr, bvHex(a1.width, 0))
+		return e.defineVal(v, fmt.Sprintf("(%s %s %s)", smtOp, a0.expr, a1.expr), false, false, a0.width), pCond, nil
+	}
+
+	// Signed division/modulo with Go's MinInt / -1 wraparound semantics and division-by-zero panic.
 	switch v.Op {
 	case "Div8", "Div16", "Div32", "Div64":
 		a0, a1 := arg(0), arg(1)
 		w := a0.width
 		minInt := bvHex(w, uint64(1)<<(w-1))
 		negOne := bvHex(w, ^uint64(0))
+		pCond := fmt.Sprintf("(= %s %s)", a1.expr, bvHex(w, 0))
 		expr := fmt.Sprintf("(ite (and (= %s %s) (= %s %s)) %s (bvsdiv %s %s))",
 			a0.expr, minInt, a1.expr, negOne, minInt, a0.expr, a1.expr)
-		return e.defineVal(v, expr, false, false, w), "", nil
+		return e.defineVal(v, expr, false, false, w), pCond, nil
 	case "Mod8", "Mod16", "Mod32", "Mod64":
 		a0, a1 := arg(0), arg(1)
 		w := a0.width
 		minInt := bvHex(w, uint64(1)<<(w-1))
 		negOne := bvHex(w, ^uint64(0))
 		zero := bvHex(w, 0)
+		pCond := fmt.Sprintf("(= %s %s)", a1.expr, zero)
 		expr := fmt.Sprintf("(ite (and (= %s %s) (= %s %s)) %s (bvsrem %s %s))",
 			a0.expr, minInt, a1.expr, negOne, zero, a0.expr, a1.expr)
-		return e.defineVal(v, expr, false, false, w), "", nil
+		return e.defineVal(v, expr, false, false, w), pCond, nil
 	}
 
 	// Go-exact shifts (Lsh*, Rsh*Ux*, Rsh*x*).

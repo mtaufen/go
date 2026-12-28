@@ -372,3 +372,26 @@ func TestExportRuntimePackage(t *testing.T) {
 		t.Errorf("expected runtime.panicIndex / runtime.goPanicIndex in exported runtime package")
 	}
 }
+
+func TestExportInvalidPhase(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	srcFile := filepath.Join(dir, "p.go")
+	if err := os.WriteFile(srcFile, []byte("package p\n\nfunc F(x int) int { return x }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(testenv.GoToolPath(t), "tool", "compile",
+		"-p", "p",
+		"-o", filepath.Join(dir, "p.o"),
+		"-ssaexport="+filepath.Join(dir, "p.ssa.json"),
+		"-ssaexportphase=bogus_nonexistent_phase",
+		srcFile,
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected compile to fail on invalid -ssaexportphase, but it succeeded")
+	}
+	if !strings.Contains(string(out), "unknown -ssaexportphase") {
+		t.Fatalf("expected 'unknown -ssaexportphase' in output, got:\n%s", out)
+	}
+}

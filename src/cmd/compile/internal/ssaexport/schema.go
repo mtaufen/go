@@ -152,10 +152,12 @@ type EdgeDesc struct {
 
 // ValueDesc describes a single SSA value.
 type ValueDesc struct {
-	ID           int      `json:"id"`
-	Op           string   `json:"op"`
-	TypeID       int      `json:"type_id"`
-	AuxInt       int64    `json:"aux_int,omitempty"`
+	ID     int    `json:"id"`
+	Op     string `json:"op"`
+	TypeID int    `json:"type_id"`
+	AuxInt int64  `json:"aux_int,omitempty"`
+	// AuxFloatBits holds exact IEEE-754 binary64 bits for Const32F and Const64F
+	// (for Const32F, math.Float64bits(float64(float32(c))), matching ssa.Value.AuxInt).
 	AuxFloatBits uint64   `json:"aux_float_bits,omitempty"`
 	Aux          *AuxDesc `json:"aux,omitempty"`
 	Args         []int    `json:"args,omitempty"`

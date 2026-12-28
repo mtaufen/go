@@ -264,6 +264,14 @@ func TestVerifyStructsPointersAliasing(t *testing.T) {
 		})
 		requireStatus(t, "WriteDisjoint", res, err, smtverify.Proved)
 	})
+
+	t.Run("ReadPointY_NilGuardPage_Counterexample", func(t *testing.T) {
+		// Dereferencing p.Y (offset 8) on a possibly-nil *Point must be caught as a nil-page panic.
+		res, err := smtverify.VerifyContract(pkg, "toy.ReadPointY", smtverify.Contract{
+			CheckPanicFree: true,
+		})
+		requireStatus(t, "ReadPointY_NilGuardPage", res, err, smtverify.Counterexample)
+	})
 }
 
 func TestVerifyControlFlowAndDefer(t *testing.T) {

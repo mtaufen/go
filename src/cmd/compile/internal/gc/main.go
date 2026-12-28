@@ -89,6 +89,11 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	base.DebugSSA = ssacompile.PhaseOption
 	base.ParseFlags()
 	ssaexport.Init(base.Flag.SSAExport, base.Flag.SSAExportPhase)
+	if ssaexport.Enabled() {
+		if err := ssaexport.ValidatePhase(ssacompile.Compiler{}.Passes()); err != nil {
+			base.Fatalf("ssaexport: %v", err)
+		}
+	}
 
 	if flagGCStart := base.Debug.GCStart; flagGCStart > 0 || // explicit flags overrides environment variable disable of GC boost
 		os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" && base.Flag.LowerC != 1 { // explicit GC knobs or no concurrency implies default heap

@@ -81,6 +81,25 @@ func WantPhase(phase string) bool {
 	return c.phase == phase
 }
 
+// ValidatePhase checks that the configured export phase is a known pass name
+// or built-in alias ("start", "pre-writebarrier", "pre-lower").
+func ValidatePhase(passes []ssa.Pass) error {
+	c := active
+	if c == nil {
+		return nil
+	}
+	switch c.phase {
+	case "start", "pre-writebarrier", "pre-lower":
+		return nil
+	}
+	for _, p := range passes {
+		if p.Name == c.phase {
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown -ssaexportphase %q", c.phase)
+}
+
 // RecordFunc deep-copies f's Generic SSA state at the given phase into the collector.
 // Safe to call concurrently from multiple compiler worker goroutines.
 func RecordFunc(f *ssa.Func, phase string) {
@@ -468,26 +487,33 @@ func (c *collector) internTypeLocked(t *types.Type) int {
 			}
 		}
 	case types.TINTER:
-		methods := t.AllMethods()
-		if len(methods) > 0 {
-			td.Methods = make([]MethodDesc, len(methods))
-			for i, m := range methods {
-				md := MethodDesc{
-					TypeID: c.internTypeLocked(m.Type),
-				}
-				if m.Sym != nil {
-					md.Name = m.Sym.Name
-					if m.Sym.Pkg != nil {
-						md.Pkg = m.Sym.Pkg.Path
-					}
-				}
-				td.Methods[i] = md
-			}
+		if !types.CalcSizeDisabled {
+			c.populateInterfaceMethodsLocked(&td, t)
 		}
 	}
 
 	c.typesList[id-1] = td
 	return id
+}
+
+func (c *collector) populateInterfaceMethodsLocked(td *TypeDesc, t *types.Type) {
+	methods := t.AllMethods()
+	if len(methods) == 0 {
+		return
+	}
+	td.Methods = make([]MethodDesc, len(methods))
+	for i, m := range methods {
+		md := MethodDesc{
+			TypeID: c.internTypeLocked(m.Type),
+		}
+		if m.Sym != nil {
+			md.Name = m.Sym.Name
+			if m.Sym.Pkg != nil {
+				md.Pkg = m.Sym.Pkg.Path
+			}
+		}
+		td.Methods[i] = md
+	}
 }
 
 func typeKindString(t *types.Type) string {
@@ -609,12 +635,17 @@ func Flush(ctxt *obj.Link, pkgPath string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Populate type layouts (Size, Align, struct field offsets) now that
-	// concurrent SSA compilation has finished and CalcSize is safe.
+	// Populate type layouts (Size, Align, struct field offsets) and deferred
+	// interface methods now that concurrent SSA compilation has finished.
+	// Use an index loop because interning interface method types may append to c.typePtrs.
 	prevDisabled := types.CalcSizeDisabled
 	types.CalcSizeDisabled = false
-	for i, t := range c.typePtrs {
+	for i := 0; i < len(c.typePtrs); i++ {
+		t := c.typePtrs[i]
 		populateTypeLayout(&c.typesList[i], t)
+		if t != nil && t.Kind() == types.TINTER && len(c.typesList[i].Methods) == 0 {
+			c.populateInterfaceMethodsLocked(&c.typesList[i], t)
+		}
 	}
 	types.CalcSizeDisabled = prevDisabled
 

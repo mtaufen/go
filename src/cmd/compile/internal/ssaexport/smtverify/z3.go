@@ -54,18 +54,26 @@ func RunZ3(smt string) (Result, error) {
 	}
 	cmd := exec.Command(z3Path, "-smt2", "-in")
 	cmd.Stdin = strings.NewReader(smt)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	runErr := cmd.Run()
-	raw := out.String()
+	outStr := stdout.String()
+	errStr := stderr.String()
+	raw := outStr
+	if errStr != "" {
+		if raw != "" && !strings.HasSuffix(raw, "\n") {
+			raw += "\n"
+		}
+		raw += "stderr:\n" + errStr
+	}
 
-	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	lines := strings.Split(strings.TrimSpace(outStr), "\n")
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
 		if runErr != nil {
 			return Result{Status: Unknown, RawOutput: raw, SMT: smt}, fmt.Errorf("z3 failed: %w\n%s", runErr, raw)
 		}
-		return Result{Status: Unknown, RawOutput: raw, SMT: smt}, fmt.Errorf("z3 produced empty output")
+		return Result{Status: Unknown, RawOutput: raw, SMT: smt}, fmt.Errorf("z3 produced empty stdout\n%s", raw)
 	}
 
 	first := strings.TrimSpace(lines[0])

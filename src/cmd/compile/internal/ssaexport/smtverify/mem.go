@@ -122,7 +122,7 @@ func emitTypeAxioms(b *strings.Builder, typesByID map[int]ssaexport.TypeDesc, pa
 			}
 			b.WriteString(")))\n")
 		case "slice":
-			elemSize := uint64(1)
+			elemSize := uint64(0)
 			elemAlign := uint64(1)
 			if et, ok := typesByID[td.Elem]; ok {
 				if et.Size > 0 {
@@ -133,10 +133,13 @@ func emitTypeAxioms(b *strings.Builder, typesByID map[int]ssaexport.TypeDesc, pa
 				}
 			}
 			ptr, slen, scap := p.SlicePtr, p.SliceLen, p.SliceCap
-			// 0 <= len <= cap <= 2^32 (prevents byte-size multiplication overflow)
+			// 0 <= len <= cap.
 			fmt.Fprintf(b, "(assert (bvsge %s %s))\n", slen, bvHex64(0))
 			fmt.Fprintf(b, "(assert (bvsge %s %s))\n", scap, slen)
-			fmt.Fprintf(b, "(assert (bvsle %s %s))\n", scap, bvHex64(0x0000000100000000))
+			if elemSize > 0 {
+				// Exact upper bound so cap * elemSize cannot overflow 64 bits and fits in heap address space.
+				fmt.Fprintf(b, "(assert (bvule %s %s))\n", scap, bvHex64(heapMaxAddr/elemSize))
+			}
 			byteSpan := fmt.Sprintf("(bvmul %s %s)", scap, bvHex64(elemSize))
 			// When cap > 0, backing array is non-nil, aligned, non-wrapping, and disjoint from stack.
 			fmt.Fprintf(b, "(assert (=> (bvsgt %s %s) (and (bvuge %s %s) (bvule %s (bvadd %s %s)) (bvult (bvadd %s %s) %s)",
