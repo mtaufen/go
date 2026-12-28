@@ -532,11 +532,12 @@ func (l *virtualListener) Close() error {
 func (l *virtualListener) Addr() net.Addr { return l.addr }
 
 type connPipe struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	chunks  [][]byte
-	closed  bool
-	waiters []uint64 // guarded by vn.sched.mu
+	mu          sync.Mutex
+	cond        *sync.Cond
+	chunks      [][]byte
+	writeClosed bool
+	readClosed  bool
+	waiters     []uint64 // guarded by vn.sched.mu
 }
 
 func newConnPipe() *connPipe {
@@ -584,6 +585,10 @@ func (c *virtualConn) Read(b []byte) (int, error) {
 		}
 
 		c.rxPipe.mu.Lock()
+		if c.rxPipe.readClosed {
+			c.rxPipe.mu.Unlock()
+			return 0, net.ErrClosed
+		}
 		if len(c.rxPipe.chunks) > 0 {
 			chunk := c.rxPipe.chunks[0]
 			c.rxPipe.chunks = c.rxPipe.chunks[1:]
@@ -597,7 +602,7 @@ func (c *virtualConn) Read(b []byte) (int, error) {
 			}
 			return n, nil
 		}
-		if c.rxPipe.closed {
+		if c.rxPipe.writeClosed {
 			c.rxPipe.mu.Unlock()
 			return 0, io.EOF
 		}
@@ -631,7 +636,11 @@ func (c *virtualConn) Write(b []byte) (int, error) {
 	}
 
 	c.txPipe.mu.Lock()
-	if c.txPipe.closed {
+	if c.txPipe.writeClosed {
+		c.txPipe.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if c.txPipe.readClosed {
 		c.txPipe.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
@@ -662,11 +671,12 @@ func (c *virtualConn) Close() error {
 	c.vn.mu.Unlock()
 
 	c.txPipe.mu.Lock()
-	c.txPipe.closed = true
+	c.txPipe.writeClosed = true
 	c.txPipe.cond.Broadcast()
 	c.txPipe.mu.Unlock()
 
 	c.rxPipe.mu.Lock()
+	c.rxPipe.readClosed = true
 	c.rxPipe.cond.Broadcast()
 	c.rxPipe.mu.Unlock()
 
