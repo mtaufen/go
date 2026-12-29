@@ -14,11 +14,12 @@ import (
 const maxInlineDepth = 4
 
 // FuncBinding exposes symbolic SMT-LIB2 expression names for a verified function's
-// inputs, outputs, memory states, and panic reachability.
+// inputs, outputs, memory states, and panic/unroll reachability.
 type FuncBinding struct {
-	InitMem  string
-	FinalMem string
-	Panicked string
+	InitMem        string
+	FinalMem       string
+	Panicked       string
+	UnrollExceeded string
 
 	paramsByName map[string]paramInput
 	paramsList   []paramInput
@@ -84,14 +85,23 @@ func (fb *FuncBinding) Result(i int) string {
 
 // Contract specifies a prover-side verification obligation for a function.
 type Contract struct {
-	Pre            func(*FuncBinding) string
-	Post           func(*FuncBinding) string
-	CheckPanicFree bool
+	Pre                 func(*FuncBinding) string
+	Post                func(*FuncBinding) string
+	CheckPanicFree      bool
+	MaxLoopUnroll       int
+	AllowUnrollExceeded bool
+}
+
+// VerifyOptions configures bounded loop unrolling for VerifyTranslationWithOptions.
+type VerifyOptions struct {
+	MaxLoopUnroll       int
+	AllowUnrollExceeded bool
 }
 
 // VerifyContract verifies that for all inputs satisfying c.Pre (plus Go type-derived
 // memory axioms), the exported function funcName satisfies c.Post (and never panics
-// if c.CheckPanicFree is true).
+// if c.CheckPanicFree is true). When MaxLoopUnroll > 0 and AllowUnrollExceeded is
+// false (the default), it also proves that UnrollExceeded is unreachable under Pre.
 func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (Result, error) {
 	fn, err := findFunc(pkg, funcName)
 	if err != nil {
@@ -122,6 +132,7 @@ func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (
 		prefix:        "f0_",
 		spBase:        spBaseAddr,
 		depth:         0,
+		maxLoopUnroll: c.MaxLoopUnroll,
 	}
 	out, err := enc.encodeFunc(fn, params, "init_mem", "")
 	if err != nil {
@@ -129,12 +140,13 @@ func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (
 	}
 
 	binding := &FuncBinding{
-		InitMem:      "init_mem",
-		FinalMem:     out.finalMem,
-		Panicked:     out.panicked,
-		paramsByName: make(map[string]paramInput, len(params)),
-		paramsList:   params,
-		results:      out.results,
+		InitMem:        "init_mem",
+		FinalMem:       out.finalMem,
+		Panicked:       out.panicked,
+		UnrollExceeded: out.unrollExceeded,
+		paramsByName:   make(map[string]paramInput, len(params)),
+		paramsList:     params,
+		results:        out.results,
 	}
 	for _, p := range params {
 		if p.Name != "" {
@@ -160,6 +172,13 @@ func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (
 	if len(goals) == 0 {
 		return Result{}, fmt.Errorf("contract specifies neither CheckPanicFree nor Post")
 	}
+
+	if c.AllowUnrollExceeded {
+		fmt.Fprintf(&sb, "(assert (not %s))\n", binding.UnrollExceeded)
+	} else {
+		goals = append(goals, fmt.Sprintf("(not %s)", binding.UnrollExceeded))
+	}
+
 	goal := goals[0]
 	if len(goals) > 1 {
 		goal = "(and " + strings.Join(goals, " ") + ")"
@@ -174,6 +193,12 @@ func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (
 // pre-writebarrier), checking panic reachability, all return values, and caller-visible
 // memory (outside the function's SP stack frame).
 func VerifyTranslation(pkgA, pkgB *ssaexport.PackageExport, funcName string) (Result, error) {
+	return VerifyTranslationWithOptions(pkgA, pkgB, funcName, VerifyOptions{})
+}
+
+// VerifyTranslationWithOptions is like VerifyTranslation, with configurable
+// bounded loop unrolling options.
+func VerifyTranslationWithOptions(pkgA, pkgB *ssaexport.PackageExport, funcName string, opts VerifyOptions) (Result, error) {
 	fnA, err := findFunc(pkgA, funcName)
 	if err != nil {
 		return Result{}, fmt.Errorf("pkgA: %w", err)
@@ -220,6 +245,7 @@ func VerifyTranslation(pkgA, pkgB *ssaexport.PackageExport, funcName string) (Re
 		prefix:        "a_",
 		spBase:        spBaseAddr,
 		depth:         0,
+		maxLoopUnroll: opts.MaxLoopUnroll,
 	}
 	outA, err := encA.encodeFunc(fnA, paramsA, "init_mem", "")
 	if err != nil {
@@ -236,6 +262,7 @@ func VerifyTranslation(pkgA, pkgB *ssaexport.PackageExport, funcName string) (Re
 		prefix:        "b_",
 		spBase:        spBaseAddr,
 		depth:         0,
+		maxLoopUnroll: opts.MaxLoopUnroll,
 	}
 	outB, err := encB.encodeFunc(fnB, paramsB, "init_mem", "")
 	if err != nil {
@@ -251,10 +278,18 @@ func VerifyTranslation(pkgA, pkgB *ssaexport.PackageExport, funcName string) (Re
 	fmt.Fprintf(&sb, "(assert (bvult check_addr %s))\n", bvHex64(spRegionLo))
 
 	// Check if any observable behavior can diverge:
-	// 1. Panic reachability differs, OR
-	// 2. Neither panics AND (any return value differs OR caller-visible memory differs).
+	// 1. UnrollExceeded behavior differs (or either exceeds when !AllowUnrollExceeded), OR
+	// 2. Within unroll bound: panic reachability differs, OR
+	// 3. Within unroll bound and neither panics: any return value or caller-visible memory differs.
 	var diffs []string
-	diffs = append(diffs, fmt.Sprintf("(not (= %s %s))", outA.panicked, outB.panicked))
+	if !opts.AllowUnrollExceeded {
+		diffs = append(diffs, outA.unrollExceeded, outB.unrollExceeded)
+	} else {
+		diffs = append(diffs, fmt.Sprintf("(not (= %s %s))", outA.unrollExceeded, outB.unrollExceeded))
+	}
+
+	withinBound := fmt.Sprintf("(and (not %s) (not %s))", outA.unrollExceeded, outB.unrollExceeded)
+	diffs = append(diffs, fmt.Sprintf("(and %s (not (= %s %s)))", withinBound, outA.panicked, outB.panicked))
 
 	var nonPanicDiffs []string
 	for i := range outA.results {
@@ -262,8 +297,8 @@ func VerifyTranslation(pkgA, pkgB *ssaexport.PackageExport, funcName string) (Re
 	}
 	nonPanicDiffs = append(nonPanicDiffs, fmt.Sprintf("(not (= (select %s check_addr) (select %s check_addr)))", outA.finalMem, outB.finalMem))
 
-	diffs = append(diffs, fmt.Sprintf("(and (not %s) (not %s) (or %s))",
-		outA.panicked, outB.panicked, strings.Join(nonPanicDiffs, " ")))
+	diffs = append(diffs, fmt.Sprintf("(and %s (not %s) (not %s) (or %s))",
+		withinBound, outA.panicked, outB.panicked, strings.Join(nonPanicDiffs, " ")))
 
 	fmt.Fprintf(&sb, "(assert (or %s))\n", strings.Join(diffs, " "))
 	sb.WriteString("(check-sat)\n(get-model)\n")
@@ -445,9 +480,10 @@ type valRep struct {
 }
 
 type funcOut struct {
-	results  []string
-	finalMem string
-	panicked string
+	results        []string
+	finalMem       string
+	panicked       string
+	unrollExceeded string
 }
 
 type funcEncoder struct {
@@ -458,14 +494,16 @@ type funcEncoder struct {
 	globalsByName map[string]ssaexport.GlobalDesc
 	symAddrs      *symAddrTable
 
-	prefix string
-	spBase uint64
-	depth  int
+	prefix        string
+	spBase        uint64
+	depth         int
+	maxLoopUnroll int
 
 	// Per-function stack slot allocation for LocalAddr (before stackalloc).
 	localSlots  map[string]uint64
 	nextSlotOff uint64
 	inlineSeq   int
+	unrollConds []string
 }
 
 func (e *funcEncoder) localSlotAddr(name string, typeID int) uint64 {
@@ -496,6 +534,12 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		return funcOut{}, fmt.Errorf("function %q has no blocks", fn.Name)
 	}
 
+	var err error
+	fn, err = unrollLoops(fn, e.maxLoopUnroll)
+	if err != nil {
+		return funcOut{}, err
+	}
+
 	blocksByID := make(map[int]*ssaexport.BlockDesc, len(fn.Blocks))
 	for i := range fn.Blocks {
 		b := &fn.Blocks[i]
@@ -513,6 +557,7 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 	memSyms := make(map[string]map[uint64]string)
 
 	var panicConds []string
+	e.unrollConds = nil
 	type retSite struct {
 		cond    string
 		results []valRep
@@ -549,8 +594,8 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 	for _, bid := range order {
 		b := blocksByID[bid]
 		switch b.Kind {
-		case "Plain", "If", "First", "Ret", "Exit":
-			// Supported block kinds in v1 smtverify.
+		case "Plain", "If", "First", "Ret", "Exit", "UnrollExceeded":
+			// Supported block kinds.
 		default:
 			return funcOut{}, fmt.Errorf("%s b%d: unsupported block kind %q in v1 smtverify", fn.Name, bid, b.Kind)
 		}
@@ -609,6 +654,8 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		switch b.Kind {
 		case "Exit":
 			panicConds = append(panicConds, reachName)
+		case "UnrollExceeded":
+			e.unrollConds = append(e.unrollConds, reachName)
 		case "Ret":
 			if len(b.Controls) == 0 {
 				if len(fn.Results) > 0 {
@@ -647,11 +694,22 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		fmt.Fprintf(e.sb, "(define-fun %s () Bool (or %s))\n", panicName, strings.Join(panicConds, " "))
 	}
 
+	// Combine unroll-exceeded conditions.
+	unrollName := fmt.Sprintf("%sunroll_exceeded", e.prefix)
+	switch len(e.unrollConds) {
+	case 0:
+		fmt.Fprintf(e.sb, "(define-fun %s () Bool false)\n", unrollName)
+	case 1:
+		fmt.Fprintf(e.sb, "(define-fun %s () Bool %s)\n", unrollName, e.unrollConds[0])
+	default:
+		fmt.Fprintf(e.sb, "(define-fun %s () Bool (or %s))\n", unrollName, strings.Join(e.unrollConds, " "))
+	}
+
 	// Combine return sites (memory and results) via nested ite.
 	finalMemName := fmt.Sprintf("%sfinal_mem", e.prefix)
 	if len(retSites) == 0 {
 		fmt.Fprintf(e.sb, "(define-fun %s () Mem %s)\n", finalMemName, initMem)
-		return funcOut{finalMem: finalMemName, panicked: panicName}, nil
+		return funcOut{finalMem: finalMemName, panicked: panicName, unrollExceeded: unrollName}, nil
 	}
 
 	memExpr := retSites[len(retSites)-1].mem
@@ -685,9 +743,10 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 	}
 
 	return funcOut{
-		results:  resNames,
-		finalMem: finalMemName,
-		panicked: panicName,
+		results:        resNames,
+		finalMem:       finalMemName,
+		panicked:       panicName,
+		unrollExceeded: unrollName,
 	}, nil
 }
 
@@ -1238,9 +1297,9 @@ func (e *funcEncoder) encodeValue(
 		return e.defineVal(v, fmt.Sprintf("(not (= %s %s))", arg(0).expr, arg(1).expr), true, false, 1), "", nil
 
 	case "StaticCall", "StaticLECall":
-		return e.encodeCall(v, false, vals, memSyms)
+		return e.encodeCall(v, false, reach[b.ID], vals, memSyms)
 	case "ClosureCall", "ClosureLECall":
-		return e.encodeCall(v, true, vals, memSyms)
+		return e.encodeCall(v, true, reach[b.ID], vals, memSyms)
 
 	default:
 		return e.encodeBVOp(v, vals)
@@ -1285,6 +1344,13 @@ func (e *funcEncoder) encodePhi(
 		branches = append(branches, phiBranch{cond: cond, val: vals[v.Args[i]]})
 	}
 	if len(branches) == 0 {
+		// Block is statically unreachable (e.g. only entered via First Succs[1]).
+		// Return any encoded arg value so dead-block expressions stay well-typed.
+		for _, aid := range v.Args {
+			if vr, ok := vals[aid]; ok {
+				return vr, "", nil
+			}
+		}
 		return valRep{}, "", fmt.Errorf("Phi v%d in b%d has no reachable predecessors", v.ID, b.ID)
 	}
 
@@ -1356,6 +1422,7 @@ func (e *funcEncoder) encodePhi(
 func (e *funcEncoder) encodeCall(
 	v *ssaexport.ValueDesc,
 	isClosure bool,
+	reachName string,
 	vals map[int]valRep,
 	memSyms map[string]map[uint64]string,
 ) (valRep, string, error) {
@@ -1469,10 +1536,14 @@ func (e *funcEncoder) encodeCall(
 		prefix:        fmt.Sprintf("%sinl%d_", e.prefix, e.inlineSeq),
 		spBase:        e.spBase - spFrameStride*uint64(e.depth+1),
 		depth:         e.depth + 1,
+		maxLoopUnroll: e.maxLoopUnroll,
 	}
 	out, err := sub.encodeFunc(callee, calleeParams, memArg.expr, closureCtx)
 	if err != nil {
 		return valRep{}, "", err
+	}
+	if out.unrollExceeded != "" {
+		e.unrollConds = append(e.unrollConds, fmt.Sprintf("(and %s %s)", reachName, out.unrollExceeded))
 	}
 
 	elems := make([]valRep, 0, len(out.results)+1)
