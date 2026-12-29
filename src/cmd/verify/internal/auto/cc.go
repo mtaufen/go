@@ -576,6 +576,18 @@ func (cc *CCState) explainStep(st pathStep) (kernel.Term, error) {
 			return nil, fmt.Errorf("cc: internal error: congruence edge on non-app nodes %s, %s", nFrom.term, nTo.term)
 		}
 		argFrom := cc.nodes[nFrom.argID]
+		argTo := cc.nodes[nTo.argID]
+		fnFrom := cc.nodes[nFrom.fnID]
+		fnTo := cc.nodes[nTo.fnID]
+		if argFrom.ty == nil || argTo.ty == nil || nFrom.ty == nil || nTo.ty == nil {
+			return nil, fmt.Errorf("cc: missing type information for congruence between %s and %s", nFrom.term, nTo.term)
+		}
+		if TermKey(nFrom.ty) != TermKey(nTo.ty) || TermKey(argFrom.ty) != TermKey(argTo.ty) {
+			return nil, fmt.Errorf("cc: incompatible types for congruence between %s and %s", nFrom.term, nTo.term)
+		}
+		if isDependentPi(fnFrom.ty) || isDependentPi(fnTo.ty) {
+			return nil, fmt.Errorf("cc: dependent function congruence not supported between %s and %s", nFrom.term, nTo.term)
+		}
 		u := argFrom.lvl
 		v := nFrom.lvl
 		alpha := argFrom.ty
@@ -668,3 +680,29 @@ func ProveCC(env *kernel.Env, g CCGoal) (kernel.Term, error) {
 
 	return cc.Explain(g.LHS, g.RHS)
 }
+
+func isDependentPi(ty kernel.Term) bool {
+	pi, ok := ty.(kernel.PiTerm)
+	if !ok {
+		return false
+	}
+	return hasFreeVar(pi.Body, 0)
+}
+
+func hasFreeVar(t kernel.Term, idx int) bool {
+	switch t := t.(type) {
+	case kernel.VarTerm:
+		return t.Index == idx
+	case kernel.AppTerm:
+		return hasFreeVar(t.Fn, idx) || hasFreeVar(t.Arg, idx)
+	case kernel.LamTerm:
+		return hasFreeVar(t.Type, idx) || hasFreeVar(t.Body, idx+1)
+	case kernel.PiTerm:
+		return hasFreeVar(t.Type, idx) || hasFreeVar(t.Body, idx+1)
+	case kernel.LetTerm:
+		return hasFreeVar(t.Type, idx) || hasFreeVar(t.Val, idx) || hasFreeVar(t.Body, idx+1)
+	default:
+		return false
+	}
+}
+
