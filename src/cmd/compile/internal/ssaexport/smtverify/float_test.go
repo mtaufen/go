@@ -9,6 +9,7 @@ import (
 	"math"
 	"testing"
 
+	"cmd/compile/internal/ssaexport"
 	"cmd/compile/internal/ssaexport/smtverify"
 )
 
@@ -156,3 +157,139 @@ func TestFloatAbsAndNegZero(t *testing.T) {
 		requireStatus(t, "FloatStoreLoad_Proved", res, err, smtverify.Proved)
 	})
 }
+
+func TestFloatCopysignNaNNondeterminism(t *testing.T) {
+	if !smtverify.HasZ3() {
+		t.Skip("z3 not installed")
+	}
+
+	// Construct a function returning (Copysign(1.0, x), Copysign(1.0, y)).
+	// For arbitrary NaNs x and y, their sign bits are unspecified, so claiming
+	// Copysign(1.0, x) == Copysign(1.0, y) MUST return Counterexample (not Proved).
+	oneBits := math.Float64bits(1.0)
+	pkg := &ssaexport.PackageExport{
+		SchemaVersion: ssaexport.SchemaVersion,
+		PkgPath:       "test/copysign",
+		Phase:         ssaexport.DefaultPhase,
+		Types: []ssaexport.TypeDesc{
+			{ID: 1, Kind: "float64", Name: "float64", Size: 8, Align: 8},
+			{ID: 2, Kind: "mem", Name: "mem"},
+		},
+		Funcs: []ssaexport.FuncExport{
+			{
+				Name: "test/copysign.TwoCopysign",
+				Params: []ssaexport.ABIParamDesc{
+					{Name: "x", TypeID: 1, Regs: []int{9}},
+					{Name: "y", TypeID: 1, Regs: []int{10}},
+				},
+				Results: []ssaexport.ABIParamDesc{
+					{Name: "~r0", TypeID: 1, Regs: []int{9}},
+					{Name: "~r1", TypeID: 1, Regs: []int{10}},
+				},
+				EntryBlock: 1,
+				Blocks: []ssaexport.BlockDesc{
+					{
+						ID:       1,
+						Kind:     "Ret",
+						Controls: []int{7},
+						Values: []ssaexport.ValueDesc{
+							{ID: 1, Op: "InitMem", TypeID: 2},
+							{ID: 2, Op: "ArgFloatReg", TypeID: 1, AuxInt: 0, Aux: &ssaexport.AuxDesc{Kind: "name_offset", Name: "x"}},
+							{ID: 3, Op: "ArgFloatReg", TypeID: 1, AuxInt: 1, Aux: &ssaexport.AuxDesc{Kind: "name_offset", Name: "y"}},
+							{ID: 4, Op: "Const64F", TypeID: 1, AuxFloatBits: oneBits},
+							{ID: 5, Op: "Copysign", TypeID: 1, Args: []int{4, 2}},
+							{ID: 6, Op: "Copysign", TypeID: 1, Args: []int{4, 3}},
+							{ID: 7, Op: "MakeResult", TypeID: 2, Args: []int{5, 6, 1}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	res, err := smtverify.VerifyContract(pkg, "test/copysign.TwoCopysign", smtverify.Contract{
+		CheckPanicFree: true,
+		Pre: func(fb *smtverify.FuncBinding) string {
+			return fmt.Sprintf("(and (fp.isNaN %s) (fp.isNaN %s))", fb.Param("x"), fb.Param("y"))
+		},
+		Post: func(fb *smtverify.FuncBinding) string {
+			return fmt.Sprintf("(fp.eq %s %s)", fb.Result(0), fb.Result(1))
+		},
+	})
+	requireStatus(t, "Copysign_NaN_Nondeterminism", res, err, smtverify.Counterexample)
+}
+
+func TestFloatUnnamedArgFloatRegBinding(t *testing.T) {
+	if !smtverify.HasZ3() {
+		t.Skip("z3 not installed")
+	}
+
+	// Synthetic ABI test: int param a uses Regs:[0], float param f uses Regs:[9] (X0 on amd64).
+	// An unnamed ArgFloatReg with AuxInt:0 MUST bind to f (0-based float reg 0), NOT to a (int reg 0).
+	pkg := &ssaexport.PackageExport{
+		SchemaVersion: ssaexport.SchemaVersion,
+		PkgPath:       "test/freg",
+		Phase:         ssaexport.DefaultPhase,
+		Types: []ssaexport.TypeDesc{
+			{ID: 1, Kind: "int64", Name: "int64", Size: 8, Align: 8},
+			{ID: 2, Kind: "float64", Name: "float64", Size: 8, Align: 8},
+			{ID: 3, Kind: "mem", Name: "mem"},
+		},
+		Funcs: []ssaexport.FuncExport{
+			{
+				Name: "test/freg.PickFloat",
+				Params: []ssaexport.ABIParamDesc{
+					{Name: "a", TypeID: 1, Regs: []int{0}},
+					{Name: "f", TypeID: 2, Regs: []int{9}},
+				},
+				Results: []ssaexport.ABIParamDesc{
+					{Name: "~r0", TypeID: 2, Regs: []int{9}},
+				},
+				EntryBlock: 1,
+				Blocks: []ssaexport.BlockDesc{
+					{
+						ID:       1,
+						Kind:     "Ret",
+						Controls: []int{3},
+						Values: []ssaexport.ValueDesc{
+							{ID: 1, Op: "InitMem", TypeID: 3},
+							// Unnamed ArgFloatReg with AuxInt=0 (X0): must bind to f, not a.
+							{ID: 2, Op: "ArgFloatReg", TypeID: 2, AuxInt: 0},
+							{ID: 3, Op: "MakeResult", TypeID: 3, Args: []int{2, 1}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	res, err := smtverify.VerifyContract(pkg, "test/freg.PickFloat", smtverify.Contract{
+		CheckPanicFree: true,
+		Pre: func(fb *smtverify.FuncBinding) string {
+			return fmt.Sprintf("(not (fp.isNaN %s))", fb.Param("f"))
+		},
+		Post: func(fb *smtverify.FuncBinding) string {
+			return fmt.Sprintf("(fp.eq %s %s)", fb.Result(0), fb.Param("f"))
+		},
+	})
+	requireStatus(t, "UnnamedArgFloatReg_Proved", res, err, smtverify.Proved)
+
+	// Also verify a real compiled Go function with an integer param + blank float param + named float param.
+	const unnamedSrc = `package fregreal
+func PickSecondFloat(a int64, _ float64, b float64) float64 {
+	return b
+}
+`
+	realPkg := exportSource(t, "fregreal", unnamedSrc, "")
+	res, err = smtverify.VerifyContract(realPkg, "fregreal.PickSecondFloat", smtverify.Contract{
+		CheckPanicFree: true,
+		Pre: func(fb *smtverify.FuncBinding) string {
+			return fmt.Sprintf("(not (fp.isNaN %s))", fb.Param("b"))
+		},
+		Post: func(fb *smtverify.FuncBinding) string {
+			return fmt.Sprintf("(fp.eq %s %s)", fb.Result(0), fb.Param("b"))
+		},
+	})
+	requireStatus(t, "PickSecondFloat_Proved", res, err, smtverify.Proved)
+}
+

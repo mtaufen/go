@@ -578,6 +578,7 @@ func unrollSingleLoop(
 		}
 
 		memo := make(map[int]int)
+		visiting := make(map[int]bool)
 		var valAt func(bid int) int
 		valAt = func(bid int) int {
 			if res, ok := memo[bid]; ok {
@@ -588,10 +589,15 @@ func unrollSingleLoop(
 				memo[bid] = res
 				return res
 			}
+			if !reachSet[bid] || visiting[bid] {
+				return vid
+			}
 			if pid, ok := phiID[bid]; ok {
 				memo[bid] = pid
 				return pid
 			}
+			visiting[bid] = true
+			defer delete(visiting, bid)
 			b := origBlocksByID[bid]
 			if b != nil && len(b.Preds) == 1 {
 				res := valAt(b.Preds[0].BlockID)

@@ -106,9 +106,16 @@ func (e *funcEncoder) encodeFloatOp(v *ssaexport.ValueDesc, vals map[int]valRep)
 	case "Abs":
 		return e.defineFloatVal(v, fmt.Sprintf("(fp.abs %s)", arg(0).expr), 64), "", true, nil
 	case "Copysign":
-		x, y := arg(0).expr, arg(1).expr
-		expr := fmt.Sprintf("((_ to_fp 11 53) (concat ((_ extract 63 63) (fp.to_ieee_bv %s)) ((_ extract 62 0) (fp.to_ieee_bv %s))))", y, x)
-		return e.defineFloatVal(v, expr, 64), "", true, nil
+		x, y := arg(0), arg(1)
+		w := x.width
+		if w != 32 && w != 64 {
+			w = 64
+		}
+		nanSign := fmt.Sprintf("%sv%d_nan_sign", e.prefix, v.ID)
+		fmt.Fprintf(e.sb, "(declare-const %s (_ BitVec 1))\n", nanSign)
+		signExpr := fmt.Sprintf("(ite (fp.isNaN %s) %s ((_ extract %d %d) (fp.to_ieee_bv %s)))", y.expr, nanSign, w-1, w-1, y.expr)
+		expr := fmt.Sprintf("(%s (concat %s ((_ extract %d 0) (fp.to_ieee_bv %s))))", fpToFPPrefix(w), signExpr, w-2, x.expr)
+		return e.defineFloatVal(v, expr, w), "", true, nil
 	case "FMA":
 		return e.defineFloatVal(v, fmt.Sprintf("(fp.fma RNE %s %s %s)", arg(0).expr, arg(1).expr, arg(2).expr), 64), "", true, nil
 	case "Trunc":

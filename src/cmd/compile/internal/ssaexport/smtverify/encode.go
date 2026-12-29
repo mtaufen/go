@@ -357,7 +357,7 @@ func newSymAddrTable() *symAddrTable {
 	}
 }
 
-func (t *symAddrTable) ensureRodataInit(sb *strings.Builder, gd ssaexport.GlobalDesc, addr uint64) error {
+func (t *symAddrTable) ensureRodataInit(sb *strings.Builder, gd ssaexport.GlobalDesc, addr uint64, globalsByName map[string]ssaexport.GlobalDesc) error {
 	if gd.Kind != "rodata" || (gd.DataBase64 == "" && len(gd.Relocs) == 0) || t.rodataEmitted[gd.Name] {
 		return nil
 	}
@@ -374,14 +374,33 @@ func (t *symAddrTable) ensureRodataInit(sb *strings.Builder, gd ssaexport.Global
 		copy(padded, data)
 		data = padded
 	}
+	skipByte := make([]bool, len(data))
 	for _, r := range gd.Relocs {
-		if r.Sym != "" && r.Size == 8 && r.Offset >= 0 && int(r.Offset)+8 <= len(data) {
-			targetAddr := t.addrOf(r.Sym, 0) + uint64(r.Add)
+		if r.Offset < 0 || int(r.Offset) >= len(data) {
+			continue
+		}
+		if r.Type == "R_ADDR" && r.Sym != "" && r.Size == 8 && int(r.Offset)+8 <= len(data) {
+			var rSize int64
+			if rg, ok := globalsByName[r.Sym]; ok {
+				rSize = rg.Size
+			}
+			targetAddr := t.addrOf(r.Sym, rSize) + uint64(r.Add)
 			binary.LittleEndian.PutUint64(data[r.Offset:r.Offset+8], targetAddr)
+			continue
+		}
+		end := int(r.Offset) + int(r.Size)
+		if end > len(data) {
+			end = len(data)
+		}
+		for j := int(r.Offset); j < end; j++ {
+			skipByte[j] = true
 		}
 	}
 	t.rodataEmitted[gd.Name] = true
 	for i, b := range data {
+		if skipByte[i] {
+			continue
+		}
 		fmt.Fprintf(sb, "(assert (= (select init_mem %s) #x%02x))\n", bvHex64(addr+uint64(i)), b)
 	}
 	return nil
@@ -437,20 +456,6 @@ func typeBitWidth(td ssaexport.TypeDesc) (int, bool) {
 			return int(td.Size * 8), true
 		}
 		return 0, false
-	}
-}
-
-func smtSort(td ssaexport.TypeDesc) (string, error) {
-	switch td.Kind {
-	case "bool":
-		return "Bool", nil
-	case "mem":
-		return "Mem", nil
-	default:
-		if w, ok := typeBitWidth(td); ok {
-			return fmt.Sprintf("(_ BitVec %d)", w), nil
-		}
-		return "", fmt.Errorf("unsupported SMT sort for type %q (kind=%s, size=%d)", td.Name, td.Kind, td.Size)
 	}
 }
 
@@ -544,6 +549,12 @@ type funcOut struct {
 	unrollExceeded string
 }
 
+type localSlotKey struct {
+	class  string
+	name   string
+	offset int64
+}
+
 type funcEncoder struct {
 	sb            *strings.Builder
 	pkg           *ssaexport.PackageExport
@@ -558,18 +569,20 @@ type funcEncoder struct {
 	maxLoopUnroll int
 
 	// Per-function stack slot allocation for LocalAddr (before stackalloc).
-	localSlots  map[string]uint64
+	// Starts at e.spBase + 0x10000 so it never collides with positive SP + Offset stack slots.
+	localSlots  map[localSlotKey]uint64
 	nextSlotOff uint64
 	inlineSeq   int
 	unrollConds []string
 }
 
-func (e *funcEncoder) localSlotAddr(name string, typeID int) uint64 {
+func (e *funcEncoder) localSlotAddr(class, name string, offset int64, typeID int) uint64 {
 	if e.localSlots == nil {
-		e.localSlots = make(map[string]uint64)
-		e.nextSlotOff = 0x100
+		e.localSlots = make(map[localSlotKey]uint64)
+		e.nextSlotOff = 0x10000
 	}
-	if addr, ok := e.localSlots[name]; ok {
+	key := localSlotKey{class: class, name: name, offset: offset}
+	if addr, ok := e.localSlots[key]; ok {
 		return addr
 	}
 	size := uint64(16)
@@ -583,7 +596,7 @@ func (e *funcEncoder) localSlotAddr(name string, typeID int) uint64 {
 	}
 	addr := e.spBase + e.nextSlotOff
 	e.nextSlotOff += size
-	e.localSlots[name] = addr
+	e.localSlots[key] = addr
 	return addr
 }
 
@@ -794,31 +807,68 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 }
 
 func (e *funcEncoder) assembleRetResults(fn *ssaexport.FuncExport, bid int, regRes []valRep, retMem string) ([]valRep, error) {
-	if len(fn.Results) == 0 || len(regRes) == len(fn.Results) {
+	if len(fn.Results) == 0 {
 		return regRes, nil
 	}
+	allSingleReg := true
+	anyHasReg := false
+	for _, r := range fn.Results {
+		if len(r.Regs) > 0 {
+			anyHasReg = true
+		}
+		if len(r.Regs) != 1 {
+			allSingleReg = false
+		}
+	}
+	// Fast-path only when every result occupies exactly one register (or in synthetic
+	// unit tests where Regs are unpopulated and MakeResult provides all results).
+	if (allSingleReg || !anyHasReg) && len(regRes) == len(fn.Results) {
+		return regRes, nil
+	}
+
 	out := make([]valRep, 0, len(fn.Results))
 	regIdx := 0
 	for i, r := range fn.Results {
 		if len(r.Regs) > 0 {
-			if regIdx >= len(regRes) {
-				return nil, fmt.Errorf("%s b%d: missing register result %d (%q) in MakeResult", fn.Name, bid, i, r.Name)
+			if len(r.Regs) == 1 {
+				if regIdx >= len(regRes) {
+					return nil, fmt.Errorf("%s b%d: missing register result %d (%q) in MakeResult", fn.Name, bid, i, r.Name)
+				}
+				out = append(out, regRes[regIdx])
+				regIdx++
+			} else if regIdx < len(regRes) && regRes[regIdx].isSlice {
+				s := regRes[regIdx]
+				out = append(out,
+					valRep{expr: s.slicePtr, width: 64},
+					valRep{expr: s.sliceLen, width: 64},
+					valRep{expr: s.sliceCap, width: 64},
+				)
+				regIdx++
+			} else if regIdx+len(r.Regs) <= len(regRes) {
+				out = append(out, regRes[regIdx:regIdx+len(r.Regs)]...)
+				regIdx += len(r.Regs)
+			} else {
+				return nil, fmt.Errorf("%s b%d: insufficient MakeResult entries for multi-reg result %d (%q, regs=%d)", fn.Name, bid, i, r.Name, len(r.Regs))
 			}
-			out = append(out, regRes[regIdx])
-			regIdx++
 			continue
 		}
+
+		// Stack-allocated PPARAMOUT result.
 		var slotAddr uint64
 		if r.Name != "" {
-			if addr, ok := e.localSlots[r.Name]; ok {
+			if addr, ok := e.localSlots[localSlotKey{class: "PPARAMOUT", name: r.Name, offset: r.Offset}]; ok {
 				slotAddr = addr
+			} else if r.Offset != 0 {
+				if addr, ok := e.localSlots[localSlotKey{class: "PPARAMOUT", name: r.Name, offset: 0}]; ok {
+					slotAddr = addr
+				}
 			}
 		}
 		if slotAddr == 0 {
-			if r.Offset > 0 {
+			if r.Offset >= 0 {
 				slotAddr = e.spBase + uint64(r.Offset)
 			} else {
-				return nil, fmt.Errorf("%s b%d: unsupported stack-returned results (result %d %q has no LocalAddr slot or positive offset)", fn.Name, bid, i, r.Name)
+				return nil, fmt.Errorf("%s b%d: unsupported stack-returned results (result %d %q has negative offset %d)", fn.Name, bid, i, r.Name, r.Offset)
 			}
 		}
 		vr, err := e.loadStackResult(retMem, slotAddr, r.TypeID, fmt.Sprintf("%sb%d_sret%d", e.prefix, bid, i))
@@ -826,6 +876,9 @@ func (e *funcEncoder) assembleRetResults(fn *ssaexport.FuncExport, bid int, regR
 			return nil, fmt.Errorf("%s b%d: unsupported stack-returned results: %w", fn.Name, bid, err)
 		}
 		out = append(out, vr)
+	}
+	if regIdx != len(regRes) {
+		return nil, fmt.Errorf("%s b%d: MakeResult count mismatch (consumed %d of %d register results)", fn.Name, bid, regIdx, len(regRes))
 	}
 	return out, nil
 }
@@ -948,9 +1001,9 @@ func (e *funcEncoder) bindParam(v *ssaexport.ValueDesc, params []paramInput) (va
 		}
 	}
 
-	// Match by parameter name first.
+	// Match by parameter name first (excluding blank "_" parameters).
 	var matched *paramInput
-	if name != "" {
+	if name != "" && name != "_" {
 		for i := range params {
 			if params[i].Name == name {
 				matched = &params[i]
@@ -959,9 +1012,29 @@ func (e *funcEncoder) bindParam(v *ssaexport.ValueDesc, params []paramInput) (va
 		}
 	}
 	// Fallback: match by ABI register index for ArgIntReg/ArgFloatReg.
-	if matched == nil && (v.Op == "ArgIntReg" || v.Op == "ArgFloatReg") {
+	// ArgFloatReg.AuxInt is 0-based among float registers (X0, X1, ...), whereas
+	// ABIParamDesc.Regs stores raw abi.RegIndex (where float regs follow int regs).
+	if matched == nil && v.Op == "ArgFloatReg" {
+		regIdx := int(v.AuxInt)
+		floatRegCursor := 0
+		for i := range params {
+			if !isFloatTypeKind(params[i].Kind) || len(params[i].Regs) == 0 {
+				continue
+			}
+			if regIdx >= floatRegCursor && regIdx < floatRegCursor+len(params[i].Regs) {
+				matched = &params[i]
+				subOff = int64((regIdx - floatRegCursor) * 8)
+				break
+			}
+			floatRegCursor += len(params[i].Regs)
+		}
+	}
+	if matched == nil && v.Op == "ArgIntReg" {
 		regIdx := int(v.AuxInt)
 		for i := range params {
+			if isFloatTypeKind(params[i].Kind) {
+				continue
+			}
 			for ri, r := range params[i].Regs {
 				if r == regIdx {
 					matched = &params[i]
@@ -1123,14 +1196,14 @@ func (e *funcEncoder) encodeValue(
 			}
 			addr := e.symAddrs.addrOf(v.Aux.Sym, gsize)
 			if hasGlobal {
-				if err := e.symAddrs.ensureRodataInit(e.sb, gd, addr); err != nil {
+				if err := e.symAddrs.ensureRodataInit(e.sb, gd, addr, e.globalsByName); err != nil {
 					return valRep{}, "", err
 				}
 			}
 			return valRep{expr: bvHex64(addr), width: 64, symName: v.Aux.Sym, constAddr: addr, hasConst: true}, "", nil
 		}
 		if v.Aux != nil && v.Aux.Kind == "ir_name" {
-			addr := e.localSlotAddr(v.Aux.Name, v.Aux.TypeID)
+			addr := e.localSlotAddr(v.Aux.Class, v.Aux.Name, v.Aux.Offset, v.Aux.TypeID)
 			return valRep{expr: bvHex64(addr), width: 64, constAddr: addr, hasConst: true}, "", nil
 		}
 		return valRep{}, "", fmt.Errorf("unsupported Addr aux %+v", v.Aux)
@@ -1139,7 +1212,7 @@ func (e *funcEncoder) encodeValue(
 		if v.Aux == nil || v.Aux.Kind != "ir_name" {
 			return valRep{}, "", fmt.Errorf("LocalAddr missing ir_name aux")
 		}
-		addr := e.localSlotAddr(v.Aux.Name, v.Aux.TypeID)
+		addr := e.localSlotAddr(v.Aux.Class, v.Aux.Name, v.Aux.Offset, v.Aux.TypeID)
 		return valRep{expr: bvHex64(addr), width: 64, constAddr: addr, hasConst: true}, "", nil
 
 	case "OffPtr":
@@ -1281,7 +1354,11 @@ func (e *funcEncoder) encodeValue(
 			if w != 32 && w != 64 {
 				return valRep{}, "", fmt.Errorf("unsupported float Store width %d", w)
 			}
-			out = e.defineVal(v, fmt.Sprintf("(store%d %s %s (fp.to_ieee_bv %s))", w, mem.expr, ptr.expr, val.expr), false, true, 0)
+			nanBV := fmt.Sprintf("%sv%d_nan_bv", e.prefix, v.ID)
+			fmt.Fprintf(e.sb, "(declare-const %s (_ BitVec %d))\n", nanBV, w)
+			fmt.Fprintf(e.sb, "(assert (fp.isNaN (%s %s)))\n", fpToFPPrefix(w), nanBV)
+			bvExpr := fmt.Sprintf("(ite (fp.isNaN %s) %s (fp.to_ieee_bv %s))", val.expr, nanBV, val.expr)
+			out = e.defineVal(v, fmt.Sprintf("(store%d %s %s %s)", w, mem.expr, ptr.expr, bvExpr), false, true, 0)
 			if ptr.hasConst {
 				nm := cloneSymMap(memSyms[mem.expr])
 				if nm != nil {
@@ -1677,6 +1754,12 @@ func (e *funcEncoder) encodeCall(
 		calleeParams[i] = pi
 	}
 
+	for _, cr := range callee.Results {
+		if len(cr.Regs) == 0 {
+			return valRep{}, "", fmt.Errorf("cannot inline call to %q: callee has stack-returned result %q", calleeName, cr.Name)
+		}
+	}
+
 	e.inlineSeq++
 	sub := &funcEncoder{
 		sb:            e.sb,
@@ -1860,6 +1943,7 @@ func (e *funcEncoder) encodeBitIntrinsic(v *ssaexport.ValueDesc, vals map[int]va
 	}
 
 	switch v.Op {
+	// Go's genericOps.go precondition guarantees carry / borrow ∈ {0, 1}.
 	case "Add64carry", "Add32carry":
 		w := 64
 		if v.Op == "Add32carry" {
