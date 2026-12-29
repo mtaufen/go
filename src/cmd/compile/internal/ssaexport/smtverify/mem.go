@@ -40,10 +40,20 @@ func bvHex(width int, v uint64) string {
 	}
 }
 
-// smtPrelude emits byte-addressed little-endian memory load/store helpers.
+// smtPrelude emits byte-addressed little-endian memory load/store helpers for QF_ABV.
 func smtPrelude() string {
-	return `(set-logic QF_ABV)
-(define-sort Mem () (Array (_ BitVec 64) (_ BitVec 8)))
+	return smtPreludeFor(false)
+}
+
+// smtPreludeFor emits the SMT-LIB2 logic header and byte-addressed little-endian
+// memory load/store helpers, selecting ALL when floating-point values are used
+// and QF_ABV otherwise.
+func smtPreludeFor(useFP bool) string {
+	logic := "QF_ABV"
+	if useFP {
+		logic = "ALL"
+	}
+	return "(set-logic " + logic + ")\n" + `(define-sort Mem () (Array (_ BitVec 64) (_ BitVec 8)))
 
 (define-fun load8 ((m Mem) (a (_ BitVec 64))) (_ BitVec 8)
   (select m a))

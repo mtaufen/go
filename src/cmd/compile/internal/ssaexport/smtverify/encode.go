@@ -112,7 +112,7 @@ func VerifyContract(pkg *ssaexport.PackageExport, funcName string, c Contract) (
 	globalsByName := indexGlobals(pkg)
 
 	var sb strings.Builder
-	sb.WriteString(smtPrelude())
+	sb.WriteString(smtPreludeFor(pkgUsesFloats(pkg)))
 	sb.WriteString("(declare-const init_mem Mem)\n")
 
 	params, err := declareParams(&sb, typesByID, fn, "p_")
@@ -211,7 +211,7 @@ func VerifyTranslationWithOptions(pkgA, pkgB *ssaexport.PackageExport, funcName 
 	typesB := indexTypes(pkgB)
 
 	var sb strings.Builder
-	sb.WriteString(smtPrelude())
+	sb.WriteString(smtPreludeFor(pkgUsesFloats(pkgA) || pkgUsesFloats(pkgB)))
 	sb.WriteString("(declare-const init_mem Mem)\n")
 
 	paramsA, err := declareParams(&sb, typesA, fnA, "p_")
@@ -449,6 +449,14 @@ func declareParams(sb *strings.Builder, typesByID map[int]ssaexport.TypeDesc, fn
 			pi.Width = 1
 			pi.Expr = stem
 			fmt.Fprintf(sb, "(declare-const %s Bool)\n", pi.Expr)
+		case "float32":
+			pi.Width = 32
+			pi.Expr = stem
+			fmt.Fprintf(sb, "(declare-const %s Float32)\n", pi.Expr)
+		case "float64":
+			pi.Width = 64
+			pi.Expr = stem
+			fmt.Fprintf(sb, "(declare-const %s Float64)\n", pi.Expr)
 		default:
 			w, ok := typeBitWidth(td)
 			if !ok {
@@ -464,9 +472,10 @@ func declareParams(sb *strings.Builder, typesByID map[int]ssaexport.TypeDesc, fn
 }
 
 type valRep struct {
-	expr       string   // SMT expression for scalar, bool, ptr, mem
+	expr       string   // SMT expression for scalar, bool, float, ptr, mem
 	isBool     bool
 	isMem      bool
+	isFloat    bool
 	width      int
 	isSlice    bool
 	slicePtr   string
@@ -477,6 +486,21 @@ type valRep struct {
 	symName    string   // if known static symbol address (for closure/call resolution)
 	constAddr  uint64   // if known constant stack/global address
 	hasConst   bool
+}
+
+func (r valRep) smtSort() string {
+	switch {
+	case r.isMem:
+		return "Mem"
+	case r.isBool:
+		return "Bool"
+	case r.isFloat:
+		return fpSort(r.width)
+	case r.width > 0:
+		return fmt.Sprintf("(_ BitVec %d)", r.width)
+	default:
+		return "(_ BitVec 64)"
+	}
 }
 
 type funcOut struct {
@@ -727,18 +751,7 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 			resExpr = fmt.Sprintf("(ite %s %s %s)", retSites[i].cond, retSites[i].results[ri].expr, resExpr)
 		}
 		sample := retSites[0].results[ri]
-		var sortStr string
-		switch {
-		case sample.isBool:
-			sortStr = "Bool"
-		case sample.isMem:
-			sortStr = "Mem"
-		case sample.width > 0:
-			sortStr = fmt.Sprintf("(_ BitVec %d)", sample.width)
-		default:
-			sortStr = "(_ BitVec 64)"
-		}
-		fmt.Fprintf(e.sb, "(define-fun %s () %s %s)\n", resName, sortStr, resExpr)
+		fmt.Fprintf(e.sb, "(define-fun %s () %s %s)\n", resName, sample.smtSort(), resExpr)
 		resNames[ri] = resName
 	}
 
@@ -908,6 +921,10 @@ func (e *funcEncoder) bindParam(v *ssaexport.ValueDesc, params []paramInput) (va
 		}
 	case "bool":
 		return valRep{expr: matched.Expr, isBool: true, width: 1}, nil
+	case "float32":
+		return valRep{expr: matched.Expr, isFloat: true, width: 32}, nil
+	case "float64":
+		return valRep{expr: matched.Expr, isFloat: true, width: 64}, nil
 	default:
 		return valRep{expr: matched.Expr, width: matched.Width}, nil
 	}
@@ -929,6 +946,12 @@ func (e *funcEncoder) defineNamed(name, expr string, isBool, isMem bool, width i
 
 func (e *funcEncoder) defineVal(v *ssaexport.ValueDesc, expr string, isBool, isMem bool, width int) valRep {
 	return e.defineNamed(fmt.Sprintf("%sv%d", e.prefix, v.ID), expr, isBool, isMem, width)
+}
+
+func (e *funcEncoder) defineFloatVal(v *ssaexport.ValueDesc, expr string, width int) valRep {
+	name := fmt.Sprintf("%sv%d", e.prefix, v.ID)
+	fmt.Fprintf(e.sb, "(define-fun %s () %s %s)\n", name, fpSort(width), expr)
+	return valRep{expr: name, isFloat: true, width: width}
 }
 
 func cloneSymMap(m map[uint64]string) map[uint64]string {
@@ -1107,6 +1130,14 @@ func (e *funcEncoder) encodeValue(
 			vr := e.defineVal(v, fmt.Sprintf("(loadBool %s %s)", mem.expr, ptr.expr), true, false, 1)
 			return vr, "", nil
 		}
+		if td.Kind == "float32" {
+			vr := e.defineFloatVal(v, fmt.Sprintf("((_ to_fp 8 24) (load32 %s %s))", mem.expr, ptr.expr), 32)
+			return vr, "", nil
+		}
+		if td.Kind == "float64" {
+			vr := e.defineFloatVal(v, fmt.Sprintf("((_ to_fp 11 53) (load64 %s %s))", mem.expr, ptr.expr), 64)
+			return vr, "", nil
+		}
 		w, ok := typeBitWidth(td)
 		if !ok {
 			return valRep{}, "", fmt.Errorf("unsupported Load type %q (kind=%s, size=%d)", td.Name, td.Kind, td.Size)
@@ -1142,6 +1173,21 @@ func (e *funcEncoder) encodeValue(
 		}
 		if val.isBool {
 			out = e.defineVal(v, fmt.Sprintf("(storeBool %s %s %s)", mem.expr, ptr.expr, val.expr), false, true, 0)
+			if ptr.hasConst {
+				nm := cloneSymMap(memSyms[mem.expr])
+				if nm != nil {
+					delete(nm, ptr.constAddr)
+					memSyms[out.expr] = nm
+				}
+			}
+			return out, "", nil
+		}
+		if val.isFloat {
+			w := val.width
+			if w != 32 && w != 64 {
+				return valRep{}, "", fmt.Errorf("unsupported float Store width %d", w)
+			}
+			out = e.defineVal(v, fmt.Sprintf("(store%d %s %s (fp.to_ieee_bv %s))", w, mem.expr, ptr.expr, val.expr), false, true, 0)
 			if ptr.hasConst {
 				nm := cloneSymMap(memSyms[mem.expr])
 				if nm != nil {
@@ -1279,7 +1325,11 @@ func (e *funcEncoder) encodeValue(
 	case "CondSelect":
 		// Go Generic SSA: CondSelect(x, y, cond) => cond ? x : y.
 		tVal, fVal, c := arg(0), arg(1), arg(2)
-		return e.defineVal(v, fmt.Sprintf("(ite %s %s %s)", c.expr, tVal.expr, fVal.expr), tVal.isBool, tVal.isMem, tVal.width), "", nil
+		iteExpr := fmt.Sprintf("(ite %s %s %s)", c.expr, tVal.expr, fVal.expr)
+		if tVal.isFloat {
+			return e.defineFloatVal(v, iteExpr, tVal.width), "", nil
+		}
+		return e.defineVal(v, iteExpr, tVal.isBool, tVal.isMem, tVal.width), "", nil
 
 	case "PanicBounds", "PanicExtend":
 		memArg := arg(len(v.Args) - 1)
@@ -1302,6 +1352,9 @@ func (e *funcEncoder) encodeValue(
 		return e.encodeCall(v, true, reach[b.ID], vals, memSyms)
 
 	default:
+		if vr, pCond, ok, err := e.encodeFloatOp(v, vals); ok {
+			return vr, pCond, err
+		}
 		return e.encodeBVOp(v, vals)
 	}
 }
@@ -1375,7 +1428,12 @@ func (e *funcEncoder) encodePhi(
 	for i := len(branches) - 2; i >= 0; i-- {
 		expr = fmt.Sprintf("(ite %s %s %s)", branches[i].cond, branches[i].val.expr, expr)
 	}
-	out := e.defineVal(v, expr, sample.isBool, sample.isMem, sample.width)
+	var out valRep
+	if sample.isFloat {
+		out = e.defineFloatVal(v, expr, sample.width)
+	} else {
+		out = e.defineVal(v, expr, sample.isBool, sample.isMem, sample.width)
+	}
 
 	// Propagate symName for non-mem Phi only if all reachable branches agree on the exact same symName.
 	if !sample.isMem && sample.symName != "" {
@@ -1548,16 +1606,17 @@ func (e *funcEncoder) encodeCall(
 
 	elems := make([]valRep, 0, len(out.results)+1)
 	for i, r := range out.results {
-		var isBool bool
+		var isBool, isFloat bool
 		w := 64
 		if i < len(callee.Results) {
 			rt := e.typesByID[callee.Results[i].TypeID]
 			isBool = rt.Kind == "bool"
+			isFloat = isFloatTypeKind(rt.Kind)
 			if tw, ok := typeBitWidth(rt); ok {
 				w = tw
 			}
 		}
-		elems = append(elems, valRep{expr: r, isBool: isBool, width: w})
+		elems = append(elems, valRep{expr: r, isBool: isBool, isFloat: isFloat, width: w})
 	}
 	elems = append(elems, valRep{expr: out.finalMem, isMem: true})
 	return valRep{isTuple: true, tupleElems: elems}, out.panicked, nil
