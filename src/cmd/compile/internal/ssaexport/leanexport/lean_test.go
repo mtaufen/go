@@ -109,6 +109,7 @@ func TestLeanProofs(t *testing.T) {
 	expectedTheorems := []string{
 		"Proofs.clamp_spec",
 		"Proofs.sumSlice_spec",
+		"Proofs.binarySearch_spec",
 	}
 	allowedAxioms := map[string]bool{
 		"propext":          true,
