@@ -656,6 +656,12 @@ func mapOp(v ssaexport.ValueDesc, valByID map[int]ssaexport.ValueDesc, typesByID
 		return ".varLive", nil
 	case "KeepAlive":
 		return ".keepAlive", nil
+	case "Convert":
+		return ".convert", nil
+	case "InlMark":
+		return ".inlMark", nil
+	case "PanicBounds", "PanicExtend":
+		return ".panicBounds", nil
 	default:
 		if opts.StrictOps {
 			return "", fmt.Errorf("unsupported op %q", v.Op)

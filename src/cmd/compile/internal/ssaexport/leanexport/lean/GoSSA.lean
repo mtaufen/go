@@ -137,6 +137,9 @@ inductive Op where
   | varDef
   | varLive
   | keepAlive
+  | convert
+  | inlMark
+  | panicBounds
   | unsupported (name : String)
   deriving Repr
 
@@ -385,6 +388,9 @@ def evalOp (inp : Inputs) (op : Op) (args : List Val) : StepVal :=
   | .varDef => match args with | [.mem m] => .ok (.mem m) | _ => .stuck "varDef"
   | .varLive => match args with | [.mem m] => .ok (.mem m) | _ => .stuck "varLive"
   | .keepAlive => match args with | [_, .mem m] => .ok (.mem m) | _ => .stuck "keepAlive"
+  | .convert => match args with | [v, _] => .ok v | _ => .stuck "convert"
+  | .inlMark => .ok .unit
+  | .panicBounds => .panic
   | .unsupported name => .stuck ("unsupported op: " ++ name)
 
 /-- Evaluate all Phi nodes simultaneously from the incoming environment. -/
@@ -476,6 +482,15 @@ def execFromEntry (fn : Func) (inp : Inputs) (fuel : Nat) : Outcome :=
     Env.set env k v x = env x := by
   simp [Env.set, h]
 
+@[simp] theorem collectPhis_nil (prev : Option Nat) (env : Env) :
+    collectPhis prev env [] = some [] := rfl
+
+@[simp] theorem applyUpdates_nil (env : Env) :
+    applyUpdates env [] = env := rfl
+
+@[simp] theorem applyUpdates_cons (env : Env) (k : Nat) (v : Val) (rest : List (Nat × Val)) :
+    applyUpdates env ((k, v) :: rest) = applyUpdates (Env.set env k v) rest := rfl
+
 @[simp] theorem evalPhis_nil (prev : Option Nat) (env : Env) :
     evalPhis prev env [] = some env := rfl
 
@@ -488,6 +503,46 @@ def execFromEntry (fn : Func) (inp : Inputs) (fuel : Nat) : Outcome :=
       | .ok v => evalInstrs inp (Env.set env i.id v) is
       | .panic => .panic
       | .stuck msg => .stuck msg := rfl
+
+theorem exec_plain_step {fn : Func} {inp : Inputs} {fuel bid next : Nat}
+    {prev : Option Nat} {env env1 env2 : Env} {blk : Block}
+    (hblk : findBlock fn bid = some blk)
+    (hphis : evalPhis prev env blk.phis = some env1)
+    (hinstrs : evalInstrs inp env1 blk.instrs = .ok env2)
+    (hterm : blk.term = .plain next) :
+    exec fn inp (fuel + 1) bid prev env = exec fn inp fuel next (some bid) env2 := by
+  simp [exec, hblk, hphis, hinstrs, hterm]
+
+theorem exec_if_true_step {fn : Func} {inp : Inputs} {fuel bid cond tB fB : Nat}
+    {prev : Option Nat} {env env1 env2 : Env} {blk : Block}
+    (hblk : findBlock fn bid = some blk)
+    (hphis : evalPhis prev env blk.phis = some env1)
+    (hinstrs : evalInstrs inp env1 blk.instrs = .ok env2)
+    (hterm : blk.term = .if_ cond tB fB)
+    (hcond : env2 cond = .bool true) :
+    exec fn inp (fuel + 1) bid prev env = exec fn inp fuel tB (some bid) env2 := by
+  simp [exec, hblk, hphis, hinstrs, hterm, hcond]
+
+theorem exec_if_false_step {fn : Func} {inp : Inputs} {fuel bid cond tB fB : Nat}
+    {prev : Option Nat} {env env1 env2 : Env} {blk : Block}
+    (hblk : findBlock fn bid = some blk)
+    (hphis : evalPhis prev env blk.phis = some env1)
+    (hinstrs : evalInstrs inp env1 blk.instrs = .ok env2)
+    (hterm : blk.term = .if_ cond tB fB)
+    (hcond : env2 cond = .bool false) :
+    exec fn inp (fuel + 1) bid prev env = exec fn inp fuel fB (some bid) env2 := by
+  simp [exec, hblk, hphis, hinstrs, hterm, hcond]
+
+theorem exec_ret_tuple_step {fn : Func} {inp : Inputs} {fuel bid ctrl : Nat}
+    {prev : Option Nat} {env env1 env2 : Env} {blk : Block}
+    {vs : List Val} {m : Mem}
+    (hblk : findBlock fn bid = some blk)
+    (hphis : evalPhis prev env blk.phis = some env1)
+    (hinstrs : evalInstrs inp env1 blk.instrs = .ok env2)
+    (hterm : blk.term = .ret ctrl)
+    (hctrl : env2 ctrl = .tuple (vs ++ [.mem m])) :
+    exec fn inp (fuel + 1) bid prev env = .returned vs m := by
+  simp [exec, hblk, hphis, hinstrs, hterm, hctrl]
 
 theorem exec_fuel_mono {fn : Func} {inp : Inputs} {f1 f2 : Nat} {bid : Nat}
     {prev : Option Nat} {env : Env} {res : Outcome}
