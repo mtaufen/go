@@ -5,6 +5,8 @@
 package smtverify
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"strings"
 
@@ -340,17 +342,49 @@ func indexGlobals(pkg *ssaexport.PackageExport) map[string]ssaexport.GlobalDesc 
 }
 
 type symAddrTable struct {
-	addrs    map[string]uint64
-	byAddr   map[uint64]string
-	nextAddr uint64
+	addrs         map[string]uint64
+	byAddr        map[uint64]string
+	rodataEmitted map[string]bool
+	nextAddr      uint64
 }
 
 func newSymAddrTable() *symAddrTable {
 	return &symAddrTable{
-		addrs:    make(map[string]uint64),
-		byAddr:   make(map[uint64]string),
-		nextAddr: sbBaseAddr,
+		addrs:         make(map[string]uint64),
+		byAddr:        make(map[uint64]string),
+		rodataEmitted: make(map[string]bool),
+		nextAddr:      sbBaseAddr,
 	}
+}
+
+func (t *symAddrTable) ensureRodataInit(sb *strings.Builder, gd ssaexport.GlobalDesc, addr uint64) error {
+	if gd.Kind != "rodata" || (gd.DataBase64 == "" && len(gd.Relocs) == 0) || t.rodataEmitted[gd.Name] {
+		return nil
+	}
+	var data []byte
+	if gd.DataBase64 != "" {
+		var err error
+		data, err = base64.StdEncoding.DecodeString(gd.DataBase64)
+		if err != nil {
+			return fmt.Errorf("decode rodata %q: %w", gd.Name, err)
+		}
+	}
+	if int(gd.Size) > len(data) {
+		padded := make([]byte, gd.Size)
+		copy(padded, data)
+		data = padded
+	}
+	for _, r := range gd.Relocs {
+		if r.Sym != "" && r.Size == 8 && r.Offset >= 0 && int(r.Offset)+8 <= len(data) {
+			targetAddr := t.addrOf(r.Sym, 0) + uint64(r.Add)
+			binary.LittleEndian.PutUint64(data[r.Offset:r.Offset+8], targetAddr)
+		}
+	}
+	t.rodataEmitted[gd.Name] = true
+	for i, b := range data {
+		fmt.Fprintf(sb, "(assert (= (select init_mem %s) #x%02x))\n", bvHex64(addr+uint64(i)), b)
+	}
+	return nil
 }
 
 func (t *symAddrTable) addrOf(sym string, size int64) uint64 {
@@ -1055,7 +1089,7 @@ func (e *funcEncoder) encodeValue(
 		vr, err := e.bindParam(v, params)
 		return vr, "", err
 
-	case "Copy":
+	case "Copy", "Convert":
 		return arg(0), "", nil
 
 	case "VarDef", "VarLive", "KeepAlive", "InlMark", "Empty":
@@ -1083,10 +1117,16 @@ func (e *funcEncoder) encodeValue(
 	case "Addr":
 		if v.Aux != nil && v.Aux.Kind == "lsym" {
 			var gsize int64
-			if gd, ok := e.globalsByName[v.Aux.Sym]; ok {
+			gd, hasGlobal := e.globalsByName[v.Aux.Sym]
+			if hasGlobal {
 				gsize = gd.Size
 			}
 			addr := e.symAddrs.addrOf(v.Aux.Sym, gsize)
+			if hasGlobal {
+				if err := e.symAddrs.ensureRodataInit(e.sb, gd, addr); err != nil {
+					return valRep{}, "", err
+				}
+			}
 			return valRep{expr: bvHex64(addr), width: 64, symName: v.Aux.Sym, constAddr: addr, hasConst: true}, "", nil
 		}
 		if v.Aux != nil && v.Aux.Kind == "ir_name" {
@@ -1803,7 +1843,150 @@ func (e *funcEncoder) encodeBVOp(v *ssaexport.ValueDesc, vals map[int]valRep) (v
 		return e.defineVal(v, expr, true, false, 1), "", nil
 	}
 
+	if vr, pCond, ok, err := e.encodeBitIntrinsic(v, vals); ok {
+		return vr, pCond, err
+	}
+
 	return valRep{}, "", fmt.Errorf("unsupported Generic SSA op %q in v1 smtverify", v.Op)
+}
+
+func (e *funcEncoder) encodeBitIntrinsic(v *ssaexport.ValueDesc, vals map[int]valRep) (valRep, string, bool, error) {
+	arg := func(i int) valRep { return vals[v.Args[i]] }
+	resWidth := func(def int) int {
+		if w, ok := typeBitWidth(e.typesByID[v.TypeID]); ok && w > 0 {
+			return w
+		}
+		return def
+	}
+
+	switch v.Op {
+	case "Add64carry", "Add32carry":
+		w := 64
+		if v.Op == "Add32carry" {
+			w = 32
+		}
+		x, y, c := arg(0).expr, arg(1).expr, arg(2).expr
+		sName := fmt.Sprintf("%sv%d_s", e.prefix, v.ID)
+		fmt.Fprintf(e.sb, "(define-fun %s () (_ BitVec %d) (bvadd (bvadd ((_ zero_extend 1) %s) ((_ zero_extend 1) %s)) ((_ zero_extend 1) %s)))\n",
+			sName, w+1, x, y, c)
+		sum := e.defineNamed(fmt.Sprintf("%sv%d_sum", e.prefix, v.ID), fmt.Sprintf("((_ extract %d 0) %s)", w-1, sName), false, false, w)
+		carry := e.defineNamed(fmt.Sprintf("%sv%d_carry", e.prefix, v.ID), fmt.Sprintf("((_ zero_extend %d) ((_ extract %d %d) %s))", w-1, w, w, sName), false, false, w)
+		return valRep{isTuple: true, tupleElems: []valRep{sum, carry}}, "", true, nil
+
+	case "Sub64borrow", "Sub32borrow":
+		w := 64
+		if v.Op == "Sub32borrow" {
+			w = 32
+		}
+		x, y, b := arg(0).expr, arg(1).expr, arg(2).expr
+		dName := fmt.Sprintf("%sv%d_d", e.prefix, v.ID)
+		fmt.Fprintf(e.sb, "(define-fun %s () (_ BitVec %d) (bvsub (bvsub ((_ zero_extend 1) %s) ((_ zero_extend 1) %s)) ((_ zero_extend 1) %s)))\n",
+			dName, w+1, x, y, b)
+		diff := e.defineNamed(fmt.Sprintf("%sv%d_diff", e.prefix, v.ID), fmt.Sprintf("((_ extract %d 0) %s)", w-1, dName), false, false, w)
+		borrow := e.defineNamed(fmt.Sprintf("%sv%d_borrow", e.prefix, v.ID), fmt.Sprintf("((_ zero_extend %d) ((_ extract %d %d) %s))", w-1, w, w, dName), false, false, w)
+		return valRep{isTuple: true, tupleElems: []valRep{diff, borrow}}, "", true, nil
+
+	case "Mul64uhilo", "Mul32uhilo":
+		w := 64
+		if v.Op == "Mul32uhilo" {
+			w = 32
+		}
+		x, y := arg(0).expr, arg(1).expr
+		pName := fmt.Sprintf("%sv%d_p", e.prefix, v.ID)
+		fmt.Fprintf(e.sb, "(define-fun %s () (_ BitVec %d) (bvmul ((_ zero_extend %d) %s) ((_ zero_extend %d) %s)))\n",
+			pName, 2*w, w, x, w, y)
+		hi := e.defineNamed(fmt.Sprintf("%sv%d_hi", e.prefix, v.ID), fmt.Sprintf("((_ extract %d %d) %s)", 2*w-1, w, pName), false, false, w)
+		lo := e.defineNamed(fmt.Sprintf("%sv%d_lo", e.prefix, v.ID), fmt.Sprintf("((_ extract %d 0) %s)", w-1, pName), false, false, w)
+		return valRep{isTuple: true, tupleElems: []valRep{hi, lo}}, "", true, nil
+
+	case "Mul64uover":
+		x, y := arg(0).expr, arg(1).expr
+		pName := fmt.Sprintf("%sv%d_p", e.prefix, v.ID)
+		fmt.Fprintf(e.sb, "(define-fun %s () (_ BitVec 128) (bvmul ((_ zero_extend 64) %s) ((_ zero_extend 64) %s)))\n",
+			pName, x, y)
+		lo := e.defineNamed(fmt.Sprintf("%sv%d_lo", e.prefix, v.ID), fmt.Sprintf("((_ extract 63 0) %s)", pName), false, false, 64)
+		ov := e.defineNamed(fmt.Sprintf("%sv%d_ov", e.prefix, v.ID), fmt.Sprintf("(not (= ((_ extract 127 64) %s) #x0000000000000000))", pName), true, false, 1)
+		return valRep{isTuple: true, tupleElems: []valRep{lo, ov}}, "", true, nil
+
+	case "RotateLeft8", "RotateLeft16", "RotateLeft32", "RotateLeft64":
+		x, k := arg(0), arg(1)
+		w := x.width
+		km := k.expr
+		if k.width < w {
+			km = fmt.Sprintf("((_ zero_extend %d) %s)", w-k.width, k.expr)
+		} else if k.width > w {
+			km = fmt.Sprintf("((_ extract %d 0) %s)", w-1, k.expr)
+		}
+		s := fmt.Sprintf("(bvand %s %s)", km, bvHex(w, uint64(w-1)))
+		inv := fmt.Sprintf("(bvsub %s %s)", bvHex(w, uint64(w)), s)
+		expr := fmt.Sprintf("(bvor (bvshl %s %s) (bvlshr %s %s))", x.expr, s, x.expr, inv)
+		return e.defineVal(v, expr, false, false, w), "", true, nil
+
+	case "Bswap16", "Bswap32", "Bswap64":
+		x := arg(0)
+		w := x.width
+		nbytes := w / 8
+		parts := make([]string, nbytes)
+		for i := 0; i < nbytes; i++ {
+			parts[i] = fmt.Sprintf("((_ extract %d %d) %s)", i*8+7, i*8, x.expr)
+		}
+		expr := "(concat " + strings.Join(parts, " ") + ")"
+		return e.defineVal(v, expr, false, false, w), "", true, nil
+
+	case "BitLen8", "BitLen16", "BitLen32", "BitLen64":
+		x := arg(0)
+		w := x.width
+		rw := resWidth(64)
+		expr := bvHex(rw, 0)
+		for i := 0; i < w; i++ {
+			expr = fmt.Sprintf("(ite (= ((_ extract %d %d) %s) #b1) %s %s)", i, i, x.expr, bvHex(rw, uint64(i+1)), expr)
+		}
+		return e.defineVal(v, expr, false, false, rw), "", true, nil
+
+	case "Ctz8", "Ctz16", "Ctz32", "Ctz64",
+		"Ctz8NonZero", "Ctz16NonZero", "Ctz32NonZero", "Ctz64NonZero":
+		x := arg(0)
+		w := x.width
+		rw := resWidth(64)
+		expr := bvHex(rw, uint64(w))
+		for i := w - 1; i >= 0; i-- {
+			expr = fmt.Sprintf("(ite (= ((_ extract %d %d) %s) #b1) %s %s)", i, i, x.expr, bvHex(rw, uint64(i)), expr)
+		}
+		return e.defineVal(v, expr, false, false, rw), "", true, nil
+
+	case "PopCount8", "PopCount16", "PopCount32", "PopCount64":
+		x := arg(0)
+		w := x.width
+		rw := resWidth(64)
+		terms := make([]string, w)
+		for i := 0; i < w; i++ {
+			terms[i] = fmt.Sprintf("((_ zero_extend %d) ((_ extract %d %d) %s))", rw-1, i, i, x.expr)
+		}
+		for len(terms) > 1 {
+			next := make([]string, 0, (len(terms)+1)/2)
+			for i := 0; i < len(terms); i += 2 {
+				if i+1 < len(terms) {
+					next = append(next, fmt.Sprintf("(bvadd %s %s)", terms[i], terms[i+1]))
+				} else {
+					next = append(next, terms[i])
+				}
+			}
+			terms = next
+		}
+		return e.defineVal(v, terms[0], false, false, rw), "", true, nil
+
+	case "BitRev8", "BitRev16", "BitRev32", "BitRev64":
+		x := arg(0)
+		w := x.width
+		parts := make([]string, w)
+		for i := 0; i < w; i++ {
+			parts[i] = fmt.Sprintf("((_ extract %d %d) %s)", i, i, x.expr)
+		}
+		expr := "(concat " + strings.Join(parts, " ") + ")"
+		return e.defineVal(v, expr, false, false, w), "", true, nil
+	}
+
+	return valRep{}, "", false, nil
 }
 
 // encodeShift implements Go's exact shift semantics, including over-width shifts:
