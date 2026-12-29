@@ -274,7 +274,8 @@ private theorem binarySearch_exit
     (e116 : env 116 = .bool false) :
     ∃ found : Bool,
       exec fn_BinarySearch inp fuel 5 (some 2) env = .returned [.bv64 i, .bool found] mem ∧
-      (found = true → i.toNat < n.toNat ∧ elemAt mem ptr i.toNat = target) ∧
+      (found = true → i.toNat < n.toNat ∧ elemAt mem ptr i.toNat = target ∧
+        (∀ k : Nat, k < i.toNat → BitVec.slt (elemAt mem ptr k) target = true)) ∧
       (found = false → i.toNat ≤ n.toNat ∧
         (∀ k : Nat, k < i.toNat → BitVec.slt (elemAt mem ptr k) target = true) ∧
         (∀ k : Nat, i.toNat ≤ k → k < n.toNat → BitVec.slt target (elemAt mem ptr k) = true)) := by
@@ -319,7 +320,7 @@ private theorem binarySearch_exit
             (by rfl)
             (by simp [Env.set])]
       · intro _
-        refine ⟨hilt, ?_⟩
+        refine ⟨hilt, ?_, hlo⟩
         rw [← hxi_eq]
         exact beq_iff_eq.mp heq
     | false =>
@@ -390,7 +391,8 @@ private theorem binarySearch_loop
        (prev = some 4 ∧ env 154 = .bv64 i ∧ env 151 = .bv64 j)) →
       ∃ (idx : BitVec 64) (found : Bool),
         exec fn_BinarySearch inp fuel 2 prev env = .returned [.bv64 idx, .bool found] mem ∧
-        (found = true → idx.toNat < n.toNat ∧ elemAt mem ptr idx.toNat = target) ∧
+        (found = true → idx.toNat < n.toNat ∧ elemAt mem ptr idx.toNat = target ∧
+          (∀ k : Nat, k < idx.toNat → BitVec.slt (elemAt mem ptr k) target = true)) ∧
         (found = false → idx.toNat ≤ n.toNat ∧
           (∀ k : Nat, k < idx.toNat → BitVec.slt (elemAt mem ptr k) target = true) ∧
           (∀ k : Nat, idx.toNat ≤ k → k < n.toNat → BitVec.slt target (elemAt mem ptr k) = true)) := by
@@ -601,7 +603,8 @@ theorem binarySearch_spec (mem : Mem) (dict ptr n cap target : BitVec 64)
     ∃ (idx : BitVec 64) (found : Bool),
       execFromEntry fn_BinarySearch inp (5 * n.toNat + 8) =
         .returned [.bv64 idx, .bool found] mem ∧
-      (found = true → idx.toNat < n.toNat ∧ elemAt mem ptr idx.toNat = target) ∧
+      (found = true → idx.toNat < n.toNat ∧ elemAt mem ptr idx.toNat = target ∧
+        (∀ k : Nat, k < idx.toNat → BitVec.slt (elemAt mem ptr k) target = true)) ∧
       (found = false → idx.toNat ≤ n.toNat ∧
         (∀ k : Nat, k < idx.toNat → BitVec.slt (elemAt mem ptr k) target = true) ∧
         (∀ k : Nat, idx.toNat ≤ k → k < n.toNat → BitVec.slt target (elemAt mem ptr k) = true)) := by

@@ -137,3 +137,118 @@ func TestEmitLeanIntraBlockTopoSort(t *testing.T) {
 			idx1, idx2, idx3, idx4, idx5, out)
 	}
 }
+
+func TestEmitLeanFailClosedAndEdgeCases(t *testing.T) {
+	t.Run("AddrAndLocalAddrFailClosed", func(t *testing.T) {
+		pkg := &ssaexport.PackageExport{
+			Funcs: []ssaexport.FuncExport{{
+				Name:       "p.F",
+				EntryBlock: 1,
+				Blocks: []ssaexport.BlockDesc{{
+					ID:       1,
+					Kind:     "Ret",
+					Controls: []int{3},
+					Values: []ssaexport.ValueDesc{
+						{ID: 1, Op: "Addr", Aux: &ssaexport.AuxDesc{Kind: "lsym", Sym: "g1"}},
+						{ID: 2, Op: "LocalAddr", Aux: &ssaexport.AuxDesc{Kind: "ir_name", Name: "x"}},
+						{ID: 3, Op: "InitMem"},
+					},
+				}},
+			}},
+		}
+		out, err := leanexport.EmitLean(pkg, []leanexport.FuncTarget{{GoName: "p.F", LeanName: "fn_F"}})
+		if err != nil {
+			t.Fatalf("EmitLean failed: %v", err)
+		}
+		if !strings.Contains(out, `.unsupported "Addr"`) || !strings.Contains(out, `.unsupported "LocalAddr"`) {
+			t.Fatalf("expected .unsupported for Addr and LocalAddr:\n%s", out)
+		}
+		if _, err := leanexport.EmitLeanWithOptions(pkg, []leanexport.FuncTarget{{GoName: "p.F", LeanName: "fn_F"}}, leanexport.EmitOptions{StrictOps: true}); err == nil {
+			t.Fatalf("expected StrictOps error for Addr/LocalAddr")
+		}
+	})
+
+	t.Run("ArgOffsetAddition", func(t *testing.T) {
+		pkg := &ssaexport.PackageExport{
+			Funcs: []ssaexport.FuncExport{{
+				Name:       "p.G",
+				EntryBlock: 1,
+				Blocks: []ssaexport.BlockDesc{{
+					ID:       1,
+					Kind:     "Ret",
+					Controls: []int{2},
+					Values: []ssaexport.ValueDesc{
+						{ID: 1, Op: "Arg", AuxInt: 8, Aux: &ssaexport.AuxDesc{Kind: "ir_name", Offset: 16}},
+						{ID: 2, Op: "InitMem"},
+					},
+				}},
+			}},
+		}
+		out, err := leanexport.EmitLean(pkg, []leanexport.FuncTarget{{GoName: "p.G", LeanName: "fn_G"}})
+		if err != nil {
+			t.Fatalf("EmitLean failed: %v", err)
+		}
+		if !strings.Contains(out, ".arg 24") {
+			t.Fatalf("expected .arg 24 (AuxInt + Aux.Offset), got:\n%s", out)
+		}
+	})
+
+	t.Run("BlockFirstAndStrictTerm", func(t *testing.T) {
+		pkg := &ssaexport.PackageExport{
+			Funcs: []ssaexport.FuncExport{{
+				Name:       "p.H",
+				EntryBlock: 1,
+				Blocks: []ssaexport.BlockDesc{
+					{ID: 1, Kind: "First", Succs: []ssaexport.EdgeDesc{{BlockID: 2}}},
+					{ID: 2, Kind: "Ret", Controls: []int{1}, Values: []ssaexport.ValueDesc{{ID: 1, Op: "InitMem"}}},
+				},
+			}},
+		}
+		out, err := leanexport.EmitLeanWithOptions(pkg, []leanexport.FuncTarget{{GoName: "p.H", LeanName: "fn_H"}}, leanexport.EmitOptions{StrictOps: true})
+		if err != nil {
+			t.Fatalf("EmitLeanWithOptions(StrictOps) failed on BlockFirst: %v", err)
+		}
+		if !strings.Contains(out, "term := .plain 2") {
+			t.Fatalf("expected .plain 2 for BlockFirst, got:\n%s", out)
+		}
+
+		badPkg := &ssaexport.PackageExport{
+			Funcs: []ssaexport.FuncExport{{
+				Name:       "p.Bad",
+				EntryBlock: 1,
+				Blocks:     []ssaexport.BlockDesc{{ID: 1, Kind: "JumpTable"}},
+			}},
+		}
+		if _, err := leanexport.EmitLeanWithOptions(badPkg, []leanexport.FuncTarget{{GoName: "p.Bad", LeanName: "fn_Bad"}}, leanexport.EmitOptions{StrictOps: true}); err == nil {
+			t.Fatalf("expected StrictOps error on unsupported block kind")
+		}
+	})
+
+	t.Run("PtrIndexMissingTypeFailClosed", func(t *testing.T) {
+		pkg := &ssaexport.PackageExport{
+			Funcs: []ssaexport.FuncExport{{
+				Name:       "p.P",
+				EntryBlock: 1,
+				Blocks: []ssaexport.BlockDesc{{
+					ID:       1,
+					Kind:     "Ret",
+					Controls: []int{2},
+					Values: []ssaexport.ValueDesc{
+						{ID: 1, Op: "PtrIndex", TypeID: 999},
+						{ID: 2, Op: "InitMem"},
+					},
+				}},
+			}},
+		}
+		out, err := leanexport.EmitLean(pkg, []leanexport.FuncTarget{{GoName: "p.P", LeanName: "fn_P"}})
+		if err != nil {
+			t.Fatalf("EmitLean failed: %v", err)
+		}
+		if !strings.Contains(out, `.unsupported "PtrIndex"`) {
+			t.Fatalf("expected .unsupported \"PtrIndex\", got:\n%s", out)
+		}
+		if _, err := leanexport.EmitLeanWithOptions(pkg, []leanexport.FuncTarget{{GoName: "p.P", LeanName: "fn_P"}}, leanexport.EmitOptions{StrictOps: true}); err == nil {
+			t.Fatalf("expected StrictOps error for PtrIndex missing type")
+		}
+	})
+}

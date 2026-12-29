@@ -339,7 +339,7 @@ def evalOp (inp : Inputs) (op : Op) (args : List Val) : StepVal :=
   | .signExt32to64 => match args with | [.bv32 a] => .ok (.bv64 (a.signExtend 64)) | _ => .stuck "signExt32to64"
   | .zeroExt8to16 => match args with | [.bv8 a] => .ok (.bv16 (a.zeroExtend 16)) | _ => .stuck "zeroExt8to16"
   | .zeroExt8to32 => match args with | [.bv8 a] => .ok (.bv32 (a.zeroExtend 32)) | _ => .stuck "zeroExt8to32"
-  | .zeroExt8to64 => match args with | [.bv8 a] => .ok (.bv64 (a.zeroExtend 64)) | _ => .stuck "zeroExt16to32"
+  | .zeroExt8to64 => match args with | [.bv8 a] => .ok (.bv64 (a.zeroExtend 64)) | _ => .stuck "zeroExt8to64"
   | .zeroExt16to32 => match args with | [.bv16 a] => .ok (.bv32 (a.zeroExtend 32)) | _ => .stuck "zeroExt16to32"
   | .zeroExt16to64 => match args with | [.bv16 a] => .ok (.bv64 (a.zeroExtend 64)) | _ => .stuck "zeroExt16to64"
   | .zeroExt32to64 => match args with | [.bv32 a] => .ok (.bv64 (a.zeroExtend 64)) | _ => .stuck "zeroExt32to64"

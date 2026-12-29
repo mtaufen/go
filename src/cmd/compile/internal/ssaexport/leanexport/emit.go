@@ -196,7 +196,7 @@ func emitBlock(b *strings.Builder, blk ssaexport.BlockDesc, valByID map[int]ssae
 	}
 
 	// Terminator
-	termExpr, err := mapTerm(blk)
+	termExpr, err := mapTerm(blk, opts)
 	if err != nil {
 		return err
 	}
@@ -255,11 +255,11 @@ func topoSortValues(vals []ssaexport.ValueDesc) ([]ssaexport.ValueDesc, error) {
 	return out, nil
 }
 
-func mapTerm(blk ssaexport.BlockDesc) (string, error) {
+func mapTerm(blk ssaexport.BlockDesc, opts EmitOptions) (string, error) {
 	switch blk.Kind {
-	case "Plain":
+	case "Plain", "First":
 		if len(blk.Succs) < 1 {
-			return "", fmt.Errorf("Plain block missing successor")
+			return "", fmt.Errorf("%s block missing successor", blk.Kind)
 		}
 		return fmt.Sprintf(".plain %d", blk.Succs[0].BlockID), nil
 	case "If":
@@ -279,6 +279,9 @@ func mapTerm(blk ssaexport.BlockDesc) (string, error) {
 		}
 		return fmt.Sprintf(".exit %d", ctrl), nil
 	default:
+		if opts.StrictOps {
+			return "", fmt.Errorf("unsupported block kind %q", blk.Kind)
+		}
 		return fmt.Sprintf(".unsupported %q", blk.Kind), nil
 	}
 }
@@ -320,8 +323,8 @@ func mapOp(v ssaexport.ValueDesc, valByID map[int]ssaexport.ValueDesc, typesByID
 		return fmt.Sprintf(".argIntReg %d", v.AuxInt), nil
 	case "Arg":
 		off := v.AuxInt
-		if v.Aux != nil && v.Aux.Offset != 0 {
-			off = v.Aux.Offset
+		if v.Aux != nil {
+			off += v.Aux.Offset
 		}
 		return fmt.Sprintf(".arg %s", formatInt(off)), nil
 
@@ -581,19 +584,28 @@ func mapOp(v ssaexport.ValueDesc, valByID map[int]ssaexport.ValueDesc, typesByID
 	case "OffPtr":
 		return fmt.Sprintf(".offPtr %s", formatInt(v.AuxInt)), nil
 	case "PtrIndex":
-		elemSize := int64(1)
-		if td, ok := typesByID[v.TypeID]; ok && td.Kind == "ptr" {
-			if et, ok := typesByID[td.Elem]; ok && et.Size >= 0 {
-				elemSize = et.Size
+		td, ok := typesByID[v.TypeID]
+		if !ok || td.Kind != "ptr" {
+			if opts.StrictOps {
+				return "", fmt.Errorf("PtrIndex missing or non-ptr type_id %d", v.TypeID)
 			}
+			return `.unsupported "PtrIndex"`, nil
 		}
-		return fmt.Sprintf(".ptrIndex %d", elemSize), nil
+		et, ok := typesByID[td.Elem]
+		if !ok || et.Size < 0 {
+			if opts.StrictOps {
+				return "", fmt.Errorf("PtrIndex missing element type %d", td.Elem)
+			}
+			return `.unsupported "PtrIndex"`, nil
+		}
+		return fmt.Sprintf(".ptrIndex %d", et.Size), nil
 	case "Addr", "LocalAddr":
-		off := v.AuxInt
-		if v.Aux != nil {
-			off = v.Aux.Offset
+		// Fail closed: symbol/local addresses require distinct non-aliasing
+		// region allocation rather than folding onto base + 0.
+		if opts.StrictOps {
+			return "", fmt.Errorf("unsupported op %q", v.Op)
 		}
-		return fmt.Sprintf(".addr %s", formatInt(off)), nil
+		return fmt.Sprintf(".unsupported %q", v.Op), nil
 	case "Load":
 		td := typesByID[v.TypeID]
 		if td.Kind == "bool" {
