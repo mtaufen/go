@@ -300,7 +300,7 @@ func TestStackReturnedResultsRejected(t *testing.T) {
 		PkgPath:       "test/stackret",
 		Phase:         ssaexport.DefaultPhase,
 		Types: []ssaexport.TypeDesc{
-			{ID: 1, Kind: "int64", Name: "int64", Size: 8, Align: 8},
+			{ID: 1, Kind: "struct", Name: "BigStruct", Size: 32, Align: 8},
 			{ID: 2, Kind: "mem", Name: "mem"},
 		},
 		Funcs: []ssaexport.FuncExport{

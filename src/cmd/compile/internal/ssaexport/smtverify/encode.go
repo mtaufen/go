@@ -681,29 +681,25 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		case "UnrollExceeded":
 			e.unrollConds = append(e.unrollConds, reachName)
 		case "Ret":
-			if len(b.Controls) == 0 {
-				if len(fn.Results) > 0 {
-					return funcOut{}, fmt.Errorf("%s b%d: unsupported stack-returned results (function has %d results but Ret has no control)", fn.Name, bid, len(fn.Results))
-				}
-				retSites = append(retSites, retSite{cond: reachName, mem: initMem})
-			} else {
+			var regRes []valRep
+			retMem := initMem
+			if len(b.Controls) > 0 {
 				ctrl := vals[b.Controls[0]]
 				if ctrl.isMem {
-					if len(fn.Results) > 0 {
-						return funcOut{}, fmt.Errorf("%s b%d: unsupported stack-returned results (function has %d results but Ret control is Mem)", fn.Name, bid, len(fn.Results))
-					}
-					retSites = append(retSites, retSite{cond: reachName, mem: ctrl.expr})
+					retMem = ctrl.expr
 				} else if ctrl.isTuple && len(ctrl.tupleElems) > 0 {
 					last := ctrl.tupleElems[len(ctrl.tupleElems)-1]
-					res := ctrl.tupleElems[:len(ctrl.tupleElems)-1]
-					if len(fn.Results) > 0 && len(res) == 0 {
-						return funcOut{}, fmt.Errorf("%s b%d: unsupported stack-returned results (function has %d results but MakeResult has 0 non-mem values)", fn.Name, bid, len(fn.Results))
-					}
-					retSites = append(retSites, retSite{cond: reachName, results: res, mem: last.expr})
+					regRes = ctrl.tupleElems[:len(ctrl.tupleElems)-1]
+					retMem = last.expr
 				} else {
 					return funcOut{}, fmt.Errorf("%s b%d: unexpected Ret control v%d", fn.Name, bid, b.Controls[0])
 				}
 			}
+			res, err := e.assembleRetResults(fn, bid, regRes, retMem)
+			if err != nil {
+				return funcOut{}, err
+			}
+			retSites = append(retSites, retSite{cond: reachName, results: res, mem: retMem})
 		}
 	}
 
@@ -761,6 +757,64 @@ func (e *funcEncoder) encodeFunc(fn *ssaexport.FuncExport, params []paramInput, 
 		panicked:       panicName,
 		unrollExceeded: unrollName,
 	}, nil
+}
+
+func (e *funcEncoder) assembleRetResults(fn *ssaexport.FuncExport, bid int, regRes []valRep, retMem string) ([]valRep, error) {
+	if len(fn.Results) == 0 || len(regRes) == len(fn.Results) {
+		return regRes, nil
+	}
+	out := make([]valRep, 0, len(fn.Results))
+	regIdx := 0
+	for i, r := range fn.Results {
+		if len(r.Regs) > 0 {
+			if regIdx >= len(regRes) {
+				return nil, fmt.Errorf("%s b%d: missing register result %d (%q) in MakeResult", fn.Name, bid, i, r.Name)
+			}
+			out = append(out, regRes[regIdx])
+			regIdx++
+			continue
+		}
+		var slotAddr uint64
+		if r.Name != "" {
+			if addr, ok := e.localSlots[r.Name]; ok {
+				slotAddr = addr
+			}
+		}
+		if slotAddr == 0 {
+			if r.Offset > 0 {
+				slotAddr = e.spBase + uint64(r.Offset)
+			} else {
+				return nil, fmt.Errorf("%s b%d: unsupported stack-returned results (result %d %q has no LocalAddr slot or positive offset)", fn.Name, bid, i, r.Name)
+			}
+		}
+		vr, err := e.loadStackResult(retMem, slotAddr, r.TypeID, fmt.Sprintf("%sb%d_sret%d", e.prefix, bid, i))
+		if err != nil {
+			return nil, fmt.Errorf("%s b%d: unsupported stack-returned results: %w", fn.Name, bid, err)
+		}
+		out = append(out, vr)
+	}
+	return out, nil
+}
+
+func (e *funcEncoder) loadStackResult(memExpr string, addr uint64, typeID int, name string) (valRep, error) {
+	td := e.typesByID[typeID]
+	addrHex := bvHex64(addr)
+	switch td.Kind {
+	case "bool":
+		return e.defineNamed(name, fmt.Sprintf("(loadBool %s %s)", memExpr, addrHex), true, false, 1), nil
+	case "float32":
+		fmt.Fprintf(e.sb, "(define-fun %s () Float32 ((_ to_fp 8 24) (load32 %s %s)))\n", name, memExpr, addrHex)
+		return valRep{expr: name, isFloat: true, width: 32}, nil
+	case "float64":
+		fmt.Fprintf(e.sb, "(define-fun %s () Float64 ((_ to_fp 11 53) (load64 %s %s)))\n", name, memExpr, addrHex)
+		return valRep{expr: name, isFloat: true, width: 64}, nil
+	default:
+		w, ok := typeBitWidth(td)
+		if !ok || (w != 8 && w != 16 && w != 32 && w != 64) {
+			return valRep{}, fmt.Errorf("composite type %q (kind=%s, size=%d)", td.Name, td.Kind, td.Size)
+		}
+		return e.defineNamed(name, fmt.Sprintf("(load%d %s %s)", w, memExpr, addrHex), false, false, w), nil
+	}
 }
 
 // topoSortBlocks computes a topological ordering of reachable blocks from entryID.
