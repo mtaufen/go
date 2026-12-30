@@ -28,8 +28,8 @@ func TestParseFlags(t *testing.T) {
 		if opts.Mode != "all" {
 			t.Errorf("Mode = %q, want %q", opts.Mode, "all")
 		}
-		if opts.RunPattern != "" || opts.JSON || opts.TCBReport || opts.AssumeLock != "" || opts.GenCerts || len(opts.Include) != 0 {
-			t.Errorf("unexpected non-zero defaults: %+v", opts)
+		if opts.RunPattern != "" || opts.JSON || opts.TCBReport || opts.AssumeLock != "" || opts.GenCerts || !opts.Auto || opts.SMT != "" || len(opts.Include) != 0 {
+			t.Errorf("unexpected defaults: %+v", opts)
 		}
 		if !slices.Equal(pkgs, []string{"./..."}) {
 			t.Errorf("pkgs = %v, want [./...]", pkgs)
@@ -45,6 +45,8 @@ func TestParseFlags(t *testing.T) {
 			"-assume-lock=verify.assumptions.lock",
 			"-verify-include=example.com/a, example.com/b",
 			"-gen-certs",
+			"-auto=false",
+			"-smt=cvc5",
 			"example.com/target",
 		}
 		opts, pkgs, err := parseFlags(args)
@@ -72,6 +74,12 @@ func TestParseFlags(t *testing.T) {
 		}
 		if !opts.GenCerts {
 			t.Errorf("GenCerts = false, want true")
+		}
+		if opts.Auto {
+			t.Errorf("Auto = true, want false")
+		}
+		if opts.SMT != "cvc5" {
+			t.Errorf("SMT = %q, want cvc5", opts.SMT)
 		}
 		if !slices.Equal(pkgs, []string{"example.com/target"}) {
 			t.Errorf("pkgs = %v, want [example.com/target]", pkgs)

@@ -912,6 +912,8 @@ type VerifyOptions struct {
 	Replay          string            // optional counterexample/schedule JSON path for -replay
 	CheckIsolate    bool              // run each schedule in a fresh subprocess
 	CheckReportPath string            // optional path to CheckReport JSON produced by Rung 1
+	Auto            bool              // automatically synthesize kernel-checked .vcert certificates via Rung 2
+	SMT             string            // optional untrusted external proof-producing SMT solver command
 }
 
 // VerifyAction returns the action for running formal verification (cmd/verify)

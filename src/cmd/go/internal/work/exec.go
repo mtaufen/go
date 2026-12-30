@@ -1594,6 +1594,8 @@ type VerifyConfig struct {
 	Replay          string
 	CheckIsolate    bool
 	CheckReportPath string
+	Auto            bool
+	SMT             string
 }
 
 // A vetModule describes the module to which a package belongs, in the
@@ -2350,6 +2352,8 @@ func (b *Builder) verify(ctx context.Context, a *Action) error {
 		Replay:          opts.Replay,
 		CheckIsolate:    opts.CheckIsolate,
 		CheckReportPath: opts.CheckReportPath,
+		Auto:            opts.Auto,
+		SMT:             opts.SMT,
 	}
 	for _, a1 := range a.Deps {
 		if a1.Mode == "verifyir" && a1.Package != nil && a1.built != "" {
@@ -2367,6 +2371,8 @@ func (b *Builder) verify(ctx context.Context, a *Action) error {
 	fmt.Fprintf(h, "mode %s\n", vcfg.Mode)
 	fmt.Fprintf(h, "run %s\n", vcfg.RunPattern)
 	fmt.Fprintf(h, "gencerts %v\n", vcfg.GenCerts)
+	fmt.Fprintf(h, "auto %v\n", vcfg.Auto)
+	fmt.Fprintf(h, "smt %q\n", vcfg.SMT)
 	fmt.Fprintf(h, "tcbreport %v\n", vcfg.TCBReport)
 	fmt.Fprintf(h, "json %v\n", vcfg.JSON)
 	fmt.Fprintf(h, "assumelock %s\n", vcfg.AssumeLock)

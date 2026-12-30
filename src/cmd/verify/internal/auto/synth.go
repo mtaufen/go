@@ -25,11 +25,11 @@ type Options struct {
 // ObligationStatus records the automated proof outcome for a single
 // specification obligation.
 type ObligationStatus struct {
-	Name       string
-	Proved     bool
-	Engine     string
-	FailingVCs []string
-	Duration   time.Duration
+	Name       string        `json:"name"`
+	Proved     bool          `json:"proved"`
+	Engine     string        `json:"engine"`
+	FailingVCs []string      `json:"failingVCs,omitempty"`
+	Duration   time.Duration `json:"duration"`
 }
 
 // Result bundles the synthesized kernel-checkable certificate (nil if any

@@ -290,3 +290,37 @@ func TestEmitCertDeterministicGzipAndLoadTargetInfo(t *testing.T) {
 		t.Fatalf("loadTargetInfo mismatch between gzip and plain JSON")
 	}
 }
+
+func TestTacticStepConstructors(t *testing.T) {
+	steps := []Step{Auto(), ByCC(), ByLIA(), ByBV(), ByFrame()}
+	want := []string{"auto", "cc", "lia", "bv", "frame"}
+	for i, s := range steps {
+		if s.Tactic != want[i] {
+			t.Fatalf("step %d tactic = %q, want %q", i, s.Tactic, want[i])
+		}
+	}
+
+	b := NewBuilder("example.com/tactics")
+	b.Prove("VerifyAuto", Auto(), ByCC(), ByLIA(), ByBV(), ByFrame())
+	out := filepath.Join(t.TempDir(), "draft.vcert")
+	if err := b.EmitCert(out); err != nil {
+		t.Fatalf("EmitCert: %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var draft certDraft
+	if err := json.Unmarshal(raw, &draft); err != nil {
+		t.Fatalf("Unmarshal draft: %v", err)
+	}
+	if len(draft.Theorems) != 1 || len(draft.Theorems[0].Steps) != 5 {
+		t.Fatalf("unexpected draft theorems: %+v", draft.Theorems)
+	}
+	for i, s := range draft.Theorems[0].Steps {
+		if s.Tactic != want[i] {
+			t.Fatalf("round-trip step %d tactic = %q, want %q", i, s.Tactic, want[i])
+		}
+	}
+}
+

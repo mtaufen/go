@@ -1785,7 +1785,7 @@
 //
 // Usage:
 //
-//	go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [-check-schedules=N] [-check-seed=N] [-replay=file] [-check-isolate] [packages]
+//	go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [-auto] [-smt=cmd] [-check-schedules=N] [-check-seed=N] [-replay=file] [-check-isolate] [packages]
 //
 // Verify runs formal verification (cmd/verify) on the named packages.
 //
@@ -1811,6 +1811,12 @@
 //		transparently (may be repeated)
 //	-gen-certs
 //		compile and run *_proof.go proof builders to emit certificates
+//	-auto
+//		automatically synthesize kernel-checked .vcert certificates via Rung 2
+//		for obligations lacking a pre-existing .vcert (default true)
+//	-smt cmd
+//		optional untrusted external proof-producing SMT solver command whose
+//		proof certificates are replayed and checked by the proof kernel
 //	-check-schedules N
 //		maximum schedules to explore per property in check mode (default 64)
 //	-check-seed N

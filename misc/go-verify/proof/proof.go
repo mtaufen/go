@@ -89,7 +89,24 @@ func Call(fn any, callee string, idx int) Anchor {
 }
 
 // Step represents a single proof step recorded for a theorem.
-type Step struct{}
+type Step struct {
+	Tactic string `json:"tactic,omitempty"`
+}
+
+// Auto returns a proof step requesting full Rung 2 automated synthesis.
+func Auto() Step { return Step{Tactic: "auto"} }
+
+// ByCC returns a proof step requesting congruence-closure (EUF) discharge.
+func ByCC() Step { return Step{Tactic: "cc"} }
+
+// ByLIA returns a proof step requesting linear Nat arithmetic (Farkas/LIA) discharge.
+func ByLIA() Step { return Step{Tactic: "lia"} }
+
+// ByBV returns a proof step requesting fixed-width CoreGo.BitVec discharge.
+func ByBV() Step { return Step{Tactic: "bv"} }
+
+// ByFrame returns a proof step requesting CSL separating-conjunction frame inference.
+func ByFrame() Step { return Step{Tactic: "frame"} }
 
 type invariantEntry struct {
 	Anchor Anchor `json:"anchor"`

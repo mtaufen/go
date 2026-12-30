@@ -31,7 +31,7 @@ import (
 )
 
 var CmdVerify = &base.Command{
-	UsageLine: "go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [-check-schedules=N] [-check-seed=N] [-replay=file] [-check-isolate] [packages]",
+	UsageLine: "go verify [build flags] [-mode=prove|check|all] [-run=Regexp] [-json] [-tcb-report] [-assume-lock=file] [-verify-include=pkg,...] [-gen-certs] [-auto] [-smt=cmd] [-check-schedules=N] [-check-seed=N] [-replay=file] [-check-isolate] [packages]",
 	Short:     "formally verify packages",
 	Long: `
 Verify runs formal verification (cmd/verify) on the named packages.
@@ -58,6 +58,12 @@ It supports these flags:
 		transparently (may be repeated)
 	-gen-certs
 		compile and run *_proof.go proof builders to emit certificates
+	-auto
+		automatically synthesize kernel-checked .vcert certificates via Rung 2
+		for obligations lacking a pre-existing .vcert (default true)
+	-smt cmd
+		optional untrusted external proof-producing SMT solver command whose
+		proof certificates are replayed and checked by the proof kernel
 	-check-schedules N
 		maximum schedules to explore per property in check mode (default 64)
 	-check-seed N
@@ -79,6 +85,8 @@ var (
 	verifyAssumeLock     string
 	verifyInclude        includeFlag
 	verifyGenCerts       bool
+	verifyAuto           bool
+	verifySMT            string
 	verifyCheckSchedules int
 	verifyCheckSeed      uint64
 	verifyReplay         string
@@ -112,6 +120,8 @@ func init() {
 	CmdVerify.Flag.StringVar(&verifyAssumeLock, "assume-lock", "", "assumptions lock `file`")
 	CmdVerify.Flag.Var(&verifyInclude, "verify-include", "comma-separated list of transparent dependency `packages`")
 	CmdVerify.Flag.BoolVar(&verifyGenCerts, "gen-certs", false, "compile and run proof builders to emit certificates")
+	CmdVerify.Flag.BoolVar(&verifyAuto, "auto", true, "automatically synthesize kernel-checked certificates via Rung 2")
+	CmdVerify.Flag.StringVar(&verifySMT, "smt", "", "optional untrusted external proof-producing SMT solver `cmd`")
 	CmdVerify.Flag.IntVar(&verifyCheckSchedules, "check-schedules", 64, "maximum schedules per property in check mode")
 	CmdVerify.Flag.Uint64Var(&verifyCheckSeed, "check-seed", 1, "base PRNG seed in check mode")
 	CmdVerify.Flag.StringVar(&verifyReplay, "replay", "", "counterexample or schedule JSON `file` to replay")
@@ -150,6 +160,8 @@ func parseFlags(args []string) (work.VerifyOptions, []string, error) {
 	fs.StringVar(&opts.AssumeLock, "assume-lock", "", "assumptions lock file")
 	fs.Var(&inc, "verify-include", "comma-separated list of transparent dependency packages")
 	fs.BoolVar(&opts.GenCerts, "gen-certs", false, "compile and run proof builders to emit certificates")
+	fs.BoolVar(&opts.Auto, "auto", true, "automatically synthesize kernel-checked certificates via Rung 2")
+	fs.StringVar(&opts.SMT, "smt", "", "optional untrusted external proof-producing SMT solver cmd")
 	fs.IntVar(&opts.CheckSchedules, "check-schedules", 64, "maximum schedules per property in check mode")
 	fs.Uint64Var(&opts.CheckSeed, "check-seed", 1, "base PRNG seed in check mode")
 	fs.StringVar(&opts.Replay, "replay", "", "counterexample or schedule JSON file to replay")
@@ -176,6 +188,8 @@ func runVerify(ctx context.Context, cmd *base.Command, args []string) {
 		AssumeLock:     verifyAssumeLock,
 		Include:        slices.Clone(verifyInclude),
 		GenCerts:       verifyGenCerts,
+		Auto:           verifyAuto,
+		SMT:            verifySMT,
 		CheckSchedules: verifyCheckSchedules,
 		CheckSeed:      verifyCheckSeed,
 		Replay:         verifyReplay,

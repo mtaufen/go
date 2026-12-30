@@ -10,6 +10,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,10 +21,12 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"time"
 
 	"cmd/internal/objabi"
 	"cmd/internal/verifycheck"
 	"cmd/internal/verifyir"
+	"cmd/verify/internal/auto"
 	"cmd/verify/internal/coreir"
 	"cmd/verify/internal/elab"
 	"cmd/verify/internal/kernel"
@@ -40,6 +44,8 @@ type Config struct {
 	DepVSums        map[string]string
 	CertPaths       []string
 	GenCerts        bool
+	Auto            bool
+	SMT             string
 	AssumeLock      string
 	TCBReport       bool
 	JSON            bool
@@ -64,6 +70,7 @@ type result struct {
 	Status          string                       `json:"status"`
 	Obligations     []obligationSummary          `json:"obligations,omitempty"`
 	Theorems        []string                     `json:"theorems,omitempty"`
+	AutoStatuses    []auto.ObligationStatus      `json:"autoStatuses,omitempty"`
 	CheckResults    []verifycheck.PropertyResult `json:"checkResults,omitempty"`
 	AuditResults    []verifycheck.AuditResult    `json:"auditResults,omitempty"`
 	Counterexamples []verifycheck.Counterexample `json:"counterexamples,omitempty"`
@@ -74,12 +81,17 @@ type result struct {
 }
 
 func emitFailure(cfg Config, err error) {
+	emitFailureWithAuto(cfg, nil, err)
+}
+
+func emitFailureWithAuto(cfg Config, autoStatuses []auto.ObligationStatus, err error) {
 	if cfg.JSON {
 		res := result{
-			PkgPath:     cfg.PkgPath,
-			Mode:        cfg.Mode,
-			Status:      "failed",
-			Diagnostics: []elab.Diagnostic{elab.DiagnosticFromError(err)},
+			PkgPath:      cfg.PkgPath,
+			Mode:         cfg.Mode,
+			Status:       "failed",
+			AutoStatuses: autoStatuses,
+			Diagnostics:  []elab.Diagnostic{elab.DiagnosticFromError(err)},
 		}
 		if out, mErr := json.Marshal(res); mErr == nil {
 			fmt.Printf("%s\n", out)
@@ -87,6 +99,11 @@ func emitFailure(cfg Config, err error) {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "verify: %v\n", err)
+	for _, st := range autoStatuses {
+		for _, vc := range st.FailingVCs {
+			fmt.Fprintf(os.Stderr, "  FAIL %s [%s]: %s\n", st.Name, st.Engine, vc)
+		}
+	}
 	os.Exit(1)
 }
 
@@ -101,9 +118,11 @@ func fileSHA256(path string) (string, error) {
 
 func main() {
 	emitTargetInfo := flag.String("emit-target-info", "", "write embedded target program and obligation props as a kernel.Certificate JSON envelope and exit")
+	autoFlag := flag.Bool("auto", false, "override Config.Auto: automatically synthesize kernel-checked .vcert certificates via Rung 2")
+	smtFlag := flag.String("smt", "", "override Config.SMT: optional untrusted external proof-producing SMT solver command")
 	objabi.AddVersionFlag()
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: verify [-V=full] [-emit-target-info=path] verify.cfg\n")
+		fmt.Fprintf(os.Stderr, "usage: verify [-V=full] [-emit-target-info=path] [-auto] [-smt=cmd] verify.cfg\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -125,6 +144,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "verify: decode config %s: %v\n", cfgPath, err)
 		os.Exit(1)
 	}
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "auto":
+			cfg.Auto = *autoFlag
+		case "smt":
+			cfg.SMT = *smtFlag
+		}
+	})
 	if cfg.PkgPath == "" {
 		fmt.Fprintf(os.Stderr, "verify: config %s: missing PkgPath\n", cfgPath)
 		os.Exit(1)
@@ -301,6 +328,7 @@ func main() {
 	var theoremNames []string
 	var theoremUserAxioms []string
 	var certHashes []string
+	var autoStatuses []auto.ObligationStatus
 	if cfg.Mode == "prove" || cfg.Mode == "all" {
 		// Always run Trap #8, obligation completeness, prop matching, and axiom
 		// checks in prove/all mode.
@@ -308,9 +336,75 @@ func main() {
 		if envErr != nil {
 			emitFailure(cfg, envErr)
 		}
-		thms, err := elab.CheckCertificates(env, specs, cfg.CertPaths)
+
+		effectiveCertPaths := slices.Clone(cfg.CertPaths)
+		var tempAutoCert string
+
+		if cfg.Auto && !cfg.GenCerts && prog != nil && len(specs) > 0 {
+			covered, allDecoded := existingCertTheoremNames(cfg.CertPaths)
+			var missingSpecs []elab.SpecObligation
+			if allDecoded {
+				for _, s := range specs {
+					if !covered[s.Name] {
+						missingSpecs = append(missingSpecs, s)
+					}
+				}
+			}
+			if len(missingSpecs) > 0 {
+				autoRes, autoErr := auto.ProveObligations(env, prog, missingSpecs, auto.Options{
+					SMTCommand: cfg.SMT,
+					Timeout:    2 * time.Minute,
+				})
+				if autoRes != nil {
+					autoStatuses = autoRes.Statuses
+				}
+				if autoErr != nil {
+					emitFailureWithAuto(cfg, autoStatuses, autoErr)
+				}
+				if autoRes != nil && autoRes.Cert != nil {
+					encoded, encErr := kernel.EncodeCert(*autoRes.Cert)
+					if encErr != nil {
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("encode synthesized certificate: %w", encErr))
+					}
+					var gzBuf bytes.Buffer
+					gz, gzErr := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+					if gzErr != nil {
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("gzip init synthesized certificate: %w", gzErr))
+					}
+					gz.Header.ModTime = time.Time{}
+					gz.Header.OS = 255
+					if _, wErr := gz.Write(encoded); wErr != nil {
+						_ = gz.Close()
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("gzip write synthesized certificate: %w", wErr))
+					}
+					if cErr := gz.Close(); cErr != nil {
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("gzip close synthesized certificate: %w", cErr))
+					}
+					tmpFile, tmpErr := os.CreateTemp("", "go-verify-auto-*.vcert")
+					if tmpErr != nil {
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("create temp auto certificate: %w", tmpErr))
+					}
+					tempAutoCert = tmpFile.Name()
+					if _, wErr := tmpFile.Write(gzBuf.Bytes()); wErr != nil {
+						_ = tmpFile.Close()
+						_ = os.Remove(tempAutoCert)
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("write temp auto certificate: %w", wErr))
+					}
+					if cErr := tmpFile.Close(); cErr != nil {
+						_ = os.Remove(tempAutoCert)
+						emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("close temp auto certificate: %w", cErr))
+					}
+					effectiveCertPaths = append(effectiveCertPaths, tempAutoCert)
+				}
+			}
+		}
+
+		thms, err := elab.CheckCertificates(env, specs, effectiveCertPaths)
 		if err != nil {
-			emitFailure(cfg, err)
+			if tempAutoCert != "" {
+				_ = os.Remove(tempAutoCert)
+			}
+			emitFailureWithAuto(cfg, autoStatuses, err)
 		}
 		seenUA := make(map[string]bool)
 		for _, th := range thms {
@@ -322,12 +416,18 @@ func main() {
 				}
 			}
 		}
-		for _, cp := range cfg.CertPaths {
+		for _, cp := range effectiveCertPaths {
 			h, err := fileSHA256(cp)
 			if err != nil {
-				emitFailure(cfg, fmt.Errorf("hash certificate %s: %w", cp, err))
+				if tempAutoCert != "" {
+					_ = os.Remove(tempAutoCert)
+				}
+				emitFailureWithAuto(cfg, autoStatuses, fmt.Errorf("hash certificate %s: %w", cp, err))
 			}
 			certHashes = append(certHashes, h)
+		}
+		if tempAutoCert != "" {
+			_ = os.Remove(tempAutoCert)
 		}
 	}
 
@@ -505,6 +605,7 @@ func main() {
 			Status:          overallStatus,
 			Obligations:     obSummaries,
 			Theorems:        theoremNames,
+			AutoStatuses:    autoStatuses,
 			CheckResults:    checkResults,
 			AuditResults:    auditResults,
 			Counterexamples: counterexamples,
@@ -537,4 +638,25 @@ func main() {
 	if overallStatus == "failed" {
 		os.Exit(1)
 	}
+}
+
+// existingCertTheoremNames returns the set of theorem names present in any
+// valid pre-existing .vcert file in certPaths, plus whether all pre-existing
+// certificate files decoded cleanly.
+func existingCertTheoremNames(certPaths []string) (map[string]bool, bool) {
+	covered := make(map[string]bool)
+	for _, cp := range certPaths {
+		data, err := os.ReadFile(cp)
+		if err != nil {
+			return nil, false
+		}
+		cert, err := kernel.DecodeCert(data)
+		if err != nil {
+			return nil, false
+		}
+		for _, th := range cert.Theorems {
+			covered[th.Name] = true
+		}
+	}
+	return covered, true
 }
