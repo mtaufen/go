@@ -2269,6 +2269,9 @@ func (e *execSynth) execAndBuildTrace(obTag string, pDef kernel.Term, funcs map[
 	}
 
 	for stepIdx := 0; stepIdx <= maxSteps; stepIdx++ {
+		if err := e.checkDeadline(); err != nil {
+			return nil, err
+		}
 		cfgDef := e.encodeSysCfgClosed(fmt.Sprintf("%s%s_S_%d", e.prefix, obTag, stepIdx), cur)
 		rec := execStepRec{
 			state:    cur.clone(),
@@ -2308,6 +2311,9 @@ func (e *execSynth) execAndBuildTrace(obTag string, pDef kernel.Term, funcs map[
 	K := len(tr.steps) - 1
 	// Now emit fwd_i, det_i, neq_i for i = 0 .. K.
 	for i := 0; i < K; i++ {
+		if err := e.checkDeadline(); err != nil {
+			return nil, err
+		}
 		s := tr.steps[i].state
 		nextS := tr.steps[i+1].state
 		cI := tr.steps[i].cfgDef

@@ -6,6 +6,7 @@ package auto
 
 import (
 	"fmt"
+	"time"
 
 	"cmd/verify/internal/kernel"
 	"cmd/verify/internal/logic/opsem"
@@ -18,11 +19,19 @@ type execSynth struct {
 	h         *hoasBuilder
 	env       *kernel.Env
 	prefix    string
+	deadline  time.Time
 	defs      map[string]kernel.Term
 	natCache  map[int]kernel.Term
 	bvCache   map[string]kernel.Term
 	termCache map[string]kernel.Term
 	symCnt    map[string]int
+}
+
+func (e *execSynth) checkDeadline() error {
+	if !e.deadline.IsZero() && time.Now().After(e.deadline) {
+		return fmt.Errorf("synthesis timeout exceeded")
+	}
+	return nil
 }
 
 func newExecSynth(cb *CertBuilder, env *kernel.Env) *execSynth {

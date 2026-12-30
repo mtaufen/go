@@ -66,6 +66,7 @@ func ProveObligations(env *kernel.Env, prog *coreir.Program, specs []elab.SpecOb
 
 	cb := NewCertBuilder()
 	es := newExecSynth(cb, env)
+	es.deadline = deadline
 
 	statuses := make([]ObligationStatus, len(specs))
 	var firstErr error
@@ -166,6 +167,15 @@ func ProveObligations(env *kernel.Env, prog *coreir.Program, specs []elab.SpecOb
 		return &Result{Cert: cert, Statuses: statuses}, nil
 	}
 
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		err := fmt.Errorf("auto: synthesis exceeded timeout %v before kernel verification", opts.Timeout)
+		for i := range statuses {
+			statuses[i].Proved = false
+			statuses[i].FailingVCs = append(statuses[i].FailingVCs, err.Error())
+		}
+		return &Result{Cert: nil, Statuses: statuses}, err
+	}
+
 	// 5. Independently verify the synthesized certificate through the TCB kernel
 	// before reporting Proved: true.
 	verified, err := kernel.VerifyCert(env, *cert)
@@ -184,19 +194,25 @@ func ProveObligations(env *kernel.Env, prog *coreir.Program, specs []elab.SpecOb
 	for i, spec := range specs {
 		th, ok := byName[spec.Name]
 		if !ok {
-			statuses[i].Proved = false
+			for j := range statuses {
+				statuses[j].Proved = false
+			}
 			err := fmt.Errorf("auto: missing verified theorem %q in certificate", spec.Name)
 			statuses[i].FailingVCs = append(statuses[i].FailingVCs, err.Error())
 			return &Result{Cert: nil, Statuses: statuses}, err
 		}
 		if !kernel.TermsAlphaEq(th.Prop(), spec.Prop) {
-			statuses[i].Proved = false
+			for j := range statuses {
+				statuses[j].Proved = false
+			}
 			err := fmt.Errorf("auto: theorem %q proposition is not alpha-equivalent to specification", spec.Name)
 			statuses[i].FailingVCs = append(statuses[i].FailingVCs, err.Error())
 			return &Result{Cert: nil, Statuses: statuses}, err
 		}
 		if axioms := th.UserAxioms(); len(axioms) > 0 {
-			statuses[i].Proved = false
+			for j := range statuses {
+				statuses[j].Proved = false
+			}
 			err := fmt.Errorf("auto: theorem %q unexpectedly depends on user axioms %v", spec.Name, axioms)
 			statuses[i].FailingVCs = append(statuses[i].FailingVCs, err.Error())
 			return &Result{Cert: nil, Statuses: statuses}, err
@@ -207,12 +223,9 @@ func ProveObligations(env *kernel.Env, prog *coreir.Program, specs []elab.SpecOb
 }
 
 // isFatalStaticVC returns true for VCs that statically guarantee unprovability
-// (such as literal division by zero or liveness without a fairness assumption).
+// (such as liveness without a fairness assumption).
 func isFatalStaticVC(vc VC) bool {
-	if vc.Kind == "div_zero" && strings.Contains(vc.Message, "literal zero divisor") {
-		return true
-	}
-	if vc.Kind == "liveness" && strings.Contains(vc.Message, "unprovable") {
+	if vc.Kind == "liveness" && strings.Contains(vc.Message, "NoFairness") {
 		return true
 	}
 	return false
