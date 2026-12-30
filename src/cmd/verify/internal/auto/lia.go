@@ -930,6 +930,9 @@ func FindFarkasRefutation(vars []string, ineqs []NatIneq) (*FarkasResult, error)
 	m := len(ineqs)
 	varIdx := make(map[string]int, n)
 	for i, v := range vars {
+		if _, dup := varIdx[v]; dup {
+			return nil, fmt.Errorf("auto/lia: duplicate variable %q", v)
+		}
 		varIdx[v] = i
 	}
 
@@ -938,11 +941,26 @@ func FindFarkasRefutation(vars []string, ineqs []NatIneq) (*FarkasResult, error)
 	// - one non-negativity row per variable: -x_j <= 0 (with all-zero mults)
 	rows := make([]fmRow, 0, m+n)
 	for i, in := range ineqs {
+		if in.LHS.Const < 0 {
+			return nil, fmt.Errorf("auto/lia: negative constant %d on LHS of inequality %d", in.LHS.Const, i)
+		}
+		if in.RHS.Const < 0 {
+			return nil, fmt.Errorf("auto/lia: negative constant %d on RHS of inequality %d", in.RHS.Const, i)
+		}
 		coeffs := make([]*big.Rat, n)
 		for j := 0; j < n; j++ {
 			coeffs[j] = ratZero()
 		}
-		for v, c := range in.LHS.Coeffs {
+		lhsKeys := make([]string, 0, len(in.LHS.Coeffs))
+		for v := range in.LHS.Coeffs {
+			lhsKeys = append(lhsKeys, v)
+		}
+		sort.Strings(lhsKeys)
+		for _, v := range lhsKeys {
+			c := in.LHS.Coeffs[v]
+			if c < 0 {
+				return nil, fmt.Errorf("auto/lia: negative coefficient %d for variable %q on LHS of inequality %d", c, v, i)
+			}
 			if c == 0 {
 				continue
 			}
@@ -952,7 +970,16 @@ func FindFarkasRefutation(vars []string, ineqs []NatIneq) (*FarkasResult, error)
 			}
 			coeffs[idx].Add(coeffs[idx], ratFromInt(c))
 		}
-		for v, c := range in.RHS.Coeffs {
+		rhsKeys := make([]string, 0, len(in.RHS.Coeffs))
+		for v := range in.RHS.Coeffs {
+			rhsKeys = append(rhsKeys, v)
+		}
+		sort.Strings(rhsKeys)
+		for _, v := range rhsKeys {
+			c := in.RHS.Coeffs[v]
+			if c < 0 {
+				return nil, fmt.Errorf("auto/lia: negative coefficient %d for variable %q on RHS of inequality %d", c, v, i)
+			}
 			if c == 0 {
 				continue
 			}

@@ -1485,6 +1485,13 @@ func ProveBitVecEq(env *kernel.Env, width string, vars []string, lhs, rhs BVExpr
 	if err != nil {
 		return nil, nil, err
 	}
+	seenVars := make(map[string]struct{}, len(vars))
+	for _, v := range vars {
+		if _, dup := seenVars[v]; dup {
+			return nil, nil, fmt.Errorf("auto/bv: duplicate variable %q", v)
+		}
+		seenVars[v] = struct{}{}
+	}
 
 	if len(vars) == 0 {
 		lv, err := evalBVExprGround(ws, lhs, nil)
@@ -2228,6 +2235,13 @@ func ProveBitVecProp(env *kernel.Env, width string, vars []string, p BVProp) (pr
 	if err != nil {
 		return nil, nil, err
 	}
+	seenVars := make(map[string]struct{}, len(vars))
+	for _, v := range vars {
+		if _, dup := seenVars[v]; dup {
+			return nil, nil, fmt.Errorf("auto/bv: duplicate variable %q", v)
+		}
+		seenVars[v] = struct{}{}
+	}
 	if err := EnsureBVLemmasInEnv(env); err != nil {
 		return nil, nil, err
 	}
@@ -2290,6 +2304,16 @@ func ProveBitVecProp(env *kernel.Env, width string, vars []string, p BVProp) (pr
 		prop, proof, err = proveSymbolicBVNe(ws, width, vars, p.LHS, p.RHS)
 		if err != nil {
 			return nil, nil, err
+		}
+
+	case BVPropNot:
+		if p.Sub != nil && p.Sub.Kind == BVPropEq {
+			prop, proof, err = proveSymbolicBVNe(ws, width, vars, p.Sub.LHS, p.Sub.RHS)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else {
+			return nil, nil, fmt.Errorf("auto/bv: unsupported symbolic BVPropNot sub-kind")
 		}
 
 	default:
